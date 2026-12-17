@@ -12,6 +12,9 @@
 
 在同一组模拟数据里，左、右方向键切换 **A 代码阅读、B 双终端、C 改动审查**。可以看改动和历史、切换工程目录、启动一段模拟编译并在另一个目录中查看原任务的状态和输出。页面没有接入真实 SSH、Git、串口或编译进程，任务和日志均为模拟数据。三种布局都可以继续调整。静态图：[A](docs/prototype/previews/proto-A-final.png) · [B](docs/prototype/previews/proto-B-final.png) · [C](docs/prototype/previews/proto-C-final.png) · [编译任务抽屉](docs/prototype/previews/proto-build-task.png)。
 
+## 根目录快捷入口
+
+双击 `打开栈间.lnk` 可在当前电脑打开离线原型。重新克隆后如果快捷方式未复制过来，可运行受 Git 管理的 [打开栈间原型.cmd](打开栈间原型.cmd)。这两个入口目前都指向设计原型，不是已经完成的桌面应用。
 ## 按问题找文档
 
 | 想弄清什么 | 去哪里看 |
