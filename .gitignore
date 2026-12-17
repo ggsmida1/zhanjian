@@ -1,0 +1,10 @@
+# Local scratch files and browser regression captures
+/work/
+
+# This Windows shortcut points to this machine's working copy
+*.lnk
+
+# OS/editor detritus
+Thumbs.db
+.DS_Store
+.vscode/
