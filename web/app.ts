@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.2") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.3") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -307,7 +307,9 @@ function footer() {
 }
 ed.onDidChangeCursorPosition(footer);
 // A new input target wins over pending reads, previews and navigation.
-$("terms").addEventListener("focusin", () => { tabSeq++; });
+$("bottom").addEventListener("focusin", (event) => {
+  if (event.target.closest("#terms, #send, #filter")) tabSeq++;
+});
 ed.onDidChangeModelContent(() => { tabSeq++; });
 function tabParent(file) {
   if (!file.path) return "";
@@ -1922,18 +1924,19 @@ async function action(a, v = "") {
     if (!b) return;
     let data;
     if (b.previewPath) {
-      const seq = ++tabSeq;
+      const seq = ++tabSeq, navigation = historySeq;
+      const stale = () => seq !== tabSeq || navigation !== historySeq || source.at(-1) !== b || dialog.open;
       try {
         data = await api(b.w, "read", b.previewPath);
       } catch (e) {
-        if (seq === tabSeq && source.at(-1) === b) {
+        if (!stale()) {
           source.pop();
           head();
           notify("无法恢复预览 · " + b.previewPath + " · " + String(e));
         }
         return;
       }
-      if (seq !== tabSeq || source.at(-1) !== b || dialog.open) return;
+      if (stale()) return;
     }
     source.pop();
     remember(backwards ? forward : back, true);
@@ -2077,6 +2080,7 @@ async function action(a, v = "") {
   if (a === "pinTab") {
     const f = w.tabs[+v];
     if (f?.preview) {
+      tabSeq++;
       f.preview = false;
       tabs();
       if (w.file === f) ed.focus();

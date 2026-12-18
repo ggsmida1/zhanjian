@@ -2030,7 +2030,7 @@ test('source preview reload retains cursor and temporary status and close prunes
   assert.equal(await current(),'c.c');
   assert.equal(await get('back').count(),0);
 });
-for (const next of ['dialog','edit','tab','project','repeat','stale failure']) {
+for (const next of ['dialog','edit','tab','project','pin','git','folder','repeat','stale failure']) {
   test('source preview delayed history respects ' + next, async t => {
     const {p, hold, waiting, release, click, current, open} = await previewHistory(t);
     await hold('old',{op:'read',path:'b.c'});
@@ -2042,6 +2042,9 @@ for (const next of ['dialog','edit','tab','project','repeat','stale failure']) {
       else await p.evaluate(()=>mock.deleted='b.c');
     } else if (next==='edit') await p.keyboard.type('keep');
     else if (next==='tab') await click('tab','0');
+    else if (next==='pin') await click('pinTab');
+    else if (next==='git') await click('git');
+    else if (next==='folder') await click('dir','src');
     else if (next==='project') {await open('/boardB'); await click('file','a.c')}
     else await p.keyboard.press('Alt+ArrowLeft');
     await release('old');
@@ -2057,5 +2060,22 @@ for (const next of ['dialog','edit','tab','project','repeat','stale failure']) {
       await click('back');
       assert.equal(await current(),next==='repeat'?'a.c':'b.c');
     }
+  });
+}
+for (const field of ['line', 'filter']) {
+  test('in-flight preview preserves typing focus in ' + field, async t => {
+    const ui = await app(t), {p, hold, waiting, click, release, current} = ui;
+    await startSerial(ui);
+    await release('connect');
+    await click('file', 'a.c');
+    await hold('preview',{op:'read',path:'b.c'});
+    await previewFile(ui,'b.c');
+    await waiting('preview');
+    await p.fill('#'+field,'part');
+    await release('preview');
+    await p.keyboard.type('two');
+    assert.equal(await p.inputValue('#'+field),'parttwo');
+    assert.equal(await p.locator('.dirtyMark').count(),0);
+    assert.equal(await current(),'a.c');
   });
 }
