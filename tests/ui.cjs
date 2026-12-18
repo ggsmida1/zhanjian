@@ -4148,6 +4148,171 @@ test('partial search distinguishes timeout, skipped paths, result limit and a co
   }
 });
 
+test('search cleanup leaves the editor ready for typing after Esc', async t=>{
+  const {p,click,hold,waiting,release}=await remoteFileTree(t);
+  await click('file','a.c');
+  const term=p.locator('dialog [name=term]');
+  for(let i=0;i<4;i++) {
+    await p.keyboard.press('Control+p');
+    await term.fill('b.c');
+    if(i%2){await term.press('Enter');await p.locator('#results button').first().waitFor();}
+    else {
+      await hold('read',{op:'read',path:'b.c'});await term.press('Alt+Enter');await waiting('read');
+      await term.press('Alt+Enter');
+    }
+    await p.evaluate(()=>{mock.closed=new Promise(resolve=>{
+      document.querySelector('dialog').addEventListener('close',()=>resolve(),{once:true});
+    });});
+    await term.press('Escape');await p.evaluate(()=>mock.closed);
+    await p.keyboard.type('keep');
+    if(!(i%2))await release('read');
+    assert.ok(await p.evaluate(n=>monaco.editor.getEditors()[0].getValue().startsWith('keep'.repeat(n)),i+1));
+    assert.equal(await p.locator('#results button').count(),0);
+  }
+});
+test('recent searches release hidden rows and preserve a reopened dialog', async t=>{
+  const {p,open,click,current}=await app(t);
+  await open();
+  await p.evaluate(()=>{mock.hits=Array.from({length:200},(_,i)=>['src/'+i+'.c',2,'int line2;']);});
+  await click('search');
+  const term=p.locator('dialog [name=term]');
+  await p.selectOption('[name=type]','body');
+  await term.fill('line');await term.press('Enter');
+  assert.equal(await p.locator('#results button').count(),200);
+  await term.press('ArrowDown');await term.press('Control+Enter');
+  assert.equal(await current(),'src/1.c');
+  await p.locator('#results button').first().waitFor({state:'detached'});
+  assert.ok(await p.evaluate(()=>monaco.editor.getEditors()[0].hasTextFocus()));
+  await p.keyboard.press('Control+Shift+f');
+  await p.evaluate(async()=>{
+    document.querySelector('dialog').close();
+    document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+  });
+  assert.equal(await p.locator('#results button').count(),200);
+  assert.equal(await term.getAttribute('aria-activedescendant'),'hit1');
+  assert.ok(await term.evaluate(e=>e===document.activeElement));
+  await term.press('Escape');
+  await p.locator('#results button').first().waitFor({state:'detached'});
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').length),1);
+});
+test('recent searches keep keyboard focus when a delayed scan or direct read finishes',async t=>{
+  const ui=await app(t),{p,open,get,click,hold,waiting,release,current}=ui;await open();
+  await searchFor(ui,[['a.c',1,'']]);await searchFor(ui,[['b.c',1,'']]);
+  const term=p.locator('dialog [name=term]'), focused=()=>p.locator('#queries :focus').getAttribute('data-value',{timeout:1200});
+  await click('search');await term.fill('late.c');
+  for(const [op,key] of [['search','Enter'],['read','Alt+Enter']]){
+    await hold(op,{op});await term.press(key);await waiting(op);
+    await term.press('Alt+ArrowDown');await p.keyboard.press('ArrowUp');assert.equal(await focused(),'1');
+    await release(op);assert.equal(await focused(),'1');assert.equal(await current(),'b.c');
+    await p.keyboard.press('Escape');assert.equal(await term.inputValue(),'late.c');
+    assert(await term.evaluate(e=>e===document.activeElement));assert.equal(await get('recentSearches').getAttribute('aria-expanded'),'false');
+  }
+  await term.press('Alt+ArrowDown');await p.keyboard.press('Enter');assert.equal(await term.inputValue(),'b.c');
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='cancelSearch').length),1);
+});
+test('recent searches fit four long entries in a short window and restore zero matches safely',async t=>{
+  const {p,open,click,get}=await app(t);await open();await p.setViewportSize({width:810,height:560});
+  const term=p.locator('dialog [name=term]'), long='驱动  <代码> & "x" '+ '名'.repeat(130);
+  await p.evaluate(()=>mock.hits=[]);await click('search');
+  for(const word of ['A','B','C',long]){
+    await term.fill(word);await term.press('Enter');await p.waitForFunction(()=>document.querySelector('#searchState').textContent.includes('未找到'));
+  }
+  await term.press('Escape');await p.keyboard.press('Control+p');await term.press('Alt+ArrowDown');
+  assert.equal(await get('restoreSearch','0').locator('strong').textContent(),long);
+  assert(await p.evaluate(()=>{
+    const dialog=document.querySelector('dialog'),rect=dialog.getBoundingClientRect();
+    return dialog.scrollWidth<=dialog.clientWidth && [...document.querySelectorAll('#queries button')].every(b=>{
+      const r=b.getBoundingClientRect();return r.top>=rect.top&&r.bottom<=rect.bottom&&b.contains(document.elementFromPoint(r.left+20,r.top+10));
+    });
+  }));
+  await p.keyboard.press('ArrowUp');await p.keyboard.press('Tab');assert.equal(await get('restoreSearch').count(),0);
+  assert(await term.evaluate(e=>e===document.activeElement));
+  await click('recentSearches');await click('restoreSearch','0');assert.equal(await term.inputValue(),long);
+  assert.match(await p.innerText('#searchState'),/文件可能已变化.*未找到匹配项/);
+});
+test('recent searches restore scoped content and F4 without a rescan',async t=>{
+  const ui=await app(t),{p,open,get,click,current}=ui;await open();
+  const term=p.locator('dialog [name=term]');
+  await p.evaluate(()=>mock.searchReply={items:[['src/one.c',2,'int line2;'],['src/two.c',3,'int line3;']],partial:true,reason:'limit'});
+  await get('dir','src').hover();await click('findIn','src');await p.selectOption('[name=type]','body');
+  await term.fill('line');await term.press('Enter');await click('result','1');
+  await p.evaluate(()=>mock.searchReply=null);await searchFor(ui,[['b.c',1,'']]);
+  await p.keyboard.press('Control+Shift+f');await click('recentSearches');
+  assert.equal(await p.locator('[data-action=restoreSearch]').count(),2);
+  assert.equal(await get('restoreSearch','1').locator('strong').textContent(),'line');
+  assert.equal(await get('restoreSearch','1').locator('small').textContent(),'内容 · src · 2 条 · 未完成');
+  await click('restoreSearch','1');assert.equal(await term.inputValue(),'line');assert.match(await p.innerText('#scope'),/src/);
+  assert.equal(await p.inputValue('[name=type]'),'body');assert.equal(await term.getAttribute('aria-activedescendant'),'hit1');
+  assert.match(await p.innerText('#searchState'),/文件可能已变化.*达到结果上限/);
+  assert(await term.evaluate(e=>e===document.activeElement));await term.press('Escape');await p.keyboard.press('Shift+F4');
+  assert.equal(await current(),'src/one.c');assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').length),2);
+  await p.keyboard.press('Control+Shift+f');assert.equal(await term.getAttribute('aria-activedescendant'),'hit0');
+  await click('recentSearches');assert.match(await get('restoreSearch','0').innerText(),/line/);
+});
+test('recent searches deduplicate, evict and isolate per workspace and reload',async t=>{
+  const ui=await app(t),{p,open,click,get}=ui;await open();
+  const term=p.locator('dialog [name=term]'), rows=p.locator('[data-action=restoreSearch]');
+  for(const term of ['000','111','222','333','444','222'])await searchFor(ui,[['sensitive'+term+'.c',1,'']]);
+  await p.keyboard.press('Control+p');await click('recentSearches');assert.equal(await rows.count(),4);
+  assert.deepEqual(await rows.locator('strong').allTextContents(),['222','444','333','111'].map(x=>'sensitive'+x+'.c'));
+  assert.equal(await p.evaluate(()=>JSON.stringify(localStorage).includes('sensitive')),false);
+  await p.keyboard.press('Escape');assert.equal(await term.inputValue(),'');assert(await term.evaluate(e=>e===document.activeElement));
+  await term.press('Escape');await open('/boardB');await click('search');assert.equal(await get('recentSearches').count(),0);
+  await term.press('Escape');await p.reload();await open();await click('search');assert.equal(await get('recentSearches').count(),0);
+});
+test('recent searches bound workspace caches separately from drafts and previews',async t=>{
+  const {p,open,click,current}=await app(t);
+  await open('/P0');
+  await p.evaluate(async()=>{
+    const find=s=>document.querySelector(s);
+    const click=a=>find('[data-action='+a+']').click();
+    const tick=async()=>{for(let i=0;i<24;i++)await Promise.resolve();};
+    window.enterSearchProject=async i=>{
+      click('projects');find('dialog [data-action=local]').click();
+      const root=find('dialog [name=root]');root.value='/P'+i;root.form.requestSubmit();await tick();
+    };
+    for(let i=0;i<=12;i++){
+      if(i===12){
+        await window.enterSearchProject(0);
+        document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true,shiftKey:true,bubbles:true}));
+        if(find('[name=term]').value!=='query0') throw Error('missing restored query');
+        find('dialog').close();
+      }
+      if(i)await window.enterSearchProject(i);
+      mock.hits=[['a.c',2,'']];click('search');
+      const term=find('dialog [name=term]');term.value='query'+i;term.form.requestSubmit();await tick();
+      term.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));await tick();
+      if(i===1)monaco.editor.getEditors()[0].trigger('keyboard','type',{text:'draft'});
+    }
+  });
+  await p.evaluate(()=>window.enterSearchProject(1));
+  assert.equal(await current(),'a.c');
+  assert.match(await p.evaluate(()=>monaco.editor.getEditors()[0].getValue()),/draftint line2/);
+  await p.keyboard.press('Control+Shift+f');
+  assert.equal(await p.inputValue('dialog [name=term]'),'');
+  assert.equal(await p.locator('#results button').count(),0);
+  await p.keyboard.press('Escape');
+  await p.evaluate(()=>window.enterSearchProject(0));
+  assert.equal(await current(),'a.c');
+  await p.keyboard.press('Control+Shift+f');
+  assert.equal(await p.inputValue('dialog [name=term]'),'query0');
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').length),13);
+});
+test('recent searches distinguish scope and type, reject late scans and preserve pasted locations',async t=>{
+  const ui=await app(t),{p,open,get,click,hold,waiting,release,current}=ui;await open();
+  const term=p.locator('dialog [name=term]');
+  await p.evaluate(()=>mock.hits=[['src/a.c',1,'']]);await get('dir','src').hover();await click('findIn','src');
+  await term.fill('a.c:2:3');await term.press('Enter');await click('result');
+  await click('search');await term.fill('a.c:2:3');await term.press('Enter');await click('result');
+  await click('search');await p.selectOption('[name=type]','body');await term.fill('a.c:2:3');await term.press('Enter');await click('result');
+  await hold('slow',{op:'search'});await click('search');await term.fill('late');await term.press('Enter');await waiting('slow');
+  await click('recentSearches');assert.equal(await p.locator('[data-action=restoreSearch]').count(),3);
+  await p.keyboard.press('ArrowDown');await p.keyboard.press('ArrowDown');await p.keyboard.press('Enter');await release('slow');
+  assert.equal(await term.inputValue(),'a.c:2:3');assert.match(await p.innerText('#scope'),/src/);
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='cancelSearch').length),1);await term.press('Enter');
+  assert.equal(await current(),'src/a.c');assert.match(await p.innerText('#status'),/行 2，列 3/);
+});
 test('resume search restores the exact scoped partial list and selection without a new scan',async t=>{
   const {p,open,click,get,current}=await app(t);
   await open();await p.setViewportSize({width:810,height:600});
@@ -4172,6 +4337,71 @@ test('resume search restores the exact scoped partial list and selection without
   assert.deepEqual(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').map(q=>[q.scope,q.content,q.term])),Array(2).fill(['src',true,'unique_value']));
   assert.doesNotMatch(await p.innerText('#searchState'),/上次结果|搜索超时/);
   await click('clearScope');assert.equal(await get('result').count(),0);assert.equal(await submit.innerText(),'搜索');
+});
+async function coldRecent(t) {
+  const ui = await app(t), {p, click, hold} = ui;
+  await p.evaluate(() => localStorage.recent = JSON.stringify(['/boardA','/boardB'].map(root => ({root, host:'lab-a', name:root.slice(1)}))));
+  await p.reload();
+  await click('recent','0');
+  await hold('cold', {op:'ls', root:'/boardB'});
+  return ui;
+}
+for (const next of ['dialog','direct','F4','failure','edit']) test('cold recent project yields to a newer ' + next, async t => {
+  const ui = await coldRecent(t), {p, click, waiting, release, current} = ui;
+  await searchFor(ui, [['a.c',1,''],['b.c',2,'']]);
+  await click('projects'); await click('recent','1'); await waiting('cold');
+  assert.match(await p.textContent('#toast'), /boardB/);
+  if (next === 'F4') await p.keyboard.press('F4');
+  else if (next === 'edit') {
+    await p.locator('#editor .view-lines').click({position:{x:40,y:12}});
+    await p.keyboard.type('draft');
+  }
+  else {
+    await p.keyboard.press('Control+p');
+    await p.fill('dialog [name=term]', 'c.c:3:5');
+    if (next === 'direct') await p.keyboard.press('Alt+Enter');
+    if (next === 'failure') await p.evaluate(() => mock.failPath = '/boardB');
+  }
+  await release('cold');
+  assert.match(await p.innerText('#crumb'), /boardA/);
+  assert.doesNotMatch(await p.textContent('#toast'), /boardB/);
+  if (next === 'dialog' || next === 'failure') {
+    assert.equal(await p.textContent('#message'), '');
+    await p.keyboard.press('Alt+Enter');
+  }
+  assert.equal(await current(), ({F4:'b.c',edit:'a.c'})[next] || 'c.c');
+  assert.match(await p.innerText('#status'), ({F4:/行 2/,edit:/未保存/})[next] || /行 3，列 5/);
+  await p.keyboard.type('keep'); await p.keyboard.press('Control+s');
+  assert.equal(await p.evaluate(() => mock.calls.find(q=>q.op==='save').root), '/boardA');
+});
+test('cold recent project cannot clear a newer notice after switching back', async t => {
+  const {p, click, waiting, release} = await coldRecent(t);
+  await click('recent','1'); await waiting('cold');
+  await click('recent','0');
+  assert.equal(await p.textContent('#toast'), '');
+  await click('file','a.c'); await p.keyboard.type('draft'); await p.keyboard.press('Control+s');
+  await release('cold');
+  assert.match(await p.textContent('#toast'), /已保存.*boardA/);
+  assert.match(await p.innerText('#crumb'), /boardA/);
+});
+test('cold recent project identifies a current failure and permits retry', async t => {
+  const {p, click, release} = await coldRecent(t);
+  await click('recent','1');
+  await p.evaluate(() => mock.failPath = '/boardB');
+  await release('cold');
+  assert.match(await p.textContent('#toast'), /lab-a.*boardB.*模拟目录失败/);
+  assert.match(await p.innerText('#crumb'), /boardA/);
+  await click('recent','1');
+  assert.match(await p.innerText('#crumb'), /boardB/);
+  assert.equal(await p.textContent('#toast'), '');
+});
+test('cold recent project coalesces duplicate opens until the first response', async t => {
+  const {p,click,waiting,release} = await coldRecent(t);
+  await click('recent','1'); await waiting('cold');
+  await click('recent','1');
+  await release('cold');
+  assert.match(await p.innerText('#crumb'), /boardB/);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q=>q.op==='ls' && q.root==='/boardB').length), 1);
 });
 test('resume search isolates projects, survives a late cancelled scan and drops results on reload',async t=>{
   const ui=await app(t),{p,open,click,get,hold,waiting,release}=ui;await open();
@@ -4865,6 +5095,23 @@ async function remoteHistory(t) {
   return ui;
 }
 
+for (const direction of ['back','forward']) test('SSH history combines repeated presses while restoring one preview ' + direction, async t => {
+  const {p, hold, waiting, release, current} = await remoteHistory(t);
+  const back = direction === 'back';
+  if (!back) await p.keyboard.press('Alt+ArrowLeft');
+  const path = back ? 'a.c' : 'b.c';
+  const target = {op:'read',root:'/boardB',path};
+  const count = () => p.evaluate(path => mock.calls.filter(q=>q.op==='read' && q.root==='/boardB' && q.path===path).length, path);
+  const initial = await count();
+  for (let i=0; i<10; i++) await hold('go'+i, target);
+  for (let i=0; i<10; i++) await p.keyboard.press(back ? 'Alt+ArrowLeft' : 'Alt+ArrowRight');
+  await waiting('go0');
+  assert.equal((await count()) - initial, 1);
+  await release('go0');
+  assert.equal(await current(), path);
+  assert.match(await p.textContent('#crumb'), /boardB/);
+  assert.match(await p.textContent('#status'), back ? /行 2/ : /行 1/);
+});
 test('SSH history retries a timed out preview before returning to a namesake in another project', async t => {
   const {p, current} = await remoteHistory(t);
   await failHistoryRead(p);

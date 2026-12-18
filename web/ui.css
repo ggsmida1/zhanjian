@@ -498,6 +498,14 @@ textarea {
   max-height: 18vh;
   overflow-wrap: anywhere;
 }
+#searchHeader:has(#queries:not([hidden])) ~ * { display: none; }
+#queries {
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 5px;
+}
+#queries .row:focus { background: var(--pick); }
+#queries strong { font-weight: 500; white-space: pre; }
 #results {
   max-height: min(42vh, max(100px, 83vh - 290px));
   overflow: auto;

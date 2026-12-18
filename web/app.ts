@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.18") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.19") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -286,7 +286,12 @@ function head() {
   updateTaskBadge();
   footer();
 }
-let pendingRead = null;
+let pendingRead = null, recentOpen = null;
+function cancelRecentOpen() {
+  if (!recentOpen) return;
+  if (recentOpen.toast === toastTimer) $("toast").textContent = "";
+  recentOpen = null;
+}
 function clearReadStatus(seq) {
   if (pendingRead?.seq !== seq) return;
   clearTimeout(pendingRead.timer);
@@ -294,6 +299,7 @@ function clearReadStatus(seq) {
   $("readStatus")?.remove();
 }
 function nextTabRequest() {
+  cancelRecentOpen();
   clearReadStatus(tabSeq);
   return ++tabSeq;
 }
@@ -1676,7 +1682,18 @@ function cancelActiveSearch() {
   });
 }
 dialog.addEventListener("close", () => {
-  if (!dialog.open) cancelActiveSearch();
+  // A queued close may run after a new dialog has opened.
+  if (dialog.open) return;
+  cancelActiveSearch();
+  const results = $("results");
+  if (results) {
+    // Removing the input on close can move Chromium's selection away from
+    // the focused editor. Release only the result data and rendered rows.
+    formHandler = null;
+    results.snapshot = null;
+    results.replaceChildren();
+    $("queries").replaceChildren();
+  }
 });
 function matchOffsets(text, term) {
   const folded = text.toLowerCase(), query = term.toLowerCase();
@@ -1705,6 +1722,7 @@ function previewMatch(text, term) {
   return esc(before) + "<mark>" + esc(text.slice(left, right)) + "</mark>" + esc(text.slice(right));
 }
 function openResult(snapshot, index, preview, notice = "") {
+  w.searchAccess = ++searchAccess;
   // Advance before I/O so a missing file can be passed with one more keystroke.
   snapshot.selected = index;
   const [path, line] = snapshot.response.items[index];
@@ -1725,16 +1743,40 @@ async function stepResult(delta) {
   }
   return openResult(snapshot, index, true, "上次搜索 · " + (index + 1) + " / " + items.length);
 }
+// Navigation and open tabs may retain many workspaces. Limit cached result
+// bodies separately without holding extra references to released workspaces.
+let searchAccess = 0;
+const searchWorkspaceLimit = 12;
+function rememberSearch(x, snapshot) {
+  x.searchAccess = ++searchAccess;
+  if (!x.lastSearch) {
+    const cached = [...workspaces.values()].filter(y => y.lastSearch);
+    if (cached.length >= searchWorkspaceLimit) {
+      const oldest = cached.reduce((a,b) => a.searchAccess < b.searchAccess ? a : b);
+      oldest.lastSearch = null;
+      oldest.recentSearches = [];
+    }
+  }
+  const others = (x.recentSearches || []).filter(s =>
+    s.term !== snapshot.term || s.scope !== snapshot.scope || s.content !== snapshot.content);
+  x.recentSearches = [snapshot, ...others.slice(0, 3)];
+  x.lastSearch = snapshot;
+}
 function search(scope = "", resume = false) {
   const x = w;
   if (!x) return projects();
   const previous = resume && x.lastSearch;
-  if (previous) scope = previous.scope;
+  if (previous) {
+    x.searchAccess = ++searchAccess;
+    scope = previous.scope;
+  }
   let generation = 0, selected = -1;
   form(
     "查找 · " + project(x),
-    '<div class=line><small class=ellipsis title="' + esc(address(x)) + '">' + esc(address(x)) + '</small>' + fill +
-      btn("resumeSearch", "上次结果", "History", "", "恢复本工程上次搜索结果 Ctrl+Shift+F") + '</div>' +
+    '<div id=searchHeader><div class=line><small class=ellipsis title="' + esc(address(x)) + '">' + esc(address(x)) + '</small>' + fill +
+      btn("resumeSearch", "上次结果", "History", "", "恢复本工程上次搜索结果 Ctrl+Shift+F") +
+      btn("recentSearches", "最近搜索", "ChevronDown", "", "查看本工程最近搜索 Alt+↓") + '</div>' +
+      '<div id=queries role=group aria-label="本次运行中的最近搜索" hidden></div></div>' +
       (scope ? '<div class=line id=scope><span class=ellipsis title="' + esc(scope) + '">仅搜索　' + esc(scope) + '</span>' + fill +
         btn("clearScope", "整个工程", "X", "", "取消目录限制，搜索整个工程") + '</div>' : '') +
       '<div class=line><select name=type aria-label="搜索类型" style="width:145px"><option value=name>文件名或路径</option><option value=body>内容</option></select>' +
@@ -1783,8 +1825,8 @@ function search(scope = "", resume = false) {
           state.textContent = "搜索已取消";
           return false;
         }
-        x.lastSearch = { id: Symbol(), term: d.term, content, scope, response: r, selected: 0,
-          location: query.line ? { line: query.line, column: query.column } : null };
+        rememberSearch(x, { id: Symbol(), term: d.term, content, scope, response: r, selected: 0,
+          location: query.line ? { line: query.line, column: query.column } : null });
         render(x.lastSearch, false);
       } catch (e) {
         if (current()) {
@@ -1799,6 +1841,53 @@ function search(scope = "", resume = false) {
   const resumeButton = dialog.querySelector("[data-action=resumeSearch]");
   const submit = dialog.querySelector("[type=submit]");
   resumeButton.hidden = !x.lastSearch;
+  const recents = dialog.querySelector("[data-action=recentSearches]"), queries = $("queries");
+  recents.setAttribute("aria-controls", "queries");
+  function hideQueries() {
+    queries.hidden = true;
+    queries.replaceChildren();
+    recents.hidden = !(x.recentSearches?.length > 1);
+    recents.setAttribute("aria-expanded", "false");
+  }
+  hideQueries();
+  recents.onclick = () => {
+    if (!queries.hidden) { hideQueries(); input.focus(); return; }
+    // Opening history supersedes a pending scan or direct open. Preserve the
+    // text and any completed results so Esc can return to the same query.
+    if (submit.disabled || direct.disabled) changed();
+    const entries = x.recentSearches;
+    queries.innerHTML = entries.map((s,i) => item("restoreSearch", s.term,
+      (s.content ? "内容" : "文件名或路径") + " · " + (s.scope || "整个工程") + " · " +
+      s.response.items.length + " 条" + (s.response.partial ? " · 未完成" : ""), "History", i)).join("");
+    for (const [i, row] of Array.from(queries.children).entries()) {
+      row.title = entries[i].term + " · " + (entries[i].scope || "整个工程");
+      row.onclick = () => {
+        if (w !== x || !dialog.open || !row.isConnected || queries.hidden) return;
+        rememberSearch(x, entries[i]);
+        search("", true);
+      };
+    }
+    queries.hidden = false;
+    recents.setAttribute("aria-expanded", "true");
+    queries.firstElementChild.focus();
+  };
+  $("searchHeader").onkeydown = e => {
+    if (queries.hidden) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    const i = Number(e.target.closest("button")?.dataset.value);
+    if (e.key === "Escape" || (e.key === "Tab" && !e.shiftKey && e.target === queries.lastElementChild)) {
+      hideQueries();
+      input.focus();
+    }
+    else if (queries.contains(e.target) && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      const rows = queries.children;
+      rows[(i + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length].focus();
+    } else return;
+    e.preventDefault();
+  };
+  $("searchHeader").onfocusout = e => {
+    if (!queries.hidden && !queries.contains(e.relatedTarget) && e.relatedTarget !== recents) hideQueries();
+  };
   const direct = document.createElement("button");
   direct.type = "button";
   direct.dataset.action = "directFile";
@@ -1839,6 +1928,7 @@ function search(scope = "", resume = false) {
     await openFile(path, { line, column, track: true, loaded, result: { location: !!line } }).catch(notify);
   };
   function render(snapshot, restored) {
+    hideQueries();
     const {term, content, response: r, location} = snapshot;
     const destination = location ? " · " + location.line + ":" + location.column : "";
     resumeButton.hidden = true;
@@ -1910,6 +2000,11 @@ function search(scope = "", resume = false) {
   };
   input.onkeydown = (e) => {
     if (e.isComposing || e.keyCode === 229) return;
+    if (!recents.hidden && e.key === "ArrowDown" && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+      e.preventDefault();
+      if (!e.repeat) recents.click();
+      return;
+    }
     if (e.key === "Enter" && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !direct.hidden) {
       e.preventDefault();
       if (!e.repeat) direct.click();
@@ -2713,9 +2808,18 @@ async function action(a, v = "") {
       switchTo(known);
       return;
     }
+    // The picker has closed. Later editor actions can supersede this slow listing.
+    if (recentOpen?.target === target) return;
+    nextTabRequest();
     notify("正在打开 " + project(target) + " …");
-    await enter(target);
-    if (w && identity(w) === identity(target)) $("toast").textContent = "";
+    const job = recentOpen = {target, toast: toastTimer};
+    try {
+      await enter(target, () => recentOpen !== job);
+    } catch (error) {
+      if (recentOpen === job) notify("无法打开 " + address(target) + " · " + (error?.message || error));
+    } finally {
+      if (recentOpen === job) cancelRecentOpen();
+    }
     return;
   }
   if (w && a === "favorites") return showFavorites();
@@ -2759,7 +2863,10 @@ async function action(a, v = "") {
     if (b.retryToast && b.retryToast === toastTimer) $("toast").textContent = "";
     let data;
     if (b.previewPath) {
+      // Repeated Back/Forward while this exact entry is loading is one navigation.
+      if (b.w.host && b.restoring?.seq === tabSeq && b.restoring.navigation === historySeq) return;
       const seq = nextTabRequest(), navigation = historySeq;
+      if (b.w.host) b.restoring = {seq, navigation};
       const stale = () => seq !== tabSeq || navigation !== historySeq || source.at(-1) !== b || dialog.open;
       watchRead(seq, b.w, b.previewPath);
       try {
@@ -2788,6 +2895,7 @@ async function action(a, v = "") {
         }
         return;
       } finally {
+        if (b.restoring?.seq === seq) delete b.restoring;
         clearReadStatus(seq);
       }
       if (stale()) return;
