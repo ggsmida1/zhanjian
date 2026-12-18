@@ -156,9 +156,8 @@ def search(root, q):
         raise ValueError('搜索范围必须是工程内目录')
     if scope:
         for part in scope.split('/'):
-            if (part in ('', '.', '..') or part in SKIP or '\\' in part or
-                    (os.name == 'nt' and (':' in part or part.rstrip(' .') != part
-                                          or part.lower() in SKIP))):
+            if (part in ('', '.', '..') or os.path.normcase(part) in SKIP or '\\' in part or
+                    (os.name == 'nt' and (':' in part or part.rstrip(' .') != part))):
                 raise ValueError('搜索范围无效或属于忽略目录')
             folder = folder / part
             try:
@@ -187,7 +186,7 @@ def search(root, q):
                         if os.name == 'nt' and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.name not in SKIP:
+                            if os.path.normcase(entry.name) not in SKIP:
                                 dirs.append(entry)
                         else:
                             name = prefix + entry.name if by_path else entry.name
@@ -310,7 +309,67 @@ def task(q, root):
                     more=f.tell()<os.fstat(f.fileno()).st_size, code=code, active=active)
 
 
-def handle(q):
+def dir_stamp(p):
+    st = p.stat()
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
+
+
+def directory(root, p, q, cache=None):
+    paged = any(key in q for key in ('limit', 'offset', 'revision', 'anchor'))
+    limit, offset = q.get('limit'), q.get('offset', 0)
+    revision, anchor = q.get('revision'), q.get('anchor')
+    if paged and (type(limit) is not int or not 1 <= limit <= 1000
+                  or type(offset) is not int or offset < 0
+                  or (offset and (not revision or anchor is not None))):
+        raise ValueError('无效的目录分页参数')
+    stamp = dir_stamp(p) if paged and cache is not None else None
+    if (cache and revision and stamp is not None and cache['revision'] == revision
+            and cache['path'] == str(p) and cache['stamp'] == stamp
+            and time.monotonic() < cache['expires']):
+        return slice_page(root, cache['items'], revision, anchor, offset, limit)
+    if cache is not None:
+        cache.clear()
+    items = []
+    cacheable = stamp is not None
+    with os.scandir(p) as entries:
+        for e in entries:
+            if os.path.normcase(e.name) in ('.git', '.repo'):
+                continue
+            # A link target can change sort order without changing the parent stamp.
+            if cacheable and e.is_symlink():
+                cacheable = False
+            items.append([e.name, e.is_dir()])
+    items.sort(key=lambda x: (not x[1], x[0].lower(), x[0]))
+    if not paged:
+        return dict(root=str(root), items=items)
+    # No directory descriptors survive a request. Check the exact visible
+    # ordering even when a directory timestamp did not change.
+    digest = hashlib.sha256(os.fsencode(p))
+    for name, folder in items:
+        digest.update(b'\0d' if folder else b'\0f')
+        digest.update(name.encode('utf8', 'surrogatepass'))
+    current = digest.hexdigest()
+    if revision is not None and revision != current:
+        raise ValueError('目录已变化，请刷新后重试')
+    if cacheable and limit < len(items) <= 10000 and stamp == dir_stamp(p):
+        cache.update(path=str(p), items=items, revision=current,
+                     expires=time.monotonic()+5, stamp=stamp)
+    return slice_page(root, items, current, anchor, offset, limit)
+
+
+def slice_page(root, items, current, anchor, offset, limit):
+    if anchor is not None:
+        index = next((i for i, item in enumerate(items) if item[0] == anchor), None)
+        if index is None:
+            raise ValueError('找不到指定目录项，请刷新后重试')
+        offset = index // limit * limit
+    if offset > len(items):
+        raise ValueError('目录分页位置超出范围')
+    return dict(root=str(root), items=items[offset:offset+limit], total=len(items),
+                offset=offset, revision=current)
+
+
+def handle(q, cache=None):
     op = q['op']
     root = Path(q['root']).expanduser()
     if op == 'poll' and root.is_absolute():
@@ -320,11 +379,7 @@ def handle(q):
     root = root.resolve()
     p = child(root, q.get('path', ''))
     if op == 'ls':
-        with os.scandir(p) as entries:
-            items = sorted(([e.name, e.is_dir()] for e in entries
-                            if e.name not in ('.git', '.repo')),
-                           key=lambda x: (not x[1], x[0].lower(), x[0]))
-        return dict(root=str(root), items=items)
+        return directory(root, p, q, cache)
     if op == 'read':
         meta = p.lstat()
         data = read(p)
@@ -363,19 +418,20 @@ def handle(q):
     raise ValueError('不支持的操作')
 
 
-def respond(raw, stream=False):
+def respond(raw, stream=False, cache=None):
     try:
         q = json.loads(raw)
         if stream and q['op'] not in ('ls','read'):
             raise ValueError('只读目录通道')
-        return json.dumps({'data':handle(q)})
+        return json.dumps({'data':handle(q, cache if stream else None)})
     except Exception as exc:
         return json.dumps({'error':str(exc)})
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['stream']:
+        cache = {}
         for raw in sys.stdin.buffer:
-            print('WB:' + respond(raw, True), flush=True)
+            print('WB:' + respond(raw, True, cache), flush=True)
     else:
         print(respond(sys.stdin.buffer.read()))

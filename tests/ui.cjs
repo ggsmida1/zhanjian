@@ -31,6 +31,18 @@ function installMock() {
       return;
     }
     if (cmd === "io") {
+      if (q.op === "ports") {
+        if (mock.holdPorts) {
+          await new Promise(ok => waiting.ports = ok);
+          delete waiting.ports;
+        }
+        return ["TEST-1"];
+      }
+      if (q.op === "write" && mock.holdWrite) {
+        mock.holdWrite = false;
+        await new Promise((ok) => (waiting.write = ok));
+        delete waiting.write;
+      }
       if (q.op === "close" && mock.holdClose) {
         await new Promise((ok) => (waiting.close = ok));
         delete waiting.close;
@@ -54,6 +66,16 @@ function installMock() {
       case "aliases":
         return ["lab-a", "lab-b"];
       case "ls":
+        if (mock.paged && q.host && q.path === "board") {
+          const revision = mock.paged;
+          if (q.revision && q.revision !== revision) throw Error("目录已变化，请刷新后重试");
+          const entries = Array.from({length: 1020}, (_, i) => [revision + "-" + i + ".c", false]);
+          if (!q.limit) return {root:q.root, items:entries};
+          const at = q.anchor ? entries.findIndex(([s]) => s === q.anchor) : 0;
+          if (at < 0) throw Error("找不到指定目录项，请刷新后重试");
+          const offset = q.offset ?? Math.floor(at / q.limit) * q.limit;
+          return {root:q.root,items:entries.slice(offset,offset+q.limit),total:entries.length,offset,revision};
+        }
         if (mock.deep && q.path==="src") return {root:q.root,items:Array.from({length:300},(_,i)=>["folder"+i,true])};
         if (!q.path && mock.missing) return {root:q.root,items:[]};
         if (window.mock.failPath === q.root && (!mock.failChild || mock.failChild === q.path)) {
@@ -956,6 +978,135 @@ test("returning after a maximized foreign terminal keeps the local tree and edit
   assert.equal(await current(), "a.c");
   assert.equal(await get("file", "a.c").isVisible(), true);
 });
+
+async function startSerial(ui) {
+  const { p, open, click, waiting } = ui;
+  await open();
+  await click("serial");
+  await p.locator("dialog button[type=submit]").click();
+  await waiting("connect");
+}
+
+test("cancelled serial startup releases the late connection without replacing another panel", async t => {
+  const ui = await app(t), { p, click, open, release } = ui;
+  await startSerial(ui);
+  await p.keyboard.press("Escape");
+  await open("/other");
+  await click("file", "a.c");
+  await release("connect");
+  assert.equal(await p.evaluate(() => mock.live), null);
+  assert.equal(await p.isVisible("#send"), false);
+});
+
+test("slow serial send preserves text already typed for the next command", async t => {
+  const ui = await app(t), { p, click, waiting, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.evaluate(() => mock.holdWrite = true);
+  await p.fill("#line", "first");
+  await p.keyboard.press("Enter");
+  await waiting("write");
+  await p.fill("#line", "second");
+  await release("write");
+  assert.equal(await p.inputValue("#line"), "second");
+});
+
+test("serial input blocks duplicate sends while the first write is pending", async t => {
+  const ui = await app(t), { p, waiting, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.evaluate(() => mock.holdWrite = true);
+  await p.fill("#line", "once");
+  await p.keyboard.press("Enter");
+  await waiting("write");
+  await p.keyboard.press("Enter");
+  await release("write");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "once\r\n"]]);
+});
+test("serial send in a different project requires confirmation of the original port", async t => {
+  const ui = await app(t), { p, click, open, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await open("/other");
+  await click("serial");
+  await p.fill("#line", "sample");
+  await p.selectOption("#eol", "LF");
+  await click("send");
+  assert.match(await p.innerText("dialog"), /boardA.*TEST-1/);
+  await p.keyboard.press("Escape");
+  assert.equal(await p.evaluate(() => mock.keys?.length || 0), 0);
+  await click("send");
+  await p.locator("dialog button[type=submit]").click();
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "sample\n"]]);
+});
+
+test("late serial disconnect leaves the newly selected terminal in place", async t => {
+  const ui = await app(t), { p, click, waiting, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.evaluate(() => mock.holdClose = true);
+  await click("unplug");
+  await p.locator("dialog button[type=submit]").click();
+  await waiting("close");
+  await p.keyboard.press("Escape");
+  await click("shell");
+  await release("connect");
+  await release("close");
+  assert.equal(await p.isVisible("#terms"), true);
+  await p.keyboard.type("x");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "x"]]);
+});
+
+test("a new long-named project terminal is visible even with many other sessions", async t => {
+  const { open, click, p, release } = await app(t);
+  await p.setViewportSize({width: 810, height: 600});
+  await open("/board_alternate_configuration");
+  await click("shell");
+  await release("connect");
+  await click("newShell");
+  await release("connect");
+  await open("/board_current_configuration");
+  await click("shell");
+  await release("connect");
+  const shown = () => p.locator("#bar .on").evaluate(el => {
+    const tab = el.getBoundingClientRect(), bar = el.parentNode.getBoundingClientRect();
+    return tab.left >= bar.left - 1 && tab.right <= bar.right + 1;
+  });
+  assert.ok(await shown());
+  await click("hide");
+  await click("shell");
+  assert.ok(await shown());
+  await p.setViewportSize({width: 1450, height: 760});
+  await p.setViewportSize({width: 790, height: 590});
+  await p.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(await shown());
+  await p.keyboard.type("x");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "x"]]);
+});
+
+for (const next of ["project", "edit", "search", "terminal"]) {
+  test("late serial port list never interrupts a newer " + next, async t => {
+    const { p, click, open, release, waiting } = await app(t);
+    await open();
+    await click("file", "a.c");
+    await p.evaluate(() => mock.holdPorts = true);
+    await click("serial");
+    await waiting("ports");
+    if (next === "project") await open("/other");
+    if (next === "edit") {
+      await p.locator("#editor textarea.inputarea").focus();
+      await p.keyboard.type("X");
+    }
+    if (next === "search") await click("search");
+    if (next === "terminal") {
+      await click("shell");
+      await release("connect");
+    }
+    await release("ports");
+    assert.equal(await p.isVisible("dialog [name=port]"), false);
+    if (next === "search") assert.equal(await p.isVisible("dialog [name=term]"), true);
+  });
+}
 test("terminal input waits for session registration", async (t) => {
   const { p, click, open, waiting, release } = await app(t);
   await open();
@@ -1307,4 +1458,71 @@ test("content preview shows a late literal match even in a short window", async 
   assert.equal(await mark.count(), 1);
   assert.equal(await mark.textContent(), 'A<B & C>');
   assert.ok(await mark.evaluate(el=>el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
+});
+
+async function remotePages(t) {
+  const ui = await app(t);
+  await ui.p.evaluate(() => mock.paged = 'a');
+  await ui.click('remote');
+  await ui.click('alias','lab-a');
+  await ui.click('useFolder');
+  ui.pages = () => ui.p.evaluate(() => mock.calls.filter(q => q.op === 'ls' && q.path === 'board').map(q => [q.limit, q.offset ?? 0, q.anchor ?? '', q.revision ?? '']));
+  return ui;
+}
+test('SSH page loads only on demand, reuses cached rows and rejects a changed revision', async t => {
+  const {click, get, p, pages} = await remotePages(t);
+  await click('dir','board');
+  assert.deepEqual(await pages(), [[250,0,'','']]);
+  assert.equal(await get('file','board/a-250.c').count(),0);
+  await click('moreFiles','board');
+  await get('file','board/a-499.c').waitFor();
+  await click('dir','board');
+  await click('dir','board');
+  assert.deepEqual(await pages(), [[250,0,'',''],[250,250,'','a']]);
+  await p.evaluate(() => mock.paged = 'b');
+  await click('moreFiles','board');
+  await get('retryDirectory','board').waitFor();
+  assert.equal(await get('file','board/b-500.c').count(),0);
+  await click('retryDirectory','board');
+  await get('file','board/b-0.c').waitFor();
+  assert.equal(await get('file','board/a-0.c').count(),0);
+});
+test('SSH page reveal jumps to a distant result and allows loading earlier pages', async t => {
+  const ui = await remotePages(t), {click, get, pages, p} = ui;
+  await searchFor(ui, [['board/a-1019.c',1,'']]);
+  await click('reveal');
+  await get('file','board/a-1019.c').waitFor();
+  assert.deepEqual(await pages(), [[250,0,'a-1019.c','']]);
+  assert.equal(await p.locator('#list [data-action=file]').count(),20);
+  await click('previousFiles','board');
+  await get('file','board/a-750.c').waitFor();
+  assert.deepEqual((await pages())[1], [250,750,'','a']);
+  assert.equal(await p.locator('#list [data-action=file]').count(),270);
+});
+
+test('serial send keeps a new draft identical to the pending input', async t => {
+  const ui = await app(t), { p, waiting, release } = ui;
+  await startSerial(ui);
+  await release('connect');
+  await p.evaluate(() => mock.holdWrite = true);
+  await p.fill('#line','status');
+  await p.keyboard.press('Enter');
+  await waiting('write');
+  await p.fill('#line','');
+  await p.fill('#line','status');
+  await release('write');
+  assert.equal(await p.inputValue('#line'),'status');
+});
+test('SSH page reveal preserves first page and fills only the requested gap', async t => {
+  const ui = await remotePages(t), {p, click, get, pages} = ui;
+  await click('dir','board');
+  await searchFor(ui,[['board/a-1019.c',1,'']]);
+  await click('reveal');
+  await get('file','board/a-1019.c').waitFor();
+  await get('file','board/a-0.c').waitFor();
+  await click('fillGap');
+  await get('file','board/a-250.c').waitFor();
+  assert.equal(await p.locator('#list [data-action=file]').count(),520);
+  assert.equal(await get('file','board/a-500.c').count(),0);
+  assert.deepEqual((await pages())[2], [250,250,'','a']);
 });

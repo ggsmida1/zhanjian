@@ -429,6 +429,43 @@ for line in sys.stdin:
         assert!(run(cmd, data, Duration::from_secs(5)).is_err());
     }
     #[test]
+    fn read_queue_reconnects_mid_page_without_losing_revision() {
+        use std::sync::atomic::AtomicU32;
+        static ID: AtomicU32 = AtomicU32::new(0);
+        static STARTS: AtomicU32 = AtomicU32::new(0);
+        fn record(_: &str) -> Result<Pipe, String> {
+            let p = Pipe::start("")?;
+            STARTS.fetch_add(1, Ordering::Relaxed);
+            ID.store(p._child.0, Ordering::Release);
+            Ok(p)
+        }
+        let pool = Pool::default();
+        let call = |q: &Value| dispatch(&pool, "paged", q, Duration::from_secs(5), record);
+        let mut q = json!({"op":"ls","root":env!("CARGO_MANIFEST_DIR"),"path":"src","limit":1});
+        let first = call(&q).unwrap();
+        assert!(first["total"].as_u64().unwrap() >= 2);
+        let id = ID.load(Ordering::Acquire);
+        {
+            let mut children = children().lock().unwrap();
+            let child = children.get_mut(&id).unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        q["revision"] = first["revision"].clone();
+        q["offset"] = json!(1);
+        let second = call(&q).unwrap();
+        assert_eq!(STARTS.load(Ordering::Relaxed), 2);
+        assert_eq!(second["offset"], 1);
+        assert_ne!(first["items"], second["items"]);
+        assert_eq!(first["revision"], second["revision"]);
+        q["revision"] = json!("invalid");
+        assert!(call(&q).unwrap_err().contains("变化"));
+        q["revision"] = first["revision"].clone();
+        assert_eq!(second, call(&q).unwrap());
+        assert_eq!(STARTS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn one_session_per_host_and_idle_reaper() {
         let pool = Pool::default();
         let workers: Vec<_> = (0..8)

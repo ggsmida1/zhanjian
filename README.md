@@ -1,4 +1,4 @@
-# Workbench 0.2.0 · Windows x64 试用版
+# Workbench 0.2.1 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
@@ -8,7 +8,7 @@
 
 ## 第一次使用
 
-打开 Workbench.exe。在项目目录也可以使用“打开工作台.lnk”。本机需要 WebView2 Runtime 和 PATH 中的 Python 3.9+、Git。程序使用系统 OpenSSH。Windows 资源管理器中直接双击，无需安装 Rust 或 Node。
+解压后打开同一目录的 Workbench.exe。若保留了旧版快捷方式，请核对它指向的版本。本机需要 WebView2 Runtime 和 PATH 中的 Python 3.9+、Git。程序使用系统 OpenSSH。Windows 资源管理器中直接双击，无需安装 Rust 或 Node。
 
 1. 用 Ctrl+O 打开本地目录，可粘贴绝对路径或点击浏览。右侧展开文件，Ctrl+P 按文件名、相对路径或内容搜索，Ctrl+S 保存。Ctrl+B 收起侧栏，右下角切换左右。点击月亮切换主题。
 2. 切到 Git 后逐仓显示结果。点击仓库名称看近期提交。点击“暂存区”“工作区”分别看差异。点击文件名打开源文件。仅支持查看。状态覆盖根仓和一级目录，Android Repo 可用时使用 repo list -p。
@@ -44,6 +44,12 @@
 ## 开发
 
 Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。早期讨论和当前产品规划分开保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.2.1 更新
+
+- SSH 文件树展开目录时每次最多传输 250 项。点“继续加载”读取下一批。定位远处的文件会直接取目标页，可按需加载前面或中间的条目。目录排序或内容变动时，按提示刷新。选工程时仍显示该层全部目录。
+- Windows 本地搜索忽略目录时不区分大小写，避免误扫 OUT 等生成目录。Linux SSH 仍区分大小写。
+- 窄窗口会把当前终端滚动到可见区域。串口列表或连接迟到时会检查当前操作，发送途中保留新输入，切换工程后发送需核对目标。串口仅通过模拟验证。
 
 ## 0.2.0 更新
 

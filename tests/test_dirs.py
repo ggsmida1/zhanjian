@@ -122,3 +122,23 @@ class Directory(unittest.TestCase):
             result = self.query('find')
         self.assertTrue(result['partial'])
         self.assertEqual(result['reason'], 'timeout')
+
+    def test_ignore_case_matches_explicit_scope_and_visible_tree(self):
+        for name in ['.GIT', '.REPO', 'OUT', 'Target', 'NODE_MODULES', '__PYCACHE__', 'out.1']:
+            folder = self.root / name
+            folder.mkdir()
+            (folder / 'needle.c').write_text('needle')
+        params = dict(op='search', root=str(self.root), term='needle')
+        visible = {name for name, _ in host.handle(dict(op='ls', root=str(self.root)))['items']}
+        self.assertEqual('.GIT' in visible, os.name != 'nt')
+        self.assertEqual('.REPO' in visible, os.name != 'nt')
+        self.assertIn('OUT', visible)
+        for content in [False, True]:
+            rows = host.handle(dict(params, content=content))['items']
+            self.assertIn('out.1/needle.c', [row[0] for row in rows])
+            self.assertEqual(len(rows), 1 if os.name == 'nt' else 7)
+        if os.name == 'nt':
+            with self.assertRaisesRegex(ValueError, '忽略目录'):
+                host.handle(dict(params, scope='OUT'))
+        else:
+            self.assertEqual(host.handle(dict(params, scope='OUT'))['items'][0][0], 'OUT/needle.c')

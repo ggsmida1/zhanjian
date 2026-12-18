@@ -201,7 +201,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.0") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.1") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -414,7 +414,7 @@ let opening = 0;
 async function enter(target, ready = null) {
   const seq = ++opening,
     origin = dialog.open ? dialog.querySelector("form") : null;
-  const data = ready || (await api(target, "ls"));
+  const data = ready || (await api(target, "ls", "", target.host ? {limit: directoryPage} : {}));
   if (seq !== opening || (origin && (!dialog.open || !origin.isConnected)))
     return false;
   const c = {
@@ -430,6 +430,7 @@ async function enter(target, ready = null) {
       tabs: [],
       file: null,
       dirs: new Map(),
+      pages: new Map(),
       visible: new Map(),
       pending: new Map(),
       errors: new Map(),
@@ -441,7 +442,8 @@ async function enter(target, ready = null) {
     workspaces.set(k, x);
   }
   x.errors.delete("");
-  cacheDirectory(x, "", data.items);
+  x.pending.delete("");
+  cacheDirectory(x, "", data);
   x.ages.set("", Date.now());
   recent = [c, ...recent.filter((a) => identity(a) !== k)].slice(0, 12);
   put("recent", recent);
@@ -742,12 +744,22 @@ function preview(x, title, text, seq, g) {
 const directoryPage = 250;
 function tree(folder = "", depth = 0) {
   const entries = w.dirs.get(folder) || [];
-  const limit = w.visible.get(folder) || directoryPage;
+  const page = w.pages.get(folder);
+  const limit = page ? entries.length : w.visible.get(folder) || directoryPage;
+  const gap = (start, end, previous = false) => {
+    if (start >= end) return "";
+    const label = (previous ? "向前加载" : "继续加载") + " · 还有 " + (end - start) + " 项";
+    const middle = !previous && end < page.total;
+    return btn(previous ? "previousFiles" : middle ? "fillGap" : "moreFiles", label,
+      previous ? "ChevronUp" : "ChevronDown", "row", label,
+      middle ? JSON.stringify([folder, start]) : folder);
+  };
   const rows = entries.slice(0, limit)
-    .map(([n, d]) => {
+    .map(([n, d], index) => {
       let path = join(folder, n),
         opened = w.expanded.has(path);
       return (
+        (page?.gaps.has(index) ? gap(...page.gaps.get(index), !index) : "") +
         (d ? '<div class=folderRow>' : '') +
         '<button type=button class="row ' +
         (path === w.file?.path ? "on" : "") +
@@ -773,7 +785,7 @@ function tree(folder = "", depth = 0) {
         "<span class=ellipsis>" +
         esc(n) +
         "</span></button>" +
-        (d ? (/(^|\/)(?:out|target|node_modules|__pycache__)(\/|$)/.test(path) ? "" :
+        (d ? (/(^|\/)(?:out|target|node_modules|__pycache__)(\/|$)/.test(w.host ? path : path.toLowerCase()) ? "" :
           btn("findIn", "", "Search", "findIn", "在此目录搜索 · " + path, path)) + "</div>" : "") +
         (d && opened
           ? (w.pending.has(path) ? cap("正在读取…") : "") +
@@ -795,6 +807,7 @@ function tree(folder = "", depth = 0) {
       );
     })
     .join("");
+  if (page) return rows + gap(page.end, page.total);
   if (entries.length <= limit) return rows;
   const label = "继续显示 · 还有 " + (entries.length - limit) + " 项";
   return rows + btn("moreFiles", label, "ChevronDown", "row", label, folder);
@@ -818,16 +831,33 @@ function panel() {
   w.positions ??= {};
   displayedPanel = w.positions[side] ??= { top: 0 };
   const top = displayedPanel.top;
-  const warning = w.errors.has("")
+  const warning = w.pending.has("") ? cap("正在读取…") : w.errors.has("")
     ? btn("retryDirectory", "根目录刷新失败，显示缓存 · 重试", "RefreshCw", "bad row", w.errors.get(""), "")
     : "";
   html("list", side === "tree" ? cap(project(w)) + warning + tree() : gitView());
   $("list").scrollTop = top;
 }
-function cacheDirectory(x, path, items) {
+function cacheDirectory(x, path, data) {
+  let items = data.items;
+  const { revision, offset, total } = data;
+  if (revision && total > items.length) {
+    const old = x.pages.get(path);
+    const chunks = old?.revision === revision ? old.chunks : new Map();
+    chunks.set(offset, items);
+    const gaps = new Map();
+    let end = 0;
+    items = [];
+    for (const start of [...chunks.keys()].sort((a,b) => a-b)) {
+      if (start > end) gaps.set(items.length, [end, start]);
+      const rows = chunks.get(start);
+      items.push(...rows);
+      end = start + rows.length;
+    }
+    x.pages.set(path, {revision, total, chunks, gaps, end});
+  } else x.pages.delete(path);
   const prefix = path ? path + "/" : "";
   const children = new Set(items.filter(([, dir]) => dir).map(([name]) => name));
-  for (const store of [x.dirs, x.ages, x.visible, x.errors, x.pending, x.expanded]) {
+  for (const store of [x.dirs, x.pages, x.ages, x.visible, x.errors, x.pending, x.expanded]) {
     for (const key of store.keys()) {
       if (!key || !key.startsWith(prefix)) continue;
       const child = key.slice(prefix.length).split("/", 1)[0];
@@ -836,7 +866,7 @@ function cacheDirectory(x, path, items) {
   }
   x.dirs.set(path, items);
 }
-async function directory(path, force = false, x = w) {
+async function directory(path, force = false, x = w, options = {}) {
   if (!force && x.expanded.has(path)) {
     x.expanded.delete(path);
     panel();
@@ -860,10 +890,10 @@ async function directory(path, force = false, x = w) {
     return;
   }
   x.errors.delete(path);
-  const pending = api(x, "ls", path)
+  const pending = api(x, "ls", path, x.host ? {limit: directoryPage, ...options} : {})
     .then((data) => {
       if (x.pending.get(path) !== pending) return;
-      cacheDirectory(x, path, data.items);
+      cacheDirectory(x, path, data);
       x.ages.set(path, Date.now());
     })
     .catch((e) => {
@@ -897,7 +927,7 @@ async function revealPath(path, folder = false) {
     const index = () => (x.dirs.get(prefix) || []).findIndex(([name, d]) => !!d === dir && name === part);
     if (x.pending.has(prefix)) await x.pending.get(prefix);
     if (stale() || !x.expanded.has(prefix)) return;
-    if (index() < 0 || x.errors.has(prefix)) await directory(prefix, true, x);
+    if (index() < 0 || x.errors.has(prefix)) await directory(prefix, true, x, {anchor: part});
     if (stale() || x.errors.has(prefix) || !x.expanded.has(prefix)) return;
     const pos = index();
     if (pos < 0) return notify(folder ? "目录已变化，请刷新 Git 面板" : "文件路径已变化，无法定位 · " + path);
@@ -905,7 +935,7 @@ async function revealPath(path, folder = false) {
       x.visible.set(prefix, directoryPage * Math.ceil((pos + 1) / directoryPage));
     prefix = join(prefix, part);
     if (dir) {
-      if (!x.expanded.has(prefix)) await directory(prefix, false, x);
+      if (!x.expanded.has(prefix)) await directory(prefix, false, x, parts[i+1] ? {anchor: parts[i+1]} : {});
       else if (x.pending.has(prefix)) await x.pending.get(prefix);
       if (stale() || !x.expanded.has(prefix) || x.errors.has(prefix)) return;
     }
@@ -1405,6 +1435,7 @@ function bar() {
       btn("zoom", "", big ? "Minimize2" : "Maximize2", "", "放大 / 恢复") +
       btn("hide", "", "X", "", "隐藏面板"),
   );
+  if (mode === "shell") revealSession();
   if (focused && $("filter")) {
     $("filter").focus();
     $("filter").setSelectionRange(pos, pos);
@@ -1533,9 +1564,19 @@ async function newShell() {
     term.writeln(String(e));
   }
 }
-let shellCount = 0;
+let shellCount = 0, portRequest = 0;
 async function ports() {
-  let list = await io("", "ports");
+  const token = ++portRequest, tab = tabSeq, origin = dialog.querySelector("form");
+  const current = () => token === portRequest && tab === tabSeq && !serial &&
+    !dialog.open && origin === dialog.querySelector("form");
+  let list;
+  try {
+    list = await io("", "ports");
+  } catch (e) {
+    if (current()) throw e;
+    return;
+  }
+  if (!current()) return;
   form(
     "连接本机串口",
     "<p>8N1 · UTF-8　手动关联 " +
@@ -1575,23 +1616,41 @@ async function ports() {
         }
         append(s, dec.decode(bytes(data), { stream: true }));
       };
+      const origin = dialog.querySelector("form");
       await invoke("connect", { q: { id, port: s.port, baud: s.baud }, ch });
+      if (!origin.isConnected || !dialog.open || serial) {
+        await io(id, "close").catch((e) => notify(e, true));
+        return false;
+      }
       serial = s;
       tool("serial");
       head();
     },
   );
 }
+let serialDraft = 0;
+document.addEventListener("input", (event) => {
+  if (event.target.id === "line") serialDraft++;
+});
 async function send() {
   if (!serial || serial.closed) throw Error("串口未连接");
   const s = serial,
     input = $("line"),
+    draft = serialDraft,
+    value = input.value,
     data =
-      input.value +
+      value +
       { CRLF: "\r\n", LF: "\n", CR: "\r", 无: "" }[$("eol").value];
   const act = async () => {
-    await io(s.id, "write", { text: data });
-    input.value = "";
+    if (serial !== s || s.closed || s.closing) throw Error("串口未连接");
+    if (s.sending) throw Error("上一条仍在发送，请稍后重试");
+    s.sending = true;
+    try {
+      await io(s.id, "write", { text: data });
+      if (serial === s && draft === serialDraft && input.value === value) input.value = "";
+    } finally {
+      s.sending = false;
+    }
   };
   if (w && s.key !== identity(w))
     return form(
@@ -1602,8 +1661,14 @@ async function send() {
     );
   await act();
 }
+function revealSession() {
+  $("bar").querySelector('[data-action="session"].on')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 new ResizeObserver(() => {
-  if (mode === "shell" && shell) shell.fit.fit();
+  if (mode === "shell" && shell) {
+    shell.fit.fit();
+    revealSession();
+  }
   else if (mode) draw();
 }).observe($("bottom"));
 async function action(a, v = "") {
@@ -1620,7 +1685,13 @@ async function action(a, v = "") {
     dialog.close();
     return;
   }
-  if (a === "moreFiles") {
+  if (a === "fillGap" || a === "previousFiles" || a === "moreFiles") {
+    const [path, at] = a === "fillGap" ? JSON.parse(v) : [v];
+    const page = w.pages.get(path);
+    if (page) {
+      const offset = at ?? (a === "previousFiles" ? page.gaps.get(0)[1] - directoryPage : page.end);
+      return directory(path, true, w, {offset, revision:page.revision});
+    }
     w.visible.set(v, (w.visible.get(v) || directoryPage) + directoryPage);
     return panel();
   }
@@ -1694,14 +1765,23 @@ async function action(a, v = "") {
   }
   if (a === "serial") return serial ? tool("serial") : ports();
   if (a === "unplug") {
+    const s = serial;
+    if (!s || s.closing) return;
     return form(
       "断开串口？",
       "<p>尚未导出的串口缓冲会被清除。</p>",
       "断开",
       async () => {
-        await io(serial.id, "close");
+        if (serial !== s || s.closing) return;
+        s.closing = true;
+        try {
+          await io(s.id, "close");
+        } finally {
+          s.closing = false;
+        }
+        if (serial !== s) return;
         serial = null;
-        tool("");
+        if (mode === "serial") tool("");
         head();
       },
     );
