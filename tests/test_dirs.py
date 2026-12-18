@@ -58,6 +58,43 @@ class Directory(unittest.TestCase):
         self.assertEqual(result['reason'], 'limit')
         self.assertEqual(len(result['items']), 200)
 
+    def test_relative_paths_and_content_separators(self):
+        for folder in ['drivers/media', 'vendor/media', 'drivers/out', 'drivers/media/camera']:
+            path = self.root / folder
+            path.mkdir(parents=True)
+            (path / 'sensor.c').write_bytes(b'const char *path="media/sensor";')
+
+        def paths(term, content=False):
+            result = self.query(term, content)
+            self.assertFalse(result['partial'])
+            return [row[0] for row in result['items']]
+
+        self.assertEqual(paths('MEDIA/sensor'), ['drivers/media/sensor.c', 'vendor/media/sensor.c'])
+        self.assertEqual(paths(r'drivers\media\sensor.c'), ['drivers/media/sensor.c'])
+        self.assertEqual(paths('drivers/'), ['drivers/media/sensor.c', 'drivers/media/camera/sensor.c'])
+        self.assertEqual(paths('camera'), [])
+        self.assertEqual(paths('sensor'), ['drivers/media/sensor.c', 'drivers/media/camera/sensor.c',
+                                           'vendor/media/sensor.c'])
+        self.assertEqual(paths(r'media\sensor', content=True), [])
+        self.assertEqual(len(paths('media/sensor', content=True)), 3)
+
+    def test_scoped_search_only_visits_requested_subtree(self):
+        scope = 'kernel/驱动 程序'
+        for folder in [scope, 'vendor', scope + '/out']:
+            path = self.root / folder
+            path.mkdir(parents=True)
+            (path / 'sensor.c').write_bytes(b'probe();')
+        params = dict(op='search', root=str(self.root), scope=scope)
+        with patch.object(os, 'scandir', wraps=os.scandir) as calls:
+            rows = host.handle(dict(params, term='probe', content=True))['items']
+            self.assertEqual([Path(c.args[0]) for c in calls.call_args_list], [self.root / scope])
+        self.assertEqual(rows, [[scope+'/sensor.c', 1, 'probe();']])
+        self.assertEqual(host.handle(dict(params, term=r'驱动 程序\sen'))['items'][0][0], rows[0][0])
+        for forbidden in ['kernel/../vendor', str(self.root), 'kernel//vendor', 'kernel/.',
+                          scope+'/out', 'invalid', 'vendor/sensor.c', '../', 'C:/', None]:
+            with self.subTest(scope=forbidden), self.assertRaises(ValueError):
+                host.handle(dict(params, scope=forbidden, term='sensor'))
+
     def test_preview_for_long_line(self):
         p = self.root / 'test.c'
         p.write_text('first\n'+'x'*600+'needle'+'y'*600, encoding='utf8')

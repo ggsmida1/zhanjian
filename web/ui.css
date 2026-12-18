@@ -267,6 +267,18 @@ aside {
   padding: 5px 7px;
   gap: 6px;
 }
+.folderRow { display: flex; align-items: center; position: relative; }
+.folderRow .row { min-width: 0; }
+.folderRow .findIn {
+  position: absolute;
+  right: 0;
+  padding: 5px;
+  color: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+}
+.folderRow:hover .findIn, .folderRow:focus-within .findIn { opacity: 1; pointer-events: auto; }
+.folderRow:hover .row:not(:only-child), .folderRow:focus-within .row:not(:only-child) { padding-right: 28px; }
 .row svg {
   color: var(--sub);
   width: 15px;
@@ -467,9 +479,22 @@ textarea {
   font-family: Consolas, monospace;
 }
 #results {
-  max-height: 48vh;
+  max-height: min(42vh, max(100px, 83vh - 290px));
   overflow: auto;
-  margin-top: 10px;
+  scrollbar-width: thin;
+}
+#results:empty, #searchState:empty, #message:empty {
+  display: none;
+}
+#searchState {
+  color: var(--sub);
+  font-size: 12px;
+}
+#results mark { background: transparent; color: var(--accent); font-weight: bold; text-decoration: underline; }
+#results code {
+  margin-top: 4px;
+  font: 12px Consolas, monospace;
+  white-space: pre;
 }
 #toast {
   position: fixed;

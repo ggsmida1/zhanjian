@@ -137,6 +137,7 @@ let recent = read("recent", []),
   mode = "",
   big = false,
   back = [],
+  forward = [],
   dark = read("dark", false),
   left = read("left", false),
   tabSeq = 0,
@@ -200,7 +201,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.15") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.0") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -240,6 +241,7 @@ function head() {
       (back.length
         ? btn("back", "返回", "ArrowLeft", "", "返回上一处 Alt+←")
         : "") +
+      (forward.length ? btn("forward", "", "ArrowRight", "", "前进 Alt+→") : "") +
       btn("projects", w ? project(w) : "选择工程", "ChevronDown") +
       (w
         ? '<span title="' +
@@ -298,6 +300,20 @@ function footer() {
   );
 }
 ed.onDidChangeCursorPosition(footer);
+// A new input target wins over pending reads, previews and navigation.
+$("terms").addEventListener("focusin", () => { tabSeq++; });
+ed.onDidChangeModelContent(() => { tabSeq++; });
+function tabLabel(file) {
+  const title = file.title + (file.dirty ? " •" : "");
+  if (!file.path) return title;
+  const peers = w.tabs.filter(f => f !== file && f.path && f.title === file.title);
+  if (!peers.length) return title;
+  const parent = file.path.split("/").slice(0, -1);
+  let depth = 1;
+  while (depth < parent.length && peers.some(f => f.path.endsWith("/" + parent.slice(-depth).join("/") + "/" + file.title) ||
+    f.path === parent.slice(-depth).join("/") + "/" + file.title)) depth++;
+  return title + " · " + (parent.slice(-depth).join("/") || ".");
+}
 function tabs() {
   html(
     "tabs",
@@ -309,7 +325,7 @@ function tabs() {
           '">' +
           btn(
             "tab",
-            f.title + (f.dirty ? " •" : ""),
+            tabLabel(f),
             "FileCode2",
             "",
             f.path || f.title,
@@ -345,6 +361,7 @@ function showFile(f, line = 0, column = 1) {
           ) +
           "</span>" +
           fill +
+          (f.path ? btn("reveal", "", "LocateFixed", "", "在文件树中定位 Ctrl+Shift+E") : "") +
           (f.ro ? "只读" : btn("reload", "", "RefreshCw", "", "重新读取文件"))
       : esc(address(w)),
   );
@@ -362,10 +379,11 @@ function showFile(f, line = 0, column = 1) {
   ed.focus();
   footer();
 }
-function remember() {
+function remember(stack = back, navigating = false) {
   if (w) {
     if (w.file) w.file.view = ed.saveViewState();
-    back.push({
+    if (!navigating) forward.length = 0;
+    stack.push({
       w,
       file: w.file,
       mode,
@@ -375,7 +393,7 @@ function remember() {
       shell,
       view: w.file?.view,
     });
-    if (back.length > 40) back.shift();
+    if (stack.length > 40) stack.shift();
     head();
   }
 }
@@ -620,7 +638,7 @@ async function openFile(path, line = 0, force = false, column = 1, track = false
     if (previous) {
       f.view = previous.view;
       x.tabs.splice(x.tabs.indexOf(previous), 1, f);
-      for (const entry of back) if (entry.file === previous) entry.file = f;
+      for (const entry of [...back, ...forward]) if (entry.file === previous) entry.file = f;
       previous.m.dispose();
     } else x.tabs.push(f);
     m.onDidChangeContent(() => {
@@ -701,8 +719,12 @@ function closeTab(i, discard = false) {
       },
     );
   back = back.filter((entry) => entry.file !== f);
+  forward = forward.filter((entry) => entry.file !== f);
   w.tabs.splice(i, 1);
-  if (w.file === f) showFile(w.tabs[i] || w.tabs.at(-1));
+  if (w.file === f) {
+    showFile(w.tabs[i] || w.tabs.at(-1));
+    if (side === "tree") panel();
+  }
   f.m.dispose();
   tabs();
   head();
@@ -726,6 +748,7 @@ function tree(folder = "", depth = 0) {
       let path = join(folder, n),
         opened = w.expanded.has(path);
       return (
+        (d ? '<div class=folderRow>' : '') +
         '<button type=button class="row ' +
         (path === w.file?.path ? "on" : "") +
         '" data-action="' +
@@ -750,6 +773,8 @@ function tree(folder = "", depth = 0) {
         "<span class=ellipsis>" +
         esc(n) +
         "</span></button>" +
+        (d ? (/(^|\/)(?:out|target|node_modules|__pycache__)(\/|$)/.test(path) ? "" :
+          btn("findIn", "", "Search", "findIn", "在此目录搜索 · " + path, path)) + "</div>" : "") +
         (d && opened
           ? (w.pending.has(path) ? cap("正在读取…") : "") +
             (w.errors.has(path)
@@ -855,42 +880,148 @@ async function directory(path, force = false, x = w) {
   redraw();
   return pending;
 }
-let results = [];
-function search() {
-  let x = w;
+async function revealPath(path, folder = false) {
+  const x = w, request = ++tabSeq, token = ++historySeq;
+  const stale = () => request !== tabSeq || token !== historySeq || w !== x || side !== "tree";
+  side = "tree";
+  if (big) {
+    big = false;
+    displayTool();
+  } else panel();
+  head();
+  if (!folder) ed.focus();
+  let prefix = "";
+  const parts = path.split("/");
+  for (const [i, part] of parts.entries()) {
+    const dir = folder || i < parts.length - 1;
+    const index = () => (x.dirs.get(prefix) || []).findIndex(([name, d]) => !!d === dir && name === part);
+    if (x.pending.has(prefix)) await x.pending.get(prefix);
+    if (stale() || !x.expanded.has(prefix)) return;
+    if (index() < 0 || x.errors.has(prefix)) await directory(prefix, true, x);
+    if (stale() || x.errors.has(prefix) || !x.expanded.has(prefix)) return;
+    const pos = index();
+    if (pos < 0) return notify(folder ? "目录已变化，请刷新 Git 面板" : "文件路径已变化，无法定位 · " + path);
+    if (pos >= (x.visible.get(prefix) || directoryPage))
+      x.visible.set(prefix, directoryPage * Math.ceil((pos + 1) / directoryPage));
+    prefix = join(prefix, part);
+    if (dir) {
+      if (!x.expanded.has(prefix)) await directory(prefix, false, x);
+      else if (x.pending.has(prefix)) await x.pending.get(prefix);
+      if (stale() || !x.expanded.has(prefix) || x.errors.has(prefix)) return;
+    }
+  }
+  panel();
+  const kind = folder ? "dir" : "file";
+  $("list").querySelector('[data-action="' + kind + '"][data-value="' + CSS.escape(path) + '"]')
+    ?.scrollIntoView({ block: "center", inline: "nearest" });
+}
+// Only one host scan at a time. Re-check intent after any earlier scan finishes.
+let activeSearch = null;
+function previewMatch(text, term) {
+  const at = text.toLowerCase().indexOf(term.toLowerCase());
+  if (at < 0) return esc(text);
+  const start = Math.max(0, at - 12);
+  return (start ? "…" : "") + esc(text.slice(start, at)) + "<mark>" +
+    esc(text.slice(at, at + term.length)) + "</mark>" + esc(text.slice(at + term.length));
+}
+function search(scope = "") {
+  const x = w;
   if (!x) return projects();
+  let generation = 0, selected = -1;
   form(
     "查找 · " + project(x),
-    '<div class=line><select name=type style="width:115px"><option value=name>文件名</option><option value=body>内容</option></select><input name=term placeholder="输入关键词后回车" required></div><small>跳过 .git、.repo、out、依赖和构建目录。文本限 UTF-8、4 MiB。</small><div id=results></div>',
+    '<div class=line><small class=ellipsis title="' + esc(address(x)) + '">' + esc(address(x)) + '</small></div>' +
+      (scope ? '<div class=line id=scope><span class=ellipsis title="' + esc(scope) + '">仅搜索　' + esc(scope) + '</span>' + fill +
+        btn("clearScope", "整个工程", "X", "", "取消目录限制，搜索整个工程") + '</div>' : '') +
+      '<div class=line><select name=type aria-label="搜索类型" style="width:145px"><option value=name>文件名或路径</option><option value=body>内容</option></select>' +
+      '<input name=term aria-label="搜索关键词" role=combobox aria-controls=results aria-expanded=false autocomplete=off spellcheck=false placeholder="输入关键词后回车" required></div>' +
+      '<small>跳过 .git、.repo、out、target、node_modules、__pycache__ 和链接。内容限 4 MiB 内 UTF-8 文本。最多 200 条，扫描限时 10 秒。</small>' +
+      '<div id=searchState role=status></div><div id=results role=listbox aria-label="匹配结果"></div>',
     "搜索",
     async (d) => {
-      let box = $("results");
-      box.textContent = "搜索中…";
-      let r = await api(x, "search", "", {
-        term: d.term,
-        content: d.type === "body",
-      });
-      if (!box.isConnected) return false;
-      results = r.items;
-      const reason = { limit: "已达结果上限", timeout: "搜索超时", io: "部分路径不可读" }[r.reason];
-      const note = r.partial ? " · " + (reason || "已截断") : "";
-      box.innerHTML =
-        cap(results.length + " 个结果" + note) +
-        results
-          .map(([p, l, t], i) =>
-            item(
-              "result",
-              base(p) + (t ? " · " + l : ""),
-              p + "　" + t,
-              "FileCode2",
-              i,
-            ),
-          )
-          .join("");
+      reset();
+      const token = generation;
+      const current = () => token === generation && box.isConnected && dialog.open && x === w;
+      try {
+        if (activeSearch) {
+          state.textContent = "等待上一次搜索结束…";
+          await activeSearch;
+          if (!current()) return false;
+        }
+        state.textContent = "正在搜索…";
+        const content = d.type === "body";
+        const request = api(x, "search", "", { term: d.term, content, scope });
+        activeSearch = request.then(() => { activeSearch = null; }, () => { activeSearch = null; });
+        const r = await request;
+        if (!current()) return false;
+        const reason = { limit: "达到结果上限", timeout: "搜索超时", io: "部分路径不可读" }[r.reason];
+        const note = r.partial ? " · " + (reason || "已截断") : "";
+        state.textContent = (r.items.length ? r.items.length + " 个结果" : "未找到匹配项") + note +
+          (r.items.length ? "　↑↓ 选择　回车打开" : "");
+        box.innerHTML = r.items.map(([path, line, snippet], i) =>
+          '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
+          '" data-action=result data-value="' + i + '" title="' + esc(path) + '">' + ICONS.FileCode2 +
+          '<span class=double><strong>' + esc(base(path)) + (content ? " · " + line : "") + '</strong>' +
+          (content ? '<code>' + previewMatch(snippet, d.term) + '</code>' : '') + '<small>' + esc(path) + '</small></span></button>'
+        ).join("");
+        box.scrollTop = 0;
+        box.hits = r.items;
+        if (r.items.length) select(0);
+      } catch (e) {
+        if (current()) {
+          state.textContent = "";
+          throw e;
+        }
+      }
       return false;
     },
   );
-  dialog.querySelector("input").focus();
+  const box = $("results"), state = $("searchState"), input = dialog.querySelector("[name=term]");
+  function reset() {
+    generation++;
+    selected = -1;
+    box.hits = [];
+    box.replaceChildren();
+    state.textContent = "";
+    $("message").textContent = "";
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
+  function select(index) {
+    const previous = box.children[selected];
+    previous?.classList.remove("on");
+    previous?.setAttribute("aria-selected", "false");
+    selected = index;
+    const row = box.children[index];
+    row.classList.add("on");
+    row.setAttribute("aria-selected", "true");
+    input.setAttribute("aria-expanded", "true");
+    input.setAttribute("aria-activedescendant", row.id);
+    row.scrollIntoView({ block: "nearest" });
+  }
+  const changed = () => {
+    reset();
+    dialog.querySelector("[type=submit]").disabled = false;
+  };
+  input.oninput = changed;
+  dialog.querySelector("[name=type]").onchange = changed;
+  if (scope) $("scope").querySelector("button").onclick = () => {
+    scope = "";
+    $("scope").remove();
+    changed();
+    input.focus();
+  };
+  input.onkeydown = (e) => {
+    if (e.isComposing || e.keyCode === 229 || selected < 0) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      select(Math.max(0, Math.min(box.children.length - 1, selected + (e.key === "ArrowDown" ? 1 : -1))));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      box.children[selected].click();
+    }
+  };
+  input.focus();
 }
 function gitView() {
   let g = w.git;
@@ -1160,7 +1291,7 @@ const ioTheme = () => ({
   cursor: dark ? "#84e0ca" : "#096b5d",
   selectionBackground: dark ? "#40615e" : "#bbdad6",
 });
-function displayTool() {
+function displayTool(focusTerminal = true) {
   hide("upper", !!mode && big);
   hide("bottom", !mode);
   panel();
@@ -1193,7 +1324,7 @@ function displayTool() {
     if (term && shell) {
       if (shell.key === identity(w) && !shell.closed) w.lastShellId = shell.id;
       shell.fit.fit();
-      shell.term.focus();
+      if (focusTerminal) shell.term.focus();
     } else relog();
   }
 }
@@ -1518,9 +1649,11 @@ async function action(a, v = "") {
     if (w && identity(w) === identity(target)) $("toast").textContent = "";
     return;
   }
+  if (a === "findIn") return search(v);
   if (a === "search") return search();
   if (a === "result") {
-    return openFile(results[v][0], results[v][1], false, 1, true);
+    const [path, line] = $("results").hits[v];
+    return openFile(path, line, false, 1, true);
   }
   if (a === "theme") {
     dark = !dark;
@@ -1537,9 +1670,11 @@ async function action(a, v = "") {
     head();
     return;
   }
-  if (a === "back") {
-    const b = back.pop();
+  if (a === "back" || a === "forward") {
+    const backwards = a === "back";
+    const b = (backwards ? back : forward).pop();
     if (!b) return;
+    remember(backwards ? forward : back, true);
     switchTo(b.w, false);
     side = b.side;
     active = b.active;
@@ -1547,12 +1682,13 @@ async function action(a, v = "") {
       ? b.shell
       : null;
     mode = b.mode === "shell" && !shell ? "" : b.mode;
-    big = b.big;
+    big = !!mode && b.big;
     if (b.file && w.tabs.includes(b.file)) {
       showFile(b.file);
       if (b.view) ed.restoreViewState(b.view);
     }
-    displayTool();
+    // Reading history must leave typing in the restored editor, even with a terminal below it.
+    displayTool(big || !w.file);
     head();
     return;
   }
@@ -1630,8 +1766,10 @@ async function action(a, v = "") {
   if (a === "toggle" || a === "tree" || a === "git") {
     historySeq++;
     side = a === "toggle" ? (side ? "" : "tree") : a;
-    big = false;
-    displayTool();
+    if (big) {
+      big = false;
+      displayTool(false);
+    } else panel();
     head();
     if (side === "git" && !w.git) await scan();
     return;
@@ -1654,7 +1792,11 @@ async function action(a, v = "") {
     }
     return;
   }
-  if (a === "dir") return directory(v);
+  if (a === "reveal" && w.file?.path) return revealPath(w.file.path);
+  if (a === "dir") {
+    historySeq++;
+    return directory(v);
+  }
   if (a === "file") return openFile(v);
   if (a === "tab") return showFile(w.tabs[+v]);
   if (a === "untab") return closeTab(+v);
@@ -1748,31 +1890,7 @@ async function action(a, v = "") {
       r = g.repos[i],
       a1 = r.items[j];
     if (a === "changed" && a1.name.endsWith("/")) {
-      const path = join(r.path, a1.name.slice(0, -1));
-      const request = ++tabSeq;
-      const stale = () => request !== tabSeq || w !== x || side !== "tree";
-      side = "tree";
-      panel();
-      let prefix = "";
-      for (const part of path.split("/")) {
-        if (stale()) return;
-        const index = () => (x.dirs.get(prefix) || []).findIndex(([name, dir]) => dir && name === part);
-        if (index() < 0) await directory(prefix, true, x);
-        if (stale()) return;
-        const pos = index();
-        if (pos < 0) return notify("目录已变化，请刷新 Git 面板");
-        if (pos >= (x.visible.get(prefix) || directoryPage))
-          x.visible.set(prefix, directoryPage * Math.ceil((pos + 1) / directoryPage));
-        prefix = join(prefix, part);
-        if (!x.expanded.has(prefix)) await directory(prefix, false, x);
-        else if (x.pending.has(prefix)) await x.pending.get(prefix);
-        if (x.errors.has(prefix)) return;
-      }
-      if (stale()) return;
-      panel();
-      $("list").querySelector('[data-action="dir"][data-value="' + CSS.escape(path) + '"]')
-        ?.scrollIntoView({ block: "center" });
-      return;
+      return revealPath(join(r.path, a1.name.slice(0, -1)), true);
     }
     if (a === "changed" && !a1.state.includes("D"))
       return openFile(join(r.path, a1.name));
@@ -1807,8 +1925,12 @@ document.addEventListener(
     }
     if (e.target.closest(".xterm") && !e.shiftKey) return;
     let a =
-      e.altKey && e.key === "ArrowLeft"
+      e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "e" && w?.file?.path && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
+        ? "reveal"
+        : e.altKey && e.key === "ArrowLeft"
         ? "back"
+        : e.altKey && e.key === "ArrowRight"
+          ? "forward"
         : e.ctrlKey
           ? { s: "save", b: "toggle", o: "projects", p: "search" }[
               e.key.toLowerCase()

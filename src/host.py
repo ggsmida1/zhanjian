@@ -134,6 +134,11 @@ def search(root, q):
     if not term:
         raise ValueError('请输入搜索内容')
     content = q.get('content')
+    # Keep basename queries narrow. Pasted relative paths can use either
+    # separator, including Windows paths pasted into an SSH project.
+    by_path = not content and ('/' in term or '\\' in term)
+    if by_path:
+        term = term.replace('\\', '/')
     result = []
     skipped = 0
     deadline = time.monotonic() + 10
@@ -145,7 +150,26 @@ def search(root, q):
 
     # Close the directory before descending. Keep DirEntry's cached file
     # attributes instead of calling Path.stat several times per file.
-    pending = [(str(root), '')]
+    scope = q.get('scope', '')
+    folder = root
+    if not isinstance(scope, str):
+        raise ValueError('搜索范围必须是工程内目录')
+    if scope:
+        for part in scope.split('/'):
+            if (part in ('', '.', '..') or part in SKIP or '\\' in part or
+                    (os.name == 'nt' and (':' in part or part.rstrip(' .') != part
+                                          or part.lower() in SKIP))):
+                raise ValueError('搜索范围无效或属于忽略目录')
+            folder = folder / part
+            try:
+                info = folder.lstat()
+            except OSError as exc:
+                raise ValueError('搜索目录不存在或不可访问') from exc
+            if not stat.S_ISDIR(info.st_mode) or (os.name == 'nt' and
+                    info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError('请在普通目录搜索，链接或文件不支持')
+        child(root, scope)
+    pending = [(str(folder), scope + '/' if scope else '')]
     while pending:
         if time.monotonic() > deadline:
             return finish('timeout')
@@ -165,8 +189,10 @@ def search(root, q):
                         if entry.is_dir(follow_symlinks=False):
                             if entry.name not in SKIP:
                                 dirs.append(entry)
-                        elif (content or term in entry.name.lower()) and entry.is_file(follow_symlinks=False):
-                            files.append(entry)
+                        else:
+                            name = prefix + entry.name if by_path else entry.name
+                            if (content or term in name.lower()) and entry.is_file(follow_symlinks=False):
+                                files.append(entry)
                     except OSError:
                         skipped += 1
         except OSError:

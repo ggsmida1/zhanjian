@@ -86,7 +86,7 @@ function installMock() {
         return { root: q.root, items: [["driver.c", false]] };
       case "read":
         return {
-          text: "// " + q.root + " " + q.path + "\nint line2;\nint line3;\n",
+          text: mock.longFile || "// " + q.root + " " + q.path + "\nint line2;\nint line3;\n",
           hash: "fixture",
         };
       case "save":
@@ -96,6 +96,7 @@ function installMock() {
         }
         return "saved";
       case "search":
+        if (mock.hits) return { items: mock.hits, partial: false };
         return { items: [["src/driver.c", 3, "int line3;"]], partial: false };
       case "repos":
         if (mock.deep) return {dirs:["src"],scope:"fixture"};
@@ -852,6 +853,109 @@ test("Git folder reveal drops a delayed jump after a file click", async (t) => {
   assert.equal(await p.evaluate(()=>mock.calls.some(q=>q.path==="src/folder299")),false);
 });
 
+for (const source of ["file", "Git diff", "file with existing terminal"]) {
+  test("slow " + source + " never steals terminal typing", async (t) => {
+    const { p, open, click, hold, waiting, release, current } = await app(t);
+    const existing = source === "file with existing terminal";
+    await open();
+    await click("file", "a.c");
+    if (existing) {
+      await click("shell");
+      await release("connect");
+    }
+    if (source === "Git diff") {
+      await click("git");
+      await hold("slow", { op: "diff" });
+      await click("work");
+    } else {
+      await hold("slow", { op: "read", path: "b.c" });
+      await click("file", "b.c");
+    }
+    await waiting("slow");
+    if (existing) await p.locator(".xterm-helper-textarea").focus();
+    else {
+      await click("shell");
+      await release("connect");
+    }
+    await release("slow");
+    await p.keyboard.type("x");
+    assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "x"]]);
+    assert.equal(await current(), "a.c");
+  });
+}
+
+test("typing in the current editor cancels a pending file change", async (t) => {
+  const { p, open, click, hold, waiting, release, current } = await app(t);
+  await open();
+  await click("file", "a.c");
+  await hold("slow", { op: "read", path: "b.c" });
+  await click("file", "b.c");
+  await waiting("slow");
+  await p.locator("#editor textarea.inputarea").focus();
+  await p.keyboard.type("X");
+  await release("slow");
+  await p.keyboard.type("Y");
+  assert.equal(await current(), "a.c");
+  await click("save");
+  const saved = await p.evaluate(() => mock.calls.find(q => q.op === "save"));
+  assert.equal(saved.path, "a.c");
+  assert.match(saved.text, /^XY/);
+});
+
+
+test("navigation from editor with a visible terminal keeps typing in editor", async (t) => {
+  const { open, click, p, get, current, release } = await app(t);
+  await open();
+  await click("file", "a.c");
+  await click("shell");
+  await release("connect");
+  await p.locator("#editor textarea.inputarea").focus();
+  await p.keyboard.press("Control+p");
+  await p.fill("dialog [name=term]", "driver");
+  await p.keyboard.press("Enter");
+  await get("result").waitFor();
+  await p.keyboard.press("Enter");
+  assert.equal(await current(), "src/driver.c");
+  await p.keyboard.press("Alt+ArrowLeft");
+  assert.equal(await current(), "a.c");
+  await p.keyboard.type("X");
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  await p.keyboard.press("Alt+ArrowRight");
+  assert.equal(await current(), "src/driver.c");
+  await p.keyboard.type("Y");
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+});
+test("sidebar changes never redirect editor typing to a visible terminal", async (t) => {
+  const { open, click, p, release } = await app(t);
+  await open();
+  await click("shell");
+  await release("connect");
+  await click("file", "a.c");
+  await p.keyboard.press("Control+b");
+  await p.keyboard.type("X");
+  await p.keyboard.press("Control+b");
+  await p.keyboard.type("Y");
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  await click("save");
+  assert.match(await p.evaluate(() => mock.calls.find(q => q.op === "save").text), /^XY/);
+});
+test("returning after a maximized foreign terminal keeps the local tree and editor visible", async (t) => {
+  const { open, click, p, get, release, current } = await app(t);
+  await open("/primary");
+  await click("shell");
+  await release("connect");
+  await open("/secondary");
+  await click("file", "a.c");
+  await click("shell");
+  await release("connect");
+  await click("session", "0");
+  await click("zoom");
+  await open("/third");
+  await click("back");
+  assert.equal(await p.isVisible("#terms"), false);
+  assert.equal(await current(), "a.c");
+  assert.equal(await get("file", "a.c").isVisible(), true);
+});
 test("terminal input waits for session registration", async (t) => {
   const { p, click, open, waiting, release } = await app(t);
   await open();
@@ -1015,4 +1119,192 @@ test("a delayed close cannot hide another project's active terminal", async (t) 
   assert.match(await p.innerText("#bar .on"), /boardB/);
   await p.keyboard.type("x");
   assert.deepEqual(await p.evaluate(() => mock.keys), [[b, "x"]]);
+});
+
+async function searchFor(ui, hits, pick = 0) {
+  const { p, click } = ui;
+  await p.evaluate((items) => mock.hits = items, hits);
+  await click("search");
+  await p.fill("dialog [name=term]", hits[0][0].split("/").pop());
+  await p.keyboard.press("Enter");
+  await click("result", String(pick));
+}
+test("reveal current file expands only its ancestors, including paged entries", async (t) => {
+  const ui = await app(t), { p, click, open, get } = ui;
+  await open();
+  await p.evaluate(() => mock.large = true);
+  await searchFor(ui, [["src/499.c", 1, ""]]);
+  assert.equal(await get("reveal").count(), 1);
+  await click("reveal");
+  const target = get("file", "src/499.c");
+  await target.waitFor();
+  assert.ok(await target.evaluate(el => el.classList.contains("on") && el.getBoundingClientRect().bottom <= el.closest("#list").getBoundingClientRect().bottom));
+  assert.ok(await p.evaluate(() => !!document.activeElement.closest(".monaco-editor")));
+  await click("toggle");
+  await p.keyboard.press("Control+Shift+e");
+  await target.waitFor();
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === "ls").map(q => q.path)), ["", "src"]);
+});
+test("reveal stops when the user collapses a loading ancestor", async (t) => {
+  const ui = await app(t), { p, click, open, get, hold, waiting, release } = ui;
+  await open();
+  await p.evaluate(() => mock.large = true);
+  await searchFor(ui, [["src/sub/driver.c", 1, ""]]);
+  await hold("ancestor", { op:"ls", path:"src" });
+  await click("reveal");
+  await waiting("ancestor");
+  await click("dir", "src");
+  await release("ancestor");
+  assert.equal(await get("dir", "src").getAttribute("aria-expanded"), "false");
+  assert.equal(await p.evaluate(() => mock.calls.some(q => q.path === "src/sub")), false);
+});
+test("same-name tabs show the shortest distinguishing parent and keep drafts", async (t) => {
+  const ui = await app(t), { p, click, open, get } = ui;
+  await open();
+  await p.setViewportSize({width: 810, height: 600});
+  await click("file", "a.c");
+  await p.keyboard.type("draft");
+  for (const path of ["src/board/a.c", "drivers/board/a.c", "other/a.c"]) {
+    await searchFor(ui, [[path, 1, ""]]);
+  }
+  const names = () => p.locator("#tabs [data-action=tab]").allTextContents();
+  assert.deepEqual(await names(), ["a.c • · .", "a.c · src/board", "a.c · drivers/board", "a.c · other"]);
+  assert.ok(await get("tab", "3").evaluate(el => el.getBoundingClientRect().right <= el.closest("#tabs").getBoundingClientRect().right));
+  await click("untab", "2");
+  assert.equal((await names())[1], "a.c · board");
+  await click("untab", "2");
+  await click("untab", "1");
+  assert.deepEqual(await names(), ["a.c •"]);
+  assert.equal(await get("file","a.c").evaluate(el => el.classList.contains("on")), true);
+});
+
+test("search keyboard keeps the query focused and opens the selected line once", async t => {
+  const { open, click, p, current, get } = await app(t);
+  await open();
+  await click("file", "a.c");
+  await p.evaluate(() => mock.hits = [["b.c", 2, "line2"], ["src/driver.c", 3, "int line3;"]]);
+  await p.keyboard.press("Control+p");
+  await p.selectOption("dialog select", "body");
+  await p.fill("dialog [name=term]", "line");
+  await p.keyboard.press("Enter");
+  await get("result").waitFor();
+  assert.equal(await get("result", "0").getAttribute("aria-selected"), "true");
+  await p.keyboard.press("ArrowDown");
+  assert.equal(await get("result", "1").getAttribute("aria-selected"), "true");
+  assert.equal(await p.evaluate(() => document.activeElement.name), "term");
+  await p.locator('[name=term]').dispatchEvent("keydown", {key:"Enter", isComposing:true});
+  assert.equal(await p.locator('dialog').isVisible(), true);
+  await p.keyboard.press("Enter");
+  assert.equal(await current(), "src/driver.c");
+  assert.match(await p.innerText("#status"), /行\s*3/);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "search").length), 1);
+  await p.keyboard.press("Alt+ArrowLeft");
+  assert.equal(await current(), "a.c");
+});
+test("editing a search discards delayed results and changing mode clears stale hits", async t => {
+  const { open, click, p, hold, waiting, release, get } = await app(t);
+  await open();
+  await click("search");
+  await hold("old", {op:"search"});
+  const field = p.locator('dialog [name=term]');
+  await field.fill("old");
+  await field.press("Enter");
+  await waiting("old");
+  await field.fill("new");
+  await release("old");
+  assert.equal(await get("result").count(), 0);
+  await field.press("Enter");
+  await get("result").waitFor();
+  await p.selectOption("dialog select", "body");
+  assert.equal(await get("result").count(), 0);
+  assert.match(await p.innerText("dialog"), /boardA/);
+  await p.keyboard.press("Escape");
+  assert.equal(await p.locator('dialog').isVisible(), false);
+});
+
+test("reading selection and scroll survive an engineering round trip and forward navigation", async t => {
+  const ui = await app(t), {p, open, click, get, current} = ui;
+  await open();
+  await p.evaluate(() => mock.longFile = Array.from({length: 500}, (_, i) => "int value_" + (i+1) + " = 0;").join("\n"));
+  await click("file", "a.c");
+  await searchFor(ui, [["a.c", 267, "int value_267 = 0;"]]);
+  await p.keyboard.press("Shift+End");
+  await p.waitForFunction(() => document.querySelector('.view-lines').innerText.includes('value_267'));
+  const first = () => p.locator('.view-lines .view-line').first().textContent();
+  const before = await first();
+  await open("/boardB");
+  await click("file", "b.c");
+  await p.keyboard.press("Control+End");
+  await p.keyboard.press("Alt+ArrowLeft");
+  assert.equal(await current(), "a.c");
+  await p.waitForFunction(() => document.querySelector('.view-lines').innerText.includes('value_267'));
+  assert.equal(await first(), before);
+  await p.keyboard.type("REPLACED");
+  await p.keyboard.press("Control+s");
+  await p.waitForFunction(() => mock.calls.some(q => q.op === 'save'));
+  assert.equal(await p.evaluate(() => mock.calls.find(q => q.op === 'save').text.split('\n')[266]), "REPLACED");
+  assert.equal(await get("forward").count(), 1);
+  await p.keyboard.press("Alt+ArrowRight");
+  assert.equal(await current(), "b.c");
+  assert.match(await p.innerText("#status"), /行\s*500/);
+  await click("back");
+  await searchFor(ui, [["b.c", 4, ""]]);
+  assert.equal(await get("forward").count(), 0);
+  assert.match(await p.innerText("#crumb"), /boardA/);
+});
+
+test("folder search from tree limits scope and can return to the project", async t => {
+  const { open, click, p, get } = await app(t);
+  await open();
+  await get('dir','src').hover();
+  assert.equal(await get('findIn','src').count(), 1);
+  await click('findIn','src');
+  assert.match(await p.innerText('dialog'), /src/);
+  const input = p.locator('dialog [name=term]');
+  await input.fill('driver');
+  await input.press('Enter');
+  await get('result').waitFor();
+  await click('clearScope');
+  assert.equal(await get('result').count(), 0);
+  assert.equal(await input.inputValue(), 'driver');
+  await p.keyboard.press('Enter');
+  await get('result').waitFor();
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q=>q.op==='search').map(q=>q.scope)), ['src','']);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q=>q.op==='ls').length), 1);
+});
+test("a slow search queues only the newest explicit query across reopen", async t => {
+  const { open, click, p, get, hold, waiting, release } = await app(t);
+  await open();
+  await hold('lookup',{op:'search'});
+  await click('search');
+  const input = p.locator('dialog [name=term]');
+  const run = async q => {await input.fill(q); await input.press('Enter');};
+  const calls = () => p.evaluate(() => mock.calls.filter(q=>q.op==='search').map(q=>q.term));
+  await run('one');
+  await waiting('lookup');
+  await run('two');
+  await p.keyboard.press('Escape');
+  await click('search');
+  await run('three');
+  await run('four');
+  assert.deepEqual(await calls(), ['one']);
+  assert.match(await p.innerText('#searchState'), /等待/);
+  await release('lookup');
+  await get('result').waitFor();
+  assert.deepEqual(await calls(), ['one','four']);
+});
+test("content preview shows a late literal match even in a short window", async t => {
+  const { open, click, p, get } = await app(t);
+  await open();
+  await p.setViewportSize({width:810,height:560});
+  await p.evaluate(() => mock.hits = [['src/driver.c', 3, '前'.repeat(56) + 'A<B & C> ' + '后'.repeat(77)]]);
+  await click('search');
+  await p.selectOption('dialog select','body');
+  await p.fill('dialog [name=term]', 'a<b & c>');
+  await p.keyboard.press('Enter');
+  await get('result').waitFor();
+  const mark = p.locator('#results code mark');
+  assert.equal(await mark.count(), 1);
+  assert.equal(await mark.textContent(), 'A<B & C>');
+  assert.ok(await mark.evaluate(el=>el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
 });

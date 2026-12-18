@@ -49,33 +49,7 @@ fn request(q: Value) -> Result<Value, String> {
             .trim_start_matches('\u{feff}')
             .trim()));
     }
-    let script = include_str!("host.py");
-    let cmd = if host.is_empty() {
-        let mut c = Command::new("python.exe");
-        c.args(["-I", "-c", script]);
-        c
-    } else {
-        let mut c = Command::new("ssh.exe");
-        let script = format!(
-            "python3 -I -c \"import base64;exec(base64.b64decode('{}'))\"",
-            STANDARD.encode(script)
-        );
-        c.args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=2",
-            host,
-            &script,
-        ]);
-        c
-    };
-    let out = remote::run(cmd, q.to_string().into_bytes(), Duration::from_secs(75))?;
+    let out = remote::run_helper(host, &q)?;
     let data: Value = serde_json::from_slice(&out)
         .map_err(|_| "主机没有返回有效结果，请检查 Python 3 和 SSH 配置".to_string())?;
     if let Some(e) = data["error"].as_str() {

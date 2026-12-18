@@ -1,5 +1,4 @@
 use super::{error, valid};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -159,6 +158,51 @@ pub fn run(mut cmd: Command, data: Vec<u8>, timeout: Duration) -> Result<Vec<u8>
     }
 }
 
+const HELPER: &[u8] = include_bytes!("host.py");
+
+// Keep helper size out of Windows' command line limit. The exact byte count
+// leaves the next JSON request untouched in the same buffered input stream.
+fn helper_command(host: &str, len: usize, stream: bool) -> Command {
+    let bootstrap = format!(
+        "import sys;src=sys.stdin.buffer.read({len});exec(src) if len(src)=={len} else sys.exit('incomplete helper')"
+    );
+    if host.is_empty() {
+        let mut cmd = Command::new("python.exe");
+        cmd.args(["-I", "-u", "-c", &bootstrap]);
+        if stream {
+            cmd.arg("stream");
+        }
+        return cmd;
+    }
+    let suffix = if stream { " stream" } else { "" };
+    let script = format!("python3 -I -u -c \"{bootstrap}\"{suffix}");
+    let mut cmd = Command::new("ssh.exe");
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=2",
+        host,
+        &script,
+    ]);
+    cmd
+}
+
+pub fn run_helper(host: &str, q: &Value) -> Result<Vec<u8>, String> {
+    let mut data = HELPER.to_vec();
+    serde_json::to_writer(&mut data, q).map_err(error)?;
+    run(
+        helper_command(host, HELPER.len(), false),
+        data,
+        Duration::from_secs(75),
+    )
+}
+
 struct Pipe {
     _child: Tracked,
     requests: mpsc::Sender<Vec<u8>>,
@@ -167,26 +211,9 @@ struct Pipe {
 }
 impl Pipe {
     fn start(host: &str) -> Result<Self, String> {
-        let source = STANDARD.encode(include_bytes!("host.py"));
-        let script = format!(
-            "python3 -I -u -c \"import base64;exec(base64.b64decode('{}'))\" stream",
-            source
-        );
-        let mut cmd = Command::new("ssh.exe");
-        cmd.args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=2",
-            host,
-            &script,
-        ]);
-        Self::spawn(cmd)
+        let pipe = Self::spawn(helper_command(host, HELPER.len(), true))?;
+        pipe.requests.send(HELPER.to_vec()).map_err(error)?;
+        Ok(pipe)
     }
     fn spawn(mut cmd: Command) -> Result<Self, String> {
         let mut proc = cmd
@@ -371,6 +398,35 @@ for line in sys.stdin:
     print("WB:"+json.dumps({"data":[os.getpid(),json.loads(line)["n"]]}))
 "#,
         ))
+    }
+    #[test]
+    fn helper_accepts_large_source_and_multiple_requests() {
+        let mut source = HELPER.to_vec();
+        source.resize(source.len() + 65536, b' ');
+        for host in ["", "example"] {
+            let cmd = helper_command(host, source.len(), true);
+            assert!(cmd.get_args().map(|s| s.len()).sum::<usize>() < 512);
+        }
+        let mut pipe = Pipe::spawn(helper_command("", source.len(), true)).unwrap();
+        pipe.requests.send(source).unwrap();
+        let timeout = Duration::from_secs(5);
+        let q = json!({"op":"ls", "root":env!("CARGO_MANIFEST_DIR"), "path":"src", "extra":"目录"});
+        let once: Value = serde_json::from_slice(&run_helper("", &q).unwrap()).unwrap();
+        assert!(once["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v[0] == "host.py"));
+        assert_eq!(pipe.call(&q, timeout).unwrap(), once);
+        assert!(pipe.call(&json!({"op":"save"}), timeout).unwrap()["error"].is_string());
+        assert_eq!(pipe.call(&q, timeout).unwrap(), once);
+    }
+
+    #[test]
+    fn truncated_source_is_not_executed() {
+        let data = b"print('ok')".to_vec();
+        let cmd = helper_command("", data.len() + 1, false);
+        assert!(run(cmd, data, Duration::from_secs(5)).is_err());
     }
     #[test]
     fn one_session_per_host_and_idle_reaper() {
