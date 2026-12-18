@@ -116,6 +116,7 @@ function installMock() {
           };
         return { root: q.root, items: [["driver.c", false]] };
       case "read":
+        if (mock.deleted === q.path) throw Error("文件不存在");
         return {
           text: mock.longFile || "// " + q.root + " " + q.path + "\nint line2;\nint line3;\n",
           hash: "fixture",
@@ -1834,3 +1835,145 @@ test('finishing an obsolete search keeps the new submission locked', async t => 
   assert.ok(await submit.isEnabled());
   assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'search').map(q => q.term)), ['first','next']);
 });
+
+async function previewFile(ui, file) {
+  await ui.get('file', file).hover();
+  await ui.click('previewFile', file);
+}
+test('source preview reuses one tab and history restores the exact cursor', async t => {
+  const ui = await app(t), {open,p,click,current,get} = ui;
+  await open();
+  await click('file','a.c');
+  await previewFile(ui,'b.c');
+  await p.keyboard.press('Control+End');
+  await p.keyboard.press('Shift+ArrowUp');
+  const pos = await p.innerText('#status');
+  await previewFile(ui,'c.c');
+  assert.equal(await current(), 'c.c');
+  assert.equal(await p.locator('.tab').count(),2);
+  await click('back');
+  assert.equal(await current(),'b.c');
+  assert.equal(await p.innerText('#status'),pos);
+  await click('forward');
+  assert.equal(await current(),'c.c');
+  await click('back');
+  await click('back');
+  assert.equal(await current(),'a.c');
+  await click('forward');
+  await click('pinTab');
+  assert.equal(await get('pinTab').count(),0);
+  await previewFile(ui, 'c.c');
+  assert.equal(await p.locator('.tab').count(),3);
+  assert.equal(await get('forward').count(),0);
+});
+test('source preview auto-keeps edits and never demotes a normal tab', async t => {
+  const ui = await app(t), {open,p,click,current,get} = ui;
+  await open();
+  await previewFile(ui,'a.c');
+  await p.keyboard.type('draft');
+  assert.equal(await get('pinTab').count(),0);
+  await previewFile(ui,'b.c');
+  await previewFile(ui,'a.c');
+  assert.equal(await current(),'a.c');
+  assert.equal(await p.locator('.tab.on .dirtyMark').count(),1);
+  await previewFile(ui,'c.c');
+  await click('file','c.c');
+  assert.equal(await get('pinTab').count(),0);
+  await previewFile(ui,'b.c');
+  assert.equal(await p.locator('.tab').count(),3);
+  await click('tab','0');
+  await p.keyboard.press('Control+s');
+  assert.match(await p.evaluate(()=>mock.calls.find(q=>q.op==='save').text),/^draft/);
+});
+test('source preview supports keyboard search and returns after switching projects', async t => {
+  const ui = await app(t), {open,p,click,current,get} = ui;
+  await open();
+  await click('file','a.c');
+  await click('search');
+  await p.fill('dialog [name=term]','driver');
+  await p.keyboard.press('Enter');
+  await get('result').waitFor();
+  await p.keyboard.press('Control+Enter');
+  assert.equal(await current(),'src/driver.c');
+  assert.equal(await get('pinTab').count(),1);
+  assert.match(await p.innerText('#status'),/行 3/);
+  await open('/boardB');
+  await previewFile(ui,'b.c');
+  await click('back');
+  assert.equal(await current(),'src/driver.c');
+  assert.ok((await p.innerText('#crumb')).includes('boardA'));
+  await click('forward');
+  assert.equal(await current(),'b.c');
+});
+
+async function previewHistory(t) {
+  const ui = await app(t);
+  await ui.open();
+  await ui.click('file','a.c');
+  await previewFile(ui,'b.c');
+  await previewFile(ui,'c.c');
+  return ui;
+}
+test('source preview missing from disk preserves current selection and earlier history', async t => {
+  const {p, click, current, get} = await previewHistory(t);
+  await p.keyboard.press('Control+End');
+  const status = await p.innerText('#status');
+  await p.evaluate(() => mock.deleted='b.c');
+  await click('back');
+  assert.match(await p.innerText('#toast'), /无法恢复预览.*b.c/);
+  assert.equal(await current(),'c.c');
+  assert.equal(await p.innerText('#status'),status);
+  assert.equal(await get('forward').count(),0);
+  await click('back');
+  assert.equal(await current(),'a.c');
+  await click('forward');
+  assert.equal(await current(),'c.c');
+});
+test('source preview reload retains cursor and temporary status and close prunes history', async t => {
+  const ui = await app(t), {p, open, click, current, get} = ui;
+  await open();
+  await previewFile(ui,'b.c');
+  await p.keyboard.press('Control+End');
+  await p.keyboard.press('Shift+ArrowUp');
+  const before = await p.innerText('#status');
+  await click('reload');
+  assert.equal(await p.innerText('#status'),before);
+  assert.ok(await get('pinTab').isVisible());
+  await previewFile(ui,'c.c');
+  await click('back');
+  assert.equal(await current(),'b.c');
+  await click('forward');
+  await click('file','b.c');
+  await click('untab','1');
+  assert.equal(await current(),'c.c');
+  assert.equal(await get('back').count(),0);
+});
+for (const next of ['dialog','edit','tab','project','repeat','stale failure']) {
+  test('source preview delayed history respects ' + next, async t => {
+    const {p, hold, waiting, release, click, current, open} = await previewHistory(t);
+    await hold('old',{op:'read',path:'b.c'});
+    await p.keyboard.press('Alt+ArrowLeft');
+    await waiting('old');
+    if (next === 'dialog' || next === 'stale failure') {
+      await click('search');
+      if (next === 'dialog') await p.keyboard.press('Escape');
+      else await p.evaluate(()=>mock.deleted='b.c');
+    } else if (next==='edit') await p.keyboard.type('keep');
+    else if (next==='tab') await click('tab','0');
+    else if (next==='project') {await open('/boardB'); await click('file','a.c')}
+    else await p.keyboard.press('Alt+ArrowLeft');
+    await release('old');
+    assert.equal(await current(),({tab:'a.c',project:'a.c',repeat:'b.c'})[next] || 'c.c');
+    if (next==='project') assert.match(await p.innerText('#crumb'),/boardB/);
+    if (next==='stale failure') {
+      assert.equal(await p.innerText('#message'),'');
+      await p.keyboard.press('Escape');
+      await p.evaluate(()=>mock.deleted=null);
+    }
+    if (next==='edit') assert.ok(await p.locator('.tab.on .dirtyMark').isVisible());
+    if (next!=='project') {
+      await click('back');
+      assert.equal(await current(),next==='repeat'?'a.c':'b.c');
+    }
+  });
+}

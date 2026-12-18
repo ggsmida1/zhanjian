@@ -80,6 +80,7 @@ function notify(e, background = false) {
 }
 window.addEventListener("unhandledrejection", (e) => notify(e.reason));
 function form(title, body, ok = "", fn = null) {
+  tabSeq++; // A dialog supersedes pending file navigation even after dismissal.
   cancelActiveSearch();
   picker = null;
   formHandler = fn;
@@ -321,7 +322,7 @@ function tabParent(file) {
 function tabButton(f, j) {
   const parent = tabParent(f), title = esc(f.path || f.title);
   return '<button type="button" data-action="tab" data-value="' + j +
-    '" title="' + title + '" aria-label="' + title + (f.dirty ? "，未保存" : "") + '">' +
+    '" title="' + title + '" aria-label="' + title + (f.dirty ? "，未保存" : f.preview ? "，预览" : "") + '">' +
     ICONS.FileCode2 + '<span class="ellipsis">' + esc(f.title) + '</span>' +
     (f.dirty ? '<span class="dirtyMark"> •</span>' : '') +
     (parent ? '<span class="tabParent ellipsis">' + esc(parent) + '</span>' : '') +
@@ -334,9 +335,10 @@ function tabs() {
       .map(
         (f, j) =>
           '<div class="tab ' +
-          (w.file === f ? "on" : "") +
+          (w.file === f ? "on" : "") + (f.preview ? " preview" : "") +
           '">' +
           tabButton(f, j) +
+          (f.preview ? btn("pinTab", "", "Pin", "", "固定预览标签 · 编辑后自动固定", j) : "") +
           btn("untab", "", "X", "", "关闭", j) +
           "</div>",
       )
@@ -626,22 +628,32 @@ function projects() {
         .join(""),
   );
 }
-async function openFile(path, line = 0, force = false, column = 1, track = false) {
+async function openFile(path, {
+  line = 0, column = 1, force = false, track = false, preview = false, loaded = null,
+} = {}) {
   const x = w,
     seq = ++tabSeq;
   let f = x.tabs.find((a) => a.path === path);
   if (force && f?.busy) throw Error("正在保存，请稍后重新读取");
   if (f && force && f.dirty)
     throw Error("有未保存修改，请先复制草稿或放弃修改后再打开");
+  const previous = f;
   if (!f || force) {
-    let data = await api(x, "read", path);
+    let data = loaded;
+    if (!data) {
+      try {
+        data = await api(x, "read", path);
+      } catch (error) {
+        if (x === w && seq === tabSeq) throw error;
+        return;
+      }
+    }
     if (x !== w || seq !== tabSeq) return;
     if (f && (!x.tabs.includes(f) || f.m.isDisposed())) return;
     if (f?.busy || f?.dirty) throw Error("文件正在编辑，已取消重新读取");
     let txt = data.text,
       cr = txt.includes("\r\n"),
       mixed = cr && txt.replaceAll("\r\n", "").includes("\n");
-    const previous = f;
     const lang =
       {
         c: "cpp",
@@ -664,24 +676,45 @@ async function openFile(path, line = 0, force = false, column = 1, track = false
       hash: data.hash,
       ro: data.readonly || data.link || mixed || /\r(?!\n)/.test(txt),
       saved: m.getAlternativeVersionId(),
+      preview: previous ? previous.preview : preview,
     };
     if (previous) {
-      f.view = previous.view;
+      f.view = ed.getModel() === previous.m ? ed.saveViewState() : previous.view;
       x.tabs.splice(x.tabs.indexOf(previous), 1, f);
       for (const entry of [...back, ...forward]) if (entry.file === previous) entry.file = f;
       previous.m.dispose();
-    } else x.tabs.push(f);
+    }
     m.onDidChangeContent(() => {
       const dirty = m.getAlternativeVersionId() !== f.saved;
       if (dirty === !!f.dirty) return;
       f.dirty = dirty;
+      if (dirty) f.preview = false;
       if (w === x) {
         tabs();
         footer();
       }
     });
   }
-  if (track) remember();
+  if (track && (x.file || !preview) && (x.file !== f || line)) remember();
+  if (!previous) {
+    const replace = preview && x.tabs.find(t => t.preview && !t.dirty && !t.busy);
+    if (replace) {
+      x.tabs.splice(x.tabs.indexOf(replace), 1, f);
+      // Keep only a path and editor position. Re-read on history navigation.
+      for (const entry of [...back, ...forward]) {
+        if (entry.file !== replace) continue;
+        entry.previewPath = replace.path;
+        entry.file = null;
+      }
+      replace.m.dispose();
+    } else x.tabs.push(f);
+    for (const entry of [...back, ...forward]) {
+      if (entry.w === x && entry.previewPath === path) {
+        delete entry.previewPath;
+        entry.file = f;
+      }
+    }
+  } else if (!preview && !force) f.preview = false;
   if (big) {
     big = false;
     displayTool();
@@ -791,7 +824,7 @@ function tree(folder = "", depth = 0) {
         opened = w.expanded.has(path);
       return (
         (page?.gaps.has(index) ? gap(...page.gaps.get(index), !index) : "") +
-        (d ? '<div class=folderRow>' : '') +
+        '<div class=folderRow>' +
         '<button type=button class="row ' +
         (path === w.file?.path ? "on" : "") +
         '" data-action="' +
@@ -817,7 +850,7 @@ function tree(folder = "", depth = 0) {
         esc(n) +
         "</span></button>" +
         (d ? (/(^|\/)(?:out|target|node_modules|__pycache__)(\/|$)/.test(w.host ? path : path.toLowerCase()) ? "" :
-          btn("findIn", "", "Search", "findIn", "在此目录搜索 · " + path, path)) + "</div>" : "") +
+          btn("findIn", "", "Search", "findIn", "在此目录搜索 · " + path, path)) : btn("previewFile", "", "Eye", "findIn", "预览 · " + path, path)) + "</div>" +
         (d && opened
           ? (w.pending.has(path) && w.pages.get(path)?.loading == null ? cap("正在读取…") : "") +
             (w.errors.has(path)
@@ -1083,7 +1116,7 @@ function search(scope = "") {
         const reason = { limit: "达到结果上限", timeout: "搜索超时", io: "部分路径不可读" }[r.reason];
         const note = r.partial ? " · " + (reason || "已截断") : "";
         state.textContent = (r.items.length ? r.items.length + " 个结果" : "未找到匹配项") + note +
-          (r.items.length ? "　↑↓ 选择　回车打开" : "");
+          (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览" : "");
         box.innerHTML = r.items.map(([path, line, snippet], i) =>
           '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
           '" data-action=result data-value="' + i + '" title="' + esc(path) + '">' + ICONS.FileCode2 +
@@ -1145,7 +1178,8 @@ function search(scope = "") {
       select(Math.max(0, Math.min(box.children.length - 1, selected + (e.key === "ArrowDown" ? 1 : -1))));
     } else if (e.key === "Enter") {
       e.preventDefault();
-      box.children[selected].click();
+      if (e.ctrlKey) action("previewResult", String(selected)).catch(notify);
+      else box.children[selected].click();
     }
   };
   input.focus();
@@ -1399,7 +1433,7 @@ async function jump(line) {
     if (x) switchTo(x);
     else if (!(await enter(t))) return;
   } else remember();
-  if (!(await openFile(path, m.line, false, m.column))) return;
+  if (!(await openFile(path, { line: m.line, column: m.column }))) return;
   mode = "";
   displayTool();
   head();
@@ -1806,7 +1840,7 @@ async function action(a, v = "") {
     if (path && dialog.open && input?.isConnected) input.value = path;
     return;
   }
-  if (["recent", "local", "remote", "result", "task"].includes(a))
+  if (["recent", "local", "remote", "result", "previewResult", "task"].includes(a))
     dialog.close();
   if (a === "projects") return projects();
   if (a === "local" || a === "remote") return openForm(a === "remote");
@@ -1825,9 +1859,9 @@ async function action(a, v = "") {
   }
   if (a === "findIn") return search(v);
   if (a === "search") return search();
-  if (a === "result") {
+  if (a === "result" || a === "previewResult") {
     const [path, line] = $("results").hits[v];
-    return openFile(path, line, false, 1, true);
+    return openFile(path, { line, track: true, preview: a === "previewResult" });
   }
   if (a === "theme") {
     dark = !dark;
@@ -1846,8 +1880,25 @@ async function action(a, v = "") {
   }
   if (a === "back" || a === "forward") {
     const backwards = a === "back";
-    const b = (backwards ? back : forward).pop();
+    const source = backwards ? back : forward;
+    const b = source.at(-1);
     if (!b) return;
+    let data;
+    if (b.previewPath) {
+      const seq = ++tabSeq;
+      try {
+        data = await api(b.w, "read", b.previewPath);
+      } catch (e) {
+        if (seq === tabSeq && source.at(-1) === b) {
+          source.pop();
+          head();
+          notify("无法恢复预览 · " + b.previewPath + " · " + String(e));
+        }
+        return;
+      }
+      if (seq !== tabSeq || source.at(-1) !== b || dialog.open) return;
+    }
+    source.pop();
     remember(backwards ? forward : back, true);
     switchTo(b.w, false);
     side = b.side;
@@ -1857,7 +1908,10 @@ async function action(a, v = "") {
       : null;
     mode = b.mode === "shell" && !shell ? "" : b.mode;
     big = !!mode && b.big;
-    if (b.file && w.tabs.includes(b.file)) {
+    if (b.previewPath) {
+      await openFile(b.previewPath, { preview: true, loaded: data });
+      if (b.view) ed.restoreViewState(b.view);
+    } else if (b.file && w.tabs.includes(b.file)) {
       showFile(b.file);
       if (b.view) ed.restoreViewState(b.view);
     }
@@ -1981,11 +2035,21 @@ async function action(a, v = "") {
     historySeq++;
     return directory(v);
   }
+  if (a === "previewFile") return openFile(v, { track: true, preview: true });
+  if (a === "pinTab") {
+    const f = w.tabs[+v];
+    if (f?.preview) {
+      f.preview = false;
+      tabs();
+      if (w.file === f) ed.focus();
+    }
+    return;
+  }
   if (a === "file") return openFile(v);
   if (a === "tab") return showFile(w.tabs[+v]);
   if (a === "untab") return closeTab(+v);
   if (a === "save") return save();
-  if (a === "reload") return openFile(w.file.path, 0, true);
+  if (a === "reload") return openFile(w.file.path, { force: true });
   if (a === "build") return build();
   if (a === "newShell") return newShell();
   if (a === "shell") {

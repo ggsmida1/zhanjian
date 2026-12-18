@@ -232,6 +232,8 @@ aside {
   max-width: 200px;
   padding-left: 13px;
 }
+.tab.preview [data-action=tab] { font-style: italic; }
+.tab [data-action=pinTab] { padding: 4px; color: var(--accent); }
 .tabParent {
   flex: none;
   max-width: 45%;
