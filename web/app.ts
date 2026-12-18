@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.11") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.12") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -423,7 +423,7 @@ async function enter(target, ready = null) {
     workspaces.set(k, x);
   }
   x.errors.delete("");
-  x.dirs.set("", data.items);
+  cacheDirectory(x, "", data.items);
   x.ages.set("", Date.now());
   recent = [c, ...recent.filter((a) => identity(a) !== k)].slice(0, 12);
   put("recent", recent);
@@ -799,6 +799,18 @@ function panel() {
   html("list", side === "tree" ? cap(project(w)) + warning + tree() : gitView());
   $("list").scrollTop = top;
 }
+function cacheDirectory(x, path, items) {
+  const prefix = path ? path + "/" : "";
+  const children = new Set(items.filter(([, dir]) => dir).map(([name]) => name));
+  for (const store of [x.dirs, x.ages, x.visible, x.errors, x.pending, x.expanded]) {
+    for (const key of store.keys()) {
+      if (!key || !key.startsWith(prefix)) continue;
+      const child = key.slice(prefix.length).split("/", 1)[0];
+      if (!children.has(child)) store.delete(key);
+    }
+  }
+  x.dirs.set(path, items);
+}
 async function directory(path, force = false, x = w) {
   if (!force && x.expanded.has(path)) {
     x.expanded.delete(path);
@@ -825,14 +837,17 @@ async function directory(path, force = false, x = w) {
   x.errors.delete(path);
   const pending = api(x, "ls", path)
     .then((data) => {
-      x.dirs.set(path, data.items);
+      if (x.pending.get(path) !== pending) return;
+      cacheDirectory(x, path, data.items);
       x.ages.set(path, Date.now());
     })
     .catch((e) => {
+      if (x.pending.get(path) !== pending) return;
       x.errors.set(path, String(e));
       if (w === x) notify(e);
     })
     .finally(() => {
+      if (x.pending.get(path) !== pending) return;
       x.pending.delete(path);
       redraw();
     });

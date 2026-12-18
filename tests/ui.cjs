@@ -47,6 +47,7 @@ function installMock() {
       case "aliases":
         return ["lab-a", "lab-b"];
       case "ls":
+        if (!q.path && mock.missing) return {root:q.root,items:[]};
         if (window.mock.failPath === q.root && (!mock.failChild || mock.failChild === q.path)) {
           window.mock.failPath = null;
           throw Error("模拟目录失败");
@@ -801,4 +802,17 @@ test("failed branch suppresses reads below cached children", async (t) => {
   await click("refresh");
   await get("retryDirectory").waitFor();
   assert.deepEqual(await p.evaluate(()=>mock.calls.filter(q=>q.op==="ls").map(q=>q.path||"")),["","src"]);
+});
+
+test("recreated directory does not reuse a removed subtree", async (t) => {
+  const {p,click,get} = await largeTree(t);
+  await p.evaluate(()=>mock.missing=true);
+  await click("refresh");
+  assert.equal(await get("dir","src").count(),0);
+  await p.evaluate(()=>{mock.missing=false;mock.large=false});
+  await click("refresh");
+  assert.equal(await get("dir","src").getAttribute("aria-expanded"),"false");
+  await click("dir","src");
+  await get("file","src/driver.c").waitFor();
+  assert.equal(await get("moreFiles").count(),0);
 });
