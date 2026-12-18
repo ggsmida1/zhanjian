@@ -1,6 +1,7 @@
 """One JSON request per invocation. Runs in the source host's Python 3."""
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -116,31 +117,90 @@ def changes(p):
 
 def search(root, q):
     term = q['term'].lower()
+    if not term:
+        raise ValueError('请输入搜索内容')
     content = q.get('content')
     result = []
-    start = time.monotonic()
-    for base, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP)
-        for name in files:
-            if len(result) >= 200 or time.monotonic()-start > 10:
-                return dict(items=result, partial=True)
-            p = Path(base) / name
-            rel = p.relative_to(root).as_posix()
+    skipped = 0
+    deadline = time.monotonic() + 10
+
+    def finish(reason=''):
+        if skipped and not reason:
+            reason = 'io'
+        return dict(items=result, partial=bool(reason), reason=reason, skipped=skipped)
+
+    # Close the directory before descending. Keep DirEntry's cached file
+    # attributes instead of calling Path.stat several times per file.
+    pending = [(str(root), '')]
+    while pending:
+        if time.monotonic() > deadline:
+            return finish('timeout')
+        folder, prefix = pending.pop()
+        dirs = []
+        files = []
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if time.monotonic() > deadline:
+                        return finish('timeout')
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if os.name == 'nt' and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name not in SKIP:
+                                dirs.append(entry)
+                        elif (content or term in entry.name.lower()) and entry.is_file(follow_symlinks=False):
+                            files.append(entry)
+                    except OSError:
+                        skipped += 1
+        except OSError:
+            skipped += 1
+            continue
+        dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
+        pending.extend((d.path, prefix+d.name+'/') for d in dirs)
+        files.sort(key=lambda e: (e.name.lower(), e.name))
+        for entry in files:
+            if time.monotonic() > deadline:
+                return finish('timeout')
+            rel = prefix + entry.name
             if not content:
-                if term in name.lower():
-                    result.append([rel, 1, ''])
+                if len(result) == 200:
+                    return finish('limit')
+                result.append([rel, 1, ''])
                 continue
             try:
-                if p.is_symlink() or not p.is_file() or p.stat().st_size > LIMIT:
+                size = entry.stat(follow_symlinks=False).st_size
+                if size > LIMIT:
                     continue
-                for i, line in enumerate(p.read_text(encoding='utf8').splitlines()):
-                    if term in line.lower():
-                        result.append([rel, i+1, line.strip()[:160]])
-                        if len(result) >= 200:
-                            return dict(items=result, partial=True)
-            except (UnicodeError, OSError):
-                pass
-    return dict(items=result, partial=False)
+                with open(entry.path, 'rb') as stream:
+                    # Small source files dominate. Avoid allocating a 4 MiB
+                    # buffer per file while still bounding a concurrent append.
+                    raw = stream.read(size + 1)
+                    if len(raw) > size and len(raw) <= LIMIT:
+                        raw += stream.read(LIMIT + 1 - len(raw))
+                if len(raw) > LIMIT or b'\0' in raw:
+                    continue
+                text = raw.decode('utf8')
+            except UnicodeError:
+                continue
+            except OSError:
+                skipped += 1
+                continue
+            if term not in text.lower():
+                continue
+            # Match editor line numbers even when files contain form feeds.
+            for i, line in enumerate(io.StringIO(text, newline=None), 1):
+                if i % 512 == 0 and time.monotonic() > deadline:
+                    return finish('timeout')
+                at = line.lower().find(term)
+                if at >= 0:
+                    if len(result) == 200:
+                        return finish('limit')
+                    start = max(0, at - min(56, max(0, 160-len(term))))
+                    result.append([rel, i, line[start:start+160].strip()])
+    return finish()
 
 
 RUN = r"""
@@ -203,9 +263,11 @@ def handle(q):
     root = root.resolve()
     p = child(root, q.get('path', ''))
     if op == 'ls':
-        items = sorted(([i.name, i.is_dir()] for i in p.iterdir() if i.name not in ('.git','.repo')),
-                       key=lambda x:(not x[1], x[0].lower()))
-        return dict(root=str(root),items=items)
+        with os.scandir(p) as entries:
+            items = sorted(([e.name, e.is_dir()] for e in entries
+                            if e.name not in ('.git', '.repo')),
+                           key=lambda x: (not x[1], x[0].lower(), x[0]))
+        return dict(root=str(root), items=items)
     if op == 'read':
         data = read(p)
         return dict(text=data.decode('utf8'), hash=digest(data), link=p.is_symlink(),

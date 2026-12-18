@@ -197,7 +197,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.2") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.3") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -409,6 +409,7 @@ async function enter(target, ready = null) {
       tabs: [],
       file: null,
       dirs: new Map(),
+      visible: new Map(),
       pending: new Map(),
       errors: new Map(),
       ages: new Map(),
@@ -571,13 +572,14 @@ async function openFile(path, line = 0, force = false) {
   const x = w,
     seq = ++tabSeq;
   let f = x.tabs.find((a) => a.path === path);
+  if (force && f?.busy) throw Error("正在保存，请稍后重新读取");
   if (f && force && f.dirty)
     throw Error("有未保存修改，请先复制草稿或放弃修改后再打开");
   if (!f || force) {
     let data = await api(x, "read", path);
     if (x !== w || seq !== tabSeq) return;
     if (f && (!x.tabs.includes(f) || f.m.isDisposed())) return;
-    if (f?.dirty) throw Error("文件正在编辑，已取消重新读取");
+    if (f?.busy || f?.dirty) throw Error("文件正在编辑，已取消重新读取");
     let txt = data.text,
       cr = txt.includes("\r\n"),
       mixed = cr && txt.replaceAll("\r\n", "").includes("\n");
@@ -629,25 +631,40 @@ async function openFile(path, line = 0, force = false) {
 async function save() {
   const x = w,
     f = x?.file;
-  if (!f || f.ro || !f.dirty || f.busy) return;
+  if (!f || f.ro || (!f.dirty && !f.busy)) return;
   const version = f.m.getAlternativeVersionId();
+  if (f.pending?.version === version || (!f.pending && f.writing === version)) return;
+  // Keep the latest explicit save. Later typing stays in the editor.
+  f.pending = {
+    version,
+    text: f.m.getValue(monaco.editor.EndOfLinePreference.TextDefined, true),
+  };
+  if (f.busy) return;
   f.busy = true;
   try {
-    f.hash = await api(x, "save", f.path, {
-      hash: f.hash,
-      text: f.m.getValue(monaco.editor.EndOfLinePreference.TextDefined, true),
-    });
-    f.saved = version;
-    f.dirty = f.m.getAlternativeVersionId() !== version;
-    tabs();
-    footer();
-    notify("已保存 · " + f.title);
+    while (f.pending) {
+      const next = f.pending;
+      f.pending = null;
+      f.writing = next.version;
+      if (next.version === f.saved) continue;
+      f.hash = await api(x, "save", f.path, { hash: f.hash, text: next.text });
+      f.saved = next.version;
+      f.dirty = f.m.getAlternativeVersionId() !== f.saved;
+      if (x === w) {
+        tabs();
+        footer();
+      }
+      x.git = null;
+    }
+    notify((f.dirty ? "已保存上一版，仍有未保存修改 · " : "已保存 · ") + f.title);
     if (x === w && side === "git") scan();
     else {
       x.git = null;
       if (x === w) footer();
     }
   } finally {
+    f.pending = null;
+    f.writing = null;
     f.busy = false;
   }
 }
@@ -655,7 +672,8 @@ function closeTab(i, discard = false) {
   const owner = w,
     f = owner.tabs[i];
   tabSeq++;
-  if (!f || f.busy) return;
+  if (!f) return;
+  if (f.busy) return notify("正在保存，请稍后关闭文件");
   if (f.dirty && !discard)
     return form(
       "放弃未保存的修改？",
@@ -681,8 +699,11 @@ function preview(x, title, text, seq, g) {
   x.tabs.push(f);
   showFile(f);
 }
+const directoryPage = 250;
 function tree(folder = "", depth = 0) {
-  return (w.dirs.get(folder) || [])
+  const entries = w.dirs.get(folder) || [];
+  const limit = w.visible.get(folder) || directoryPage;
+  const rows = entries.slice(0, limit)
     .map(([n, d]) => {
       let path = join(folder, n),
         opened = w.expanded.has(path);
@@ -731,6 +752,9 @@ function tree(folder = "", depth = 0) {
       );
     })
     .join("");
+  if (entries.length <= limit) return rows;
+  const label = "继续显示 · 还有 " + (entries.length - limit) + " 项";
+  return rows + btn("moreFiles", label, "ChevronDown", "row", label, folder);
 }
 function panel() {
   if (w) w.side = side;
@@ -806,8 +830,10 @@ function search() {
       });
       if (!box.isConnected) return false;
       results = r.items;
+      const reason = { limit: "已达结果上限", timeout: "搜索超时", io: "部分路径不可读" }[r.reason];
+      const note = r.partial ? " · " + (reason || "已截断") : "";
       box.innerHTML =
-        cap(results.length + " 个结果" + (r.partial ? " · 已截断" : "")) +
+        cap(results.length + " 个结果" + note) +
         results
           .map(([p, l, t], i) =>
             item(
@@ -990,6 +1016,7 @@ function build() {
     "在 " + project(x) + " 运行",
     async (d) => {
       if (!d.command.trim()) return false;
+      if (x.tabs.some((f) => f.busy)) throw Error("文件正在保存，请稍后编译");
       if (x.tabs.some((f) => f.dirty))
         throw Error("当前工程有未保存文件，请先保存");
       const id = await api(x, "start", "", { command: d.command });
@@ -1418,6 +1445,10 @@ async function action(a, v = "") {
     dialog.close();
     return;
   }
+  if (a === "moreFiles") {
+    w.visible.set(v, (w.visible.get(v) || directoryPage) + directoryPage);
+    return panel();
+  }
   if (a === "retryDirectory") return directory(v, true);
   if (a === "cancel") return dialog.close();
   if (a === "browse") {
@@ -1563,8 +1594,9 @@ async function action(a, v = "") {
     if (side === "git") return scan();
     const target = w;
     for (let path of [...target.expanded]) {
-      if (w !== target) break;
-      if (target.expanded.has(path)) await directory(path, true, target);
+      if (w !== target || side !== "tree") break;
+      if (path && !$("list").querySelector('[data-action="dir"][aria-expanded="true"][data-value="' + CSS.escape(path) + '"]')) continue;
+      await directory(path, true, target);
     }
     return;
   }
@@ -1729,10 +1761,12 @@ for (let [parent, prop, cls] of [
   };
 }
 window.requestExit = async () => {
+  const connected = await invoke("connected");
+  if ([...workspaces.values()].some((x) => x.tabs.some((f) => f.busy)))
+    return notify("文件正在保存，请稍后退出");
   const dirty = [...workspaces.values()].flatMap((x) =>
     x.tabs.filter((f) => f.dirty).map((f) => address(x) + " / " + f.path),
   );
-  const connected = await invoke("connected");
   if (!dirty.length && !connected && !serial) return invoke("quit");
   form(
     "退出工作台？",
