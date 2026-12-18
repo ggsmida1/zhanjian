@@ -241,9 +241,33 @@ impl Search {
 
 // Searches have their own single worker. A slow scan cannot delay ls/read.
 // The budget includes queueing, helper startup and one stale-pipe recovery.
-type SearchPool = Arc<Mutex<Option<mpsc::SyncSender<SearchJob>>>>;
+type SearchPool = Arc<Mutex<Option<SearchQueue>>>;
+const SEARCH_QUEUE_LIMIT: usize = 16;
 static SEARCH_POOL: OnceLock<SearchPool> = OnceLock::new();
 type SearchCommand = fn(&str, usize, &str) -> Command;
+struct SearchQueue {
+    wake: mpsc::SyncSender<()>,
+    jobs: VecDeque<SearchJob>,
+}
+impl SearchQueue {
+    fn push(&mut self, job: SearchJob) -> Result<(), String> {
+        // One wake token per job. Replace a cancelled or expired job under
+        // the same lock as dequeue, even if the worker already took its token.
+        if self.jobs.len() >= SEARCH_QUEUE_LIMIT {
+            let now = Instant::now();
+            let index = self
+                .jobs
+                .iter()
+                .position(|j| j.flag.load(Ordering::Acquire) || j.deadline <= now)
+                .ok_or("搜索请求过多，请稍后重试")?;
+            self.jobs.remove(index);
+        } else {
+            self.wake.try_send(()).map_err(|_| "搜索请求已关闭")?;
+        }
+        self.jobs.push_back(job);
+        Ok(())
+    }
+}
 struct SearchJob {
     q: Value,
     flag: Arc<AtomicBool>,
@@ -281,15 +305,16 @@ impl Search {
         if closing() {
             return Err("工作台正在退出".into());
         }
-        let sender = slot.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel(16);
+        let queue = slot.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::sync_channel(SEARCH_QUEUE_LIMIT);
             let pool = pool.clone();
             thread::spawn(move || search_worker(pool, rx, idle, command));
-            tx
+            SearchQueue {
+                wake: tx,
+                jobs: VecDeque::new(),
+            }
         });
-        sender
-            .try_send(job)
-            .map_err(|_| "搜索请求过多，请稍后重试")?;
+        queue.push(job)?;
         drop(slot);
         loop {
             let left = deadline
@@ -297,7 +322,8 @@ impl Search {
                 .ok_or(SEARCH_TIMEOUT)?;
             match result.recv_timeout(left.min(SEARCH_POLL)) {
                 Ok(value) => return value,
-                Err(mpsc::RecvTimeoutError::Timeout) if self.cancelled() => return Ok(Value::Null),
+                // Reclaiming a cancelled slot may disconnect the reply first.
+                Err(_) if self.cancelled() => return Ok(Value::Null),
                 Err(mpsc::RecvTimeoutError::Timeout) if !closing() => continue,
                 Err(_) if Instant::now() >= deadline => return Err(SEARCH_TIMEOUT.into()),
                 Err(_) => return Err("搜索请求已关闭".into()),
@@ -305,32 +331,28 @@ impl Search {
         }
     }
 }
-fn search_worker(
-    pool: SearchPool,
-    rx: mpsc::Receiver<SearchJob>,
-    idle: Duration,
-    command: SearchCommand,
-) {
+fn search_worker(pool: SearchPool, rx: mpsc::Receiver<()>, idle: Duration, command: SearchCommand) {
     let mut pipe = None;
     let mut host = String::new();
     let mut expiry = Instant::now();
     loop {
-        let job = match rx.recv_timeout(expiry.saturating_duration_since(Instant::now())) {
-            Ok(job) => job,
-            Err(_) => {
-                // Reap the idle child before a replacement worker can start.
-                // A request during teardown is still accepted by this queue.
-                pipe = None;
-                // Pair removal with enqueue so a late arrival cannot be stranded.
-                let mut slot = pool.lock().unwrap();
-                match rx.try_recv() {
-                    Ok(job) => job,
-                    Err(_) => {
-                        slot.take();
-                        return;
-                    }
-                }
+        let ready = rx
+            .recv_timeout(expiry.saturating_duration_since(Instant::now()))
+            .is_ok();
+        if !ready {
+            // A request during teardown is still accepted by this queue.
+            pipe = None;
+        }
+        let job = {
+            let mut slot = pool.lock().unwrap();
+            if !ready && rx.try_recv().is_err() {
+                slot.take();
+                return;
             }
+            let Some(job) = slot.as_mut().and_then(|queue| queue.jobs.pop_front()) else {
+                return;
+            };
+            job
         };
         if closing() {
             return;
@@ -1193,6 +1215,67 @@ for raw in sys.stdin.buffer:
             assert!(started.elapsed() < Duration::from_secs(3));
             std::fs::remove_file(mark).unwrap();
         }
+    }
+
+    #[test]
+    fn cancelled_search_still_returns_null_when_its_slot_is_reclaimed() {
+        let (wake, _rx) = mpsc::sync_channel(SEARCH_QUEUE_LIMIT);
+        let pool = Arc::new(Mutex::new(Some(SearchQueue {
+            wake,
+            jobs: VecDeque::new(),
+        })));
+        let queued = pool.clone();
+        let waiting = thread::spawn(move || {
+            mock_search(&queued, "reclaimed", "slot", Duration::from_secs(5))
+        });
+        wait_for_search(|| !pool.lock().unwrap().as_ref().unwrap().jobs.is_empty());
+        {
+            let mut slot = pool.lock().unwrap();
+            let queue = slot.as_mut().unwrap();
+            let job = || SearchJob {
+                q: Value::Null,
+                flag: Default::default(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                reply: mpsc::channel().0,
+            };
+            for _ in 1..SEARCH_QUEUE_LIMIT {
+                queue.push(job()).unwrap();
+            }
+            cancel_search(&json!({"searchId":"ssh-reclaimed-slot"}));
+            queue.push(job()).unwrap();
+        }
+        assert_eq!(waiting.join().unwrap(), Ok(Value::Null));
+    }
+
+    #[test]
+    fn search_queue_reclaims_stale_jobs_in_order_without_losing_wakes() {
+        let (wake, rx) = mpsc::sync_channel(SEARCH_QUEUE_LIMIT);
+        let mut queue = SearchQueue {
+            wake,
+            jobs: VecDeque::new(),
+        };
+        let job = |i: usize| SearchJob {
+            q: json!(i),
+            flag: Default::default(),
+            deadline: Instant::now() + Duration::from_secs(10),
+            reply: mpsc::channel().0,
+        };
+        for i in 0..SEARCH_QUEUE_LIMIT {
+            queue.push(job(i)).unwrap();
+        }
+        // A worker has woken but still needs the lock to dequeue its job.
+        rx.try_recv().unwrap();
+        assert!(queue.push(job(99)).unwrap_err().contains("过多"));
+        queue.jobs[1].flag.store(true, Ordering::Release);
+        queue.jobs[3].deadline = Instant::now();
+        queue.push(job(SEARCH_QUEUE_LIMIT)).unwrap();
+        queue.push(job(SEARCH_QUEUE_LIMIT + 1)).unwrap();
+        assert_eq!(queue.jobs.pop_front().unwrap().q, 0);
+        for i in (1..SEARCH_QUEUE_LIMIT + 2).filter(|&i| i != 1 && i != 3) {
+            rx.try_recv().unwrap();
+            assert_eq!(queue.jobs.pop_front().unwrap().q, i);
+        }
+        assert!(queue.jobs.is_empty() && rx.try_recv().is_err());
     }
 
     #[test]

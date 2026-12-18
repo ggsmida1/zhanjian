@@ -2733,6 +2733,159 @@ test("a delayed close cannot hide another project's active terminal", async (t) 
   assert.deepEqual(await p.evaluate(() => mock.keys), [[b, "x"]]);
 });
 
+async function remoteFileTree(t, roots = ['/boardA']) {
+  const ui = await app(t), {p, click} = ui;
+  for (const [index, root] of roots.entries()) {
+    if (index) await click('projects');
+    await click('remote'); await click('alias','lab-a');
+    await p.fill('#jumpPath', root); await p.press('#jumpPath','Enter'); await click('useFolder');
+  }
+  return ui;
+}
+test('slow file status tracks only the newest choice without taking focus', async t => {
+  const {p, hold} = await remoteFileTree(t);
+  for (const path of ['a.c','b.c']) await hold(path, {op:'read',path});
+  await p.clock.install({time: new Date('2026-01-01T00:00:00Z')});
+  await p.clock.pauseAt(new Date('2026-01-01T00:00:05Z'));
+  const choose = path => p.evaluate(path => {
+    const button = document.querySelector('[data-action=file][data-value="'+path+'"]');
+    button.focus(); button.click();
+  }, path);
+  const state = () => p.textContent('#status');
+  await choose('a.c'); await p.clock.runFor(799);
+  assert.doesNotMatch(await state(), /正在读取/);
+  await p.clock.runFor(1);
+  assert.match(await state(), /正在读取.*a\.c/);
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), 'a.c');
+  await choose('b.c'); assert.doesNotMatch(await state(), /正在读取/);
+  await p.clock.runFor(900); assert.match(await state(), /正在读取.*b\.c/);
+  await p.evaluate(() => mock.waiting['a.c']());
+  await p.clock.runFor(100); assert.match(await state(), /正在读取.*b\.c/);
+  await p.evaluate(() => mock.waiting['b.c']());
+  await p.clock.runFor(1000); assert.doesNotMatch(await state(), /正在读取/);
+  assert.equal(await p.getAttribute('.tab.on [data-action=tab]', 'title'), 'b.c');
+});
+
+test('slow file status clears when typing in a draft supersedes a preview', async t => {
+  const ui = await remoteFileTree(t), {p, click, hold, waiting, release, current} = ui;
+  await click('file','a.c'); await hold('slow',{op:'read',path:'b.c'});
+  await previewFile(ui,'b.c'); await waiting('slow');
+  await p.locator('#status').filter({hasText:'正在读取'}).waitFor({timeout:2500});
+  await p.locator('#editor textarea.inputarea').focus(); await p.keyboard.type('edit');
+  assert.doesNotMatch(await p.textContent('#status'), /正在读取/);
+  await release('slow'); assert.equal(await current(),'a.c');
+  assert.match(await p.textContent('#status'), /未保存/);
+});
+
+test('slow file status truncates long names at the minimum window width', async t => {
+  const {p, click, hold, waiting, release} = await remoteFileTree(t);
+  await p.setViewportSize({width:860,height:640});
+  const path = 'board_' + '设备'.repeat(70) + '.c';
+  await click('file','a.c'); await p.keyboard.type('x');
+  await p.evaluate(path => {
+    const button = document.querySelector('[data-action=file][data-value="b.c"]');
+    button.dataset.value = path;
+  },path);
+  await hold('long',{op:'read',path}); await click('file',path); await waiting('long');
+  const status = p.locator('#readStatus');
+  await status.waitFor({timeout:3000});
+  assert.ok((await status.getAttribute('title')).endsWith(path));
+  assert.ok(await status.evaluate(el => el.clientWidth > 80 && el.clientWidth < el.scrollWidth &&
+    el.parentElement.scrollWidth <= el.parentElement.clientWidth));
+  assert.match(await p.textContent('#status'), /未保存.*行 1/);
+  await release('long'); await status.waitFor({state:'detached'});
+});
+test('slow file status names the project and clears after a failed history read', async t => {
+  const ui = await remoteFileTree(t, ['/boardB','/boardA']);
+  const {p, click, hold, waiting, release, current} = ui;
+  await previewFile(ui,'a.c'); await previewFile(ui,'b.c');
+  await hold('history',{op:'read',root:'/boardA',path:'a.c'});
+  await click('back'); await waiting('history');
+  const status = p.locator('#readStatus');
+  await status.waitFor({timeout:3000});
+  assert.match(await status.getAttribute('title'), /lab-a.*boardA.*a\.c/);
+  await p.evaluate(() => mock.deleted='a.c'); await release('history');
+  await status.waitFor({state:'detached'});
+  assert.match(await p.textContent('#toast'), /无法恢复预览.*a\.c/);
+  assert.equal(await current(),'b.c');
+});
+test('SSH file opens skip stale clicks across same-host projects while directories are slow', async t => {
+  const {p, click, hold, waiting, release, current, get} = await remoteFileTree(t, ['/boardB','/boardA']);
+  await hold('dir', {op:'ls',root:'/boardA',path:'src'});
+  await click('dir','src'); await waiting('dir');
+  await hold('file', {op:'read',root:'/boardA',path:'a.c'});
+  await click('file','a.c'); await waiting('file');
+  for (const [i,path] of ['b.c','c.c','a.c','b.c'].entries()) {
+    await hold('stale'+i, {op:'read',root:'/boardA',path});
+    await click('file',path);
+  }
+  await click('projects'); await p.locator('dialog [data-action=recent][data-value="1"]').click();
+  await click('dir','src'); await click('file','a.c');
+  await p.evaluate(() => { mock.failPath = '/boardA'; mock.failChild = 'src'; });
+  await release('dir'); await get('file','src/driver.c').waitFor();
+  assert.doesNotMatch(await p.innerText('#toast'), /模拟目录失败/);
+  await release('file');
+  await get('tab','0').waitFor();
+  assert.equal(await current(), 'a.c');
+  assert.match(await p.innerText('#crumb'), /boardB/);
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').map(q => [q.root,q.path])),
+    [['/boardA','a.c'],['/boardB','a.c']]);
+});
+
+test('SSH file opens keep the latest pinned choice after an obsolete read fails', async t => {
+  const {p, click, hold, waiting, release, current, get} = await remoteFileTree(t);
+  await hold('slow', {op:'read',path:'a.c'});
+  await click('file','a.c'); await waiting('slow');
+  await click('file','b.c'); await click('file','c.c');
+  await p.evaluate(() => mock.deleted = 'a.c');
+  await release('slow');
+  assert.equal(await current(), 'c.c');
+  assert.equal(await get('pinTab').count(), 0);
+  assert.doesNotMatch(await p.innerText('#toast'), /文件不存在/);
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').map(q => q.path)), ['a.c','c.c']);
+});
+
+test('SSH file opens reuse a pending choice when reversing direction', async t => {
+  const {p, click, hold, waiting, release, current, get} = await remoteFileTree(t);
+  await hold('slow', {op:'read',path:'a.c'});
+  await click('file','a.c'); await waiting('slow');
+  await click('file','b.c'); await click('file','a.c');
+  await release('slow');
+  assert.equal(await current(),'a.c');
+  assert.equal(await get('pinTab').count(),0);
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').map(q => q.path)), ['a.c']);
+});
+
+test('SSH file opens discard queued reads on closing the last tab', async t => {
+  const {p, click, hold, waiting, release, get} = await remoteFileTree(t);
+  await click('file','a.c');
+  await hold('slow', {op:'read',path:'b.c'});
+  await click('file','b.c'); await waiting('slow');
+  await click('file','c.c'); await click('untab','0'); await release('slow');
+  assert.equal(await get('tab').count(), 0);
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').map(q => q.path)), ['a.c','b.c']);
+});
+
+for (const first of ['file', 'preview']) test('SSH file opens discard pre-save reads after closing a tab via ' + first, async t => {
+  const ui = await remoteFileTree(t), {p, click, hold, waiting, release, current, get} = ui;
+  const choose = kind => kind === 'file' ? click('file','a.c') : previewFile(ui,'a.c');
+  await hold('old', {op:'read',path:'a.c'});
+  await choose(first); await waiting('old');
+  await choose(first === 'file' ? 'preview' : 'file');
+  assert.equal(await current(),'a.c');
+  assert.equal(await get('pinTab').count(),first === 'file' ? 1 : 0);
+  await p.keyboard.type('saved'); await p.keyboard.press('Control+s');
+  await p.locator('.dirtyMark').waitFor({state:'hidden'});
+  await click('untab','0');
+  await choose(first);
+  await hold('new', {op:'read',path:'a.c'});
+  await release('old'); await waiting('new');
+  await p.evaluate(() => mock.longFile = mock.calls.find(q => q.op === 'save').text);
+  await release('new');
+  assert.equal(await current(),'a.c');
+  assert.match(await p.evaluate(() => monaco.editor.getEditors()[0].getValue()), /^saved/);
+});
+
 async function slowPreviews(t) {
   const ui = await app(t), {p, click, hold, waiting} = ui;
   await click('remote'); await click('alias','lab-a');
@@ -3787,6 +3940,56 @@ test('host search positions match Monaco ranges',async t=>{
     }
   }
   assert.deepEqual(wrong,[]);
+});
+
+test('F4 reveals long-line matches across preview history and projects', async t => {
+  const {p, open, click, current} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = 'probe();';
+    mock.longSource = 'probe();\n\t/*驱动😀*/' + 'x'.repeat(65535) + 'İ PROBE();\n' +
+      ('// ' + 'y'.repeat(100) + '\n').repeat(700);
+    mock.hits = [['a.c', 1, 'probe();'], ['b.c', 2, 'İ PROBE();'], ['c.c', 1, 'probe();']];
+  });
+  await p.keyboard.press('Control+Shift+f');
+  await p.fill('dialog [name=term]', 'probe');
+  await p.keyboard.press('Enter'); await click('result', '0');
+  const state = () => p.evaluate(async () => {
+    const ed = monaco.editor.getEditors()[0];
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const s = ed.getSelection(), layout = ed.getLayoutInfo();
+    const start = ed.getScrolledVisiblePosition(s.getStartPosition());
+    const end = ed.getScrolledVisiblePosition(s.getEndPosition());
+    return {
+      selected: ed.getModel().getValueInRange(s),
+      visible: ed.getDomNode().querySelector('.view-lines').textContent.includes(ed.getModel().getValueInRange(s)),
+      wrap: layout.isViewportWrapping,
+      inView: !!start && !!end && start.left >= layout.contentLeft && end.left > start.left &&
+        end.left <= layout.contentLeft + layout.contentWidth && start.top >= 0 && start.top < layout.height,
+    };
+  });
+  const long = {selected:'PROBE', visible:true, inView:true, wrap:true};
+  const normal = {selected:'probe', visible:true, inView:true, wrap:false};
+  const source = useLong => p.evaluate(long => {mock.longFile = long ? mock.longSource : 'probe();';}, useLong);
+  assert.deepEqual(await state(), normal);
+  await source(true); await p.keyboard.press('F4');
+  assert.equal(await current(), 'b.c'); assert.deepEqual(await state(), long);
+  await source(false); await p.keyboard.press('F4');
+  assert.equal(await current(), 'c.c'); assert.deepEqual(await state(), normal);
+  await source(true); await p.keyboard.press('Alt+ArrowLeft');
+  assert.equal(await current(), 'b.c'); assert.deepEqual(await state(), long);
+  await source(false); await p.keyboard.press('Alt+ArrowRight');
+  assert.equal(await current(), 'c.c'); assert.deepEqual(await state(), normal);
+  await source(true); await p.keyboard.press('Shift+F4');
+  assert.deepEqual(await state(), long);
+  await source(false); await open('/boardB'); await click('file','b.c');
+  assert.equal((await state()).wrap, false);
+  await open('/boardA'); assert.deepEqual(await state(), long);
+  await source(true); await click('reload'); assert.deepEqual(await state(), long);
+  await source(false); await p.evaluate(() => {mock.fileHash = 'changed';});
+  await click('reload');
+  const changed = await state();
+  assert.equal(changed.selected, ''); assert.equal(changed.wrap, false);
 });
 
 test('content results use the active draft and keep stale ranges empty', async t => {

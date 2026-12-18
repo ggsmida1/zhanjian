@@ -281,6 +281,19 @@ def search(root, q, cancelled=None):
             return (targets.get(lower_prefix + name, 2), name, entry.name)
         return (not content and name != term, name, entry.name)
 
+    def collect_names():
+        # Files have passed the entry checks. No further I/O is needed, even
+        # if enumeration timed out before the directory was fully read.
+        files.sort(key=file_order)
+        for entry in files:
+            rel = prefix + entry.name
+            # Once full, only an exact path can displace an earlier hit.
+            if len(result) > 200 and rel.lower() not in targets:
+                break
+            result.append([rel, 1, ''])
+            if len(result) > 200:
+                break
+
     # Close the directory before descending. Keep DirEntry's cached file
     # attributes instead of calling Path.stat several times per file.
     scope = q.get('scope', '')
@@ -356,7 +369,7 @@ def search(root, q, cancelled=None):
                 for entry in entries:
                     reason = stop_reason()
                     if reason:
-                        return finish(reason)
+                        break
                     try:
                         if entry.name.startswith('.') and os.path.normcase(entry.name) in METADATA:
                             continue
@@ -377,8 +390,10 @@ def search(root, q, cancelled=None):
             # Enumeration may fail partway through a directory. Keep the
             # entries already collected and mark the search as incomplete.
             skipped += 1
-        reason = stop_reason()
+        reason = reason or stop_reason()
         if reason:
+            if reason == 'timeout' and not content:
+                collect_names()
             return finish(reason)
         dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
         if by_path:
@@ -401,20 +416,20 @@ def search(root, q, cancelled=None):
                     pending.append(child_dir)
         else:
             pending.extend((d.path, prefix+d.name+'/') for d in dirs)
+        if not content:
+            collect_names()
+            reason = stop_reason()
+            if reason:
+                return finish(reason)
+            if len(result) > 200 and not preferred:
+                return finish('limit')
+            continue
         files.sort(key=file_order)
         for entry in files:
             reason = stop_reason()
             if reason:
                 return finish(reason)
             rel = prefix + entry.name
-            if not content:
-                # Once full, only an exact path can displace an earlier hit.
-                if len(result) > 200 and rel.lower() not in targets:
-                    break
-                result.append([rel, 1, ''])
-                if len(result) > 200:
-                    break
-                continue
             try:
                 size = entry.stat(follow_symlinks=False).st_size
                 if size > LIMIT:
@@ -472,8 +487,6 @@ def search(root, q, cancelled=None):
                     if not term[-1].isspace():
                         preview = preview.rstrip()
                     result.append([rel, i, preview])
-        if len(result) > 200 and not preferred:
-            return finish('limit')
     # The final entry may also have stalled in stat/open or failed to decode.
     return finish(stop_reason() or '')
 

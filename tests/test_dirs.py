@@ -595,6 +595,84 @@ class Directory(unittest.TestCase):
             with self.subTest(content=content), patch.object(host.os, 'scandir', interrupted):
                 self.assertEqual(self.query('needle', content), expected)
 
+    def test_filename_timeout_keeps_only_verified_entries_in_rank_order(self):
+        from contextlib import nullcontext
+
+        class Entry:
+            st_file_attributes = 0
+
+            def __init__(self, name):
+                self.name = name
+
+            def stat(self, **kw):
+                return self
+
+            def is_symlink(self):
+                return False
+
+            def is_dir(self, **kw):
+                return False
+
+            def is_file(self, **kw):
+                return True
+
+        names = [f'a{i:03}_sensor.c' for i in range(200)]
+        expected = [[name, 1, ''] for name in ['Sensor.c'] + names[:199]]
+        for stage in ['next', 'end', 'error', 'cancelled', 'content']:
+            now = 0
+
+            def rows():
+                nonlocal now
+                for name in reversed(names):
+                    yield Entry(name)
+                yield Entry('Sensor.c')
+                now = 0.04 if stage == 'cancelled' else 11
+                if stage == 'end':
+                    return
+                if stage == 'error':
+                    raise OSError('read failed')
+                yield Entry('000_sensor.c')
+                self.fail('read another entry after the budget was exhausted')
+
+            with self.subTest(stage=stage), patch.object(host.os, 'scandir', return_value=nullcontext(rows())), \
+                    patch.object(host.time, 'monotonic', lambda: now), \
+                    patch.object(host, 'open', create=True) as opened:
+                reply = host.search(self.root, dict(term='SENSOR.C', content=stage == 'content'),
+                                    cancelled=lambda: stage == 'cancelled' and now > 0)
+                opened.assert_not_called()
+                self.assertEqual(reply['reason'], 'cancelled' if stage == 'cancelled' else 'timeout')
+                self.assertTrue(reply['partial'])
+                self.assertEqual(reply['skipped'], int(stage == 'error'))
+                self.assertEqual(reply['items'], [] if stage in ('cancelled', 'content') else expected)
+
+    def test_path_timeout_keeps_verified_hit_and_stops_before_next_directory(self):
+        from contextlib import contextmanager
+        scope = self.root / 'drivers' / 'media'
+        scope.mkdir(parents=True)
+        (scope / 'sensor.c.bak').touch()
+        folder = scope / 'media'
+        folder.mkdir()
+        (folder / 'Sensor.c').touch()
+        other = scope / 'other'
+        other.mkdir()
+        scan = os.scandir
+        now = 0
+
+        @contextmanager
+        def delayed(path):
+            nonlocal now
+            self.assertNotEqual(Path(path), other)
+            with scan(path) as entries:
+                yield entries
+            if Path(path) == folder:
+                now = 11
+
+        with patch.object(host.os, 'scandir', delayed), patch.object(host.time, 'monotonic', lambda: now):
+            reply = host.search(self.root, dict(term='media/sensor.c', scope='drivers/media'))
+        self.assertEqual(reply, dict(items=[['drivers/media/media/Sensor.c', 1, ''],
+                                            ['drivers/media/sensor.c.bak', 1, '']],
+                                     partial=True, reason='timeout', skipped=0))
+
     def test_search_stops_between_directory_open_and_first_entry(self):
         from contextlib import contextmanager
         now = 0

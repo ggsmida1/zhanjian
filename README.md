@@ -1,4 +1,4 @@
-# Workbench 0.2.13 · Windows x64 试用版
+# Workbench 0.2.14 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
@@ -54,6 +54,14 @@
 ## 开发
 
 Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。早期讨论和当前产品规划分开保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.2.14 更新
+
+- SSH 工程中连续点击多个文件时，若前一次读取仍在等待，只保留最后一个尚未发送的打开请求。预览和普通打开分别处理，保存后重开会重新读取文件。
+- 打开、预览、重读或返回旧预览时，等待约 0.8 秒后，底栏显示正在读取的文件。悬停可核对主机、工程和路径。继续编辑当前文件会取消这次跳转。
+- 内容搜索命中超长行的隐藏部分时，编辑器会为这个文件开启自动折行。折行只改变显示，保存时不会加入换行符。
+- 文件名和相对路径搜索达到时间上限时，已确认的匹配仍会显示。可以缩小搜索范围后重试。主动取消会丢弃本次结果。
+- 远程搜索队列满时，已取消或过期的请求可以让出位置，其他有效请求保持原有顺序。
 
 ## 0.2.13 更新
 

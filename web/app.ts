@@ -80,7 +80,7 @@ function notify(e, background = false) {
 }
 window.addEventListener("unhandledrejection", (e) => notify(e.reason));
 function form(title, body, ok = "", fn = null) {
-  tabSeq++; // A dialog supersedes pending file navigation even after dismissal.
+  nextTabRequest(); // A dialog supersedes pending file navigation even after dismissal.
   cancelActiveSearch();
   picker = null;
   formHandler = fn;
@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.13") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.14") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -286,6 +286,31 @@ function head() {
   updateTaskBadge();
   footer();
 }
+let pendingRead = null;
+function clearReadStatus(seq) {
+  if (pendingRead?.seq !== seq) return;
+  clearTimeout(pendingRead.timer);
+  pendingRead = null;
+  $("readStatus")?.remove();
+}
+function nextTabRequest() {
+  clearReadStatus(tabSeq);
+  return ++tabSeq;
+}
+function watchRead(seq, x, path) {
+  const timer = setTimeout(() => {
+    if (pendingRead?.seq !== seq) return;
+    const status = document.createElement("span");
+    status.id = "readStatus";
+    status.className = "ellipsis";
+    status.setAttribute("role", "status");
+    status.title = address(x) + " / " + path;
+    status.textContent = "正在读取 · " + base(path) + (x.host ? " · " + x.host : "");
+    pendingRead.element = status;
+    $("status").querySelector(".grow").before(status);
+  }, 800);
+  pendingRead = {seq, timer};
+}
 function footer() {
   let p = ed.getPosition();
   html(
@@ -310,26 +335,27 @@ function footer() {
         "侧栏移到" + (left ? "右" : "左") + "侧",
       ),
   );
+  if (pendingRead?.element) $("status").querySelector(".grow").before(pendingRead.element);
 }
 ed.onDidChangeCursorPosition(footer);
 // A new input target wins over pending reads, previews and navigation.
 $("bottom").addEventListener("focusin", (event) => {
-  if (mode === "shell" || event.target.closest("#send, #filter")) tabSeq++;
+  if (mode === "shell" || event.target.closest("#send, #filter")) nextTabRequest();
 });
 // A search dialog can restore terminal focus before its preview starts.
 // Only user activity supersedes that preview, not automatic PTY replies.
 for (const type of ["keydown", "input", "paste", "compositionstart", "pointerdown"]) {
   $("terms").addEventListener(type, e => {
     if (type === "keydown" && ["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
-    tabSeq++;
+    nextTabRequest();
   }, true);
 }
-ed.onDidChangeModelContent(() => { tabSeq++; });
+ed.onDidChangeModelContent(nextTabRequest);
 // An explicit selection, even without edits, establishes the next typing target.
-ed.onDidChangeCursorSelection(e => { if (e.source === "keyboard") tabSeq++; });
-$("editor").addEventListener("compositionstart", () => { tabSeq++; }, true);
+ed.onDidChangeCursorSelection(e => { if (e.source === "keyboard") nextTabRequest(); });
+$("editor").addEventListener("compositionstart", nextTabRequest, true);
 // Clicking back into the editor supersedes any pending file or folder navigation.
-$("editor").addEventListener("pointerdown", () => { tabSeq++; }, true);
+$("editor").addEventListener("pointerdown", nextTabRequest, true);
 function tabParent(file) {
   if (!file.path) return "";
   const peers = w.tabs.filter(f => f !== file && f.path && f.title === file.title);
@@ -377,7 +403,7 @@ function clearStaleSelection() {
   if (selections.length > 1 || !selections[0].isEmpty()) ed.setPosition(ed.getPosition());
 }
 function showFile(f, line = 0, column = 1, result = null) {
-  tabSeq++;
+  nextTabRequest();
   if (w.file && ed.getModel() === w.file.m) w.file.view = ed.saveViewState();
   w.file = f;
   syncTreeSelection();
@@ -405,7 +431,7 @@ function showFile(f, line = 0, column = 1, result = null) {
     home();
     return;
   }
-  ed.updateOptions({ readOnly: f.ro });
+  ed.updateOptions({ readOnly: f.ro, wordWrap: f.wrapSearch ? "on" : "off" });
   ed.layout();
   if (f.view) ed.restoreViewState(f.view);
   if (line) {
@@ -413,6 +439,12 @@ function showFile(f, line = 0, column = 1, result = null) {
     const hit = result?.term && line <= f.m.getLineCount()
       ? matchOffsets(f.m.getLineContent(line), result.term) : null;
     if (hit) {
+      // On mixed-length sources Monaco may select beyond the rendered line.
+      const limit = ed.getOption(monaco.editor.EditorOption.stopRenderingLineAfter);
+      if (limit >= 0 && hit.right > limit && !ed.getLayoutInfo().isViewportWrapping) {
+        f.wrapSearch = true;
+        ed.updateOptions({ wordWrap: "on" });
+      }
       const selection = new monaco.Selection(line, hit.right + 1, line, hit.left + 1);
       ed.setSelection(selection);
       ed.revealRangeInCenter(selection);
@@ -439,6 +471,7 @@ function remember(stack = back, navigating = false) {
       active,
       shellId: shell?.id,
       view: w.file?.view,
+      wrapSearch: w.file?.wrapSearch,
       modelId: w.file?.m.id,
       version: w.file?.m.getAlternativeVersionId(),
       hash: w.file?.dirty ? undefined : w.file?.hash,
@@ -825,35 +858,35 @@ function projects() {
         .join(""),
   );
 }
-// A host has one serial read channel. Keep only the latest unsent preview
-// there, leaving explicit opens, reloads, saves and history independent.
-const previewReads = new Map();
-function readPreview(x, path, seq, queuedAt = performance.now()) {
-  const active = previewReads.get(x.host);
+// Keep only the latest unsent choice per host. Explicit opens stay independent
+// of previews, so rapid stepping cannot delay a pinned choice in the UI.
+const previewReads = new Map(), fileReads = new Map();
+function readChoice(reads, x, path, seq, queuedAt = performance.now()) {
+  const active = reads.get(x.host);
   if (active) {
     active.next?.resolve(null);
     active.next = null;
-    if (active.x === x && active.path === path) return active.promise;
+    if (active.x === x && active.path === path && !active.stale) return active.promise;
     return new Promise((resolve) => { active.next = { x, path, seq, queuedAt, resolve }; });
   }
   const queueWaitMs = Math.floor(performance.now() - queuedAt);
   if (queueWaitMs >= 25000) return Promise.reject(new Error("文件读取超时，请重试"));
   const job = { x, path, next: null };
   job.promise = api(x, "read", path, {queueWaitMs}).finally(() => {
-    previewReads.delete(x.host);
+    reads.delete(x.host);
     const next = job.next;
     if (!next) return;
     next.resolve(next.x === w && next.seq === tabSeq
-      ? readPreview(next.x, next.path, next.seq, next.queuedAt) : null);
+      ? readChoice(reads, next.x, next.path, next.seq, next.queuedAt) : null);
   });
-  previewReads.set(x.host, job);
+  reads.set(x.host, job);
   return job.promise;
 }
 async function openFile(path, {
   line = 0, column = 1, force = false, track = false, preview = false, loaded = null, result = null,
 } = {}) {
   const x = w,
-    seq = ++tabSeq;
+    seq = nextTabRequest();
   let f = x.tabs.find((a) => a.path === path);
   if (force && f?.busy) throw Error("正在保存，请稍后重新读取");
   if (f && force && f.dirty)
@@ -862,12 +895,15 @@ async function openFile(path, {
   if (!f || force) {
     let data = loaded;
     if (!data) {
+      watchRead(seq, x, path);
       try {
-        data = x.host && preview && !force
-          ? await readPreview(x, path, seq) : await api(x, "read", path);
+        data = x.host && !force
+          ? await readChoice(preview ? previewReads : fileReads, x, path, seq) : await api(x, "read", path);
       } catch (error) {
         if (x === w && seq === tabSeq) throw error;
         return;
+      } finally {
+        clearReadStatus(seq);
       }
     }
     if (x !== w || seq !== tabSeq) return;
@@ -901,6 +937,7 @@ async function openFile(path, {
       preview: previous ? previous.preview : preview,
     };
     if (previous) {
+      if (previous.hash === f.hash) f.wrapSearch = previous.wrapSearch;
       f.view = ed.getModel() === previous.m ? ed.saveViewState() : previous.view;
       x.tabs.splice(x.tabs.indexOf(previous), 1, f);
       for (const entry of [...back, ...forward]) if (entry.file === previous) entry.file = f;
@@ -967,6 +1004,10 @@ async function save() {
       f.writing = next.version;
       if (next.version === f.saved) continue;
       f.hash = await api(x, "save", f.path, { hash: f.hash, text: next.text });
+      for (const reads of [previewReads, fileReads]) {
+        const active = reads.get(x.host);
+        if (active?.x === x && active.path === f.path) active.stale = true;
+      }
       wrote = true;
       f.saved = next.version;
       f.dirty = f.m.getAlternativeVersionId() !== f.saved;
@@ -992,7 +1033,7 @@ async function save() {
 function closeTab(i, discard = false) {
   const owner = w,
     f = owner.tabs[i];
-  tabSeq++;
+  nextTabRequest();
   if (!f) return;
   if (f.busy) return notify("正在保存，请稍后关闭文件");
   if (f.dirty && !discard)
@@ -1484,7 +1525,7 @@ function copyPath({ host, root, file }) {
   buttons[0].focus();
 }
 async function revealPath(path, folder = false, fromFavorites = false) {
-  const x = w, request = ++tabSeq, token = ++historySeq;
+  const x = w, request = nextTabRequest(), token = ++historySeq;
   const stale = () => request !== tabSeq || token !== historySeq || w !== x || side !== "tree";
   side = "tree";
   if (big) {
@@ -2557,8 +2598,9 @@ async function action(a, v = "") {
     if (!b) return;
     let data;
     if (b.previewPath) {
-      const seq = ++tabSeq, navigation = historySeq;
+      const seq = nextTabRequest(), navigation = historySeq;
       const stale = () => seq !== tabSeq || navigation !== historySeq || source.at(-1) !== b || dialog.open;
+      watchRead(seq, b.w, b.previewPath);
       try {
         data = await api(b.w, "read", b.previewPath);
       } catch (e) {
@@ -2568,6 +2610,8 @@ async function action(a, v = "") {
           notify("无法恢复预览 · " + b.previewPath + " · " + String(e));
         }
         return;
+      } finally {
+        clearReadStatus(seq);
       }
       if (stale()) return;
     }
@@ -2586,10 +2630,14 @@ async function action(a, v = "") {
     }
     const f = w.file;
     if (b.view && f && (f === b.file || (b.previewPath && f.path === b.previewPath))) {
-      ed.restoreViewState(b.view);
       const unchanged = b.modelId === f.m.id
         ? b.version === f.m.getAlternativeVersionId()
         : !f.dirty && b.hash != null && b.hash === f.hash;
+      if (unchanged && b.wrapSearch && !f.wrapSearch) {
+        f.wrapSearch = true;
+        ed.updateOptions({ wordWrap: "on" });
+      }
+      ed.restoreViewState(b.view);
       if (!unchanged) clearStaleSelection();
     }
     // Reading history must leave typing in the restored editor, even with a terminal below it.
@@ -2724,7 +2772,7 @@ async function action(a, v = "") {
   if (a === "pinTab") {
     const f = w.tabs[+v];
     if (f?.preview) {
-      tabSeq++;
+      nextTabRequest();
       f.preview = false;
       tabs();
       if (w.file === f) ed.focus();
@@ -2818,7 +2866,7 @@ async function action(a, v = "") {
   if (a === "commit") {
     let h = g.history,
       id = h.rows[+v][0];
-    const seq = ++tabSeq;
+    const seq = nextTabRequest();
     preview(
       x,
       id.slice(0, 8) + " · " + h.repo,
@@ -2836,7 +2884,7 @@ async function action(a, v = "") {
     }
     if (a === "changed" && !a1.state.includes("D"))
       return openFile(join(r.path, a1.name));
-    const seq = ++tabSeq,
+    const seq = nextTabRequest(),
       stage = a === "stage" || (a === "changed" && a1.state === "D ");
     preview(
       x,
