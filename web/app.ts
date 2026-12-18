@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.14") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.15") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -1191,6 +1191,7 @@ function displayTool() {
   if (mode) {
     bar();
     if (term && shell) {
+      if (shell.key === identity(w) && !shell.closed) w.lastShellId = shell.id;
       shell.fit.fit();
       shell.term.focus();
     } else relog();
@@ -1203,7 +1204,9 @@ function bar() {
           .map((s, i) =>
             btn(
               "session",
-              s.name + " " + s.no,
+              s.key === identity(w)
+                ? s.name + " " + s.no
+                : "其他工程 · " + s.desc + " · " + s.no,
               "Terminal",
               s === shell ? "on" : "",
               s.desc,
@@ -1328,6 +1331,12 @@ document.addEventListener("input", (e) => {
     relog();
   }
 });
+function projectShell() {
+  if (!w) return null;
+  const key = identity(w);
+  const usable = (s) => s.key === key && !s.closed && !s.closing;
+  return sessions.find((s) => s.id === w.lastShellId && usable(s)) ?? sessions.findLast(usable);
+}
 async function newShell() {
   if (!w) return projects();
   const x = w,
@@ -1534,8 +1543,10 @@ async function action(a, v = "") {
     switchTo(b.w, false);
     side = b.side;
     active = b.active;
-    shell = sessions.includes(b.shell) ? b.shell : null;
-    mode = b.mode;
+    shell = sessions.includes(b.shell) && b.shell.key === identity(w) && !b.shell.closing
+      ? b.shell
+      : null;
+    mode = b.mode === "shell" && !shell ? "" : b.mode;
     big = b.big;
     if (b.file && w.tabs.includes(b.file)) {
       showFile(b.file);
@@ -1652,7 +1663,7 @@ async function action(a, v = "") {
   if (a === "build") return build();
   if (a === "newShell") return newShell();
   if (a === "shell") {
-    shell = sessions.find((s) => s.key === identity(w) && !s.closed);
+    shell = projectShell();
     return shell ? tool("shell") : newShell();
   }
   if (a === "session") {
@@ -1667,6 +1678,7 @@ async function action(a, v = "") {
       "结束会话",
       async () => {
         if (s.closing || s.removed) return false;
+        const confirmation = dialog.querySelector("form");
         s.closing = true;
         try {
           await io(s.id, "close");
@@ -1680,8 +1692,18 @@ async function action(a, v = "") {
         sessions.splice(index, 1);
         s.term.dispose();
         s.el.remove();
-        if (shell !== s) return;
-        shell = sessions.at(-1);
+        if (shell !== s) {
+          if (mode === "shell") bar();
+          return;
+        }
+        shell = null;
+        if (mode !== "shell") return;
+        // Release the modal before focusing a sibling. If dismissed meanwhile,
+        // keep the user's new focus and don't automatically select a terminal.
+        if (s.key === identity(w) && dialog.open && confirmation.isConnected) {
+          dialog.close();
+          shell = projectShell();
+        }
         tool(shell ? "shell" : "");
       },
     );

@@ -81,3 +81,24 @@ class BuildTests(unittest.TestCase):
         (self.folder/'output').touch()
         (self.folder/'pulse').write_text(str(time.time()+600))
         self.assertFalse(self.request()['active'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows replacement sharing rules')
+    def test_busy_reader_does_not_stop_heartbeat(self):
+        # One poll overlaps replacement of the heartbeat. Keep the command
+        # alive until the first contested write, then allow it to finish.
+        self.request('start', command='Start-Sleep -Seconds 7; exit 19')
+        pulse = self.folder / 'pulse'
+        for _ in range(100):
+            if pulse.exists():
+                break
+            time.sleep(.02)
+        with pulse.open() as reader:
+            before = float(reader.read())
+            time.sleep(3.3)
+        for _ in range(50):
+            data = self.request()
+            if data['code'] is not None:
+                break
+            time.sleep(.1)
+        self.assertEqual(data['code'], 19)
+        self.assertGreater(float(pulse.read_text()), before)

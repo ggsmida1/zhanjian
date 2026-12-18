@@ -25,12 +25,17 @@ function installMock() {
     }
     if (cmd === "connect") {
       await new Promise((ok) => (waiting.connect = ok));
+      delete waiting.connect;
       if (mock.failConnect) throw Error("模拟连接失败");
       window.mock.live = q.id;
       return;
     }
     if (cmd === "io") {
-      if (q.op === "write") (mock.keys ??= []).push([mock.live, q.text]);
+      if (q.op === "close" && mock.holdClose) {
+        await new Promise((ok) => (waiting.close = ok));
+        delete waiting.close;
+      }
+      if (q.op === "write") (mock.keys ??= []).push([q.id, q.text]);
       if (q.op === "close" && window.mock.live === q.id)
         window.mock.live = null;
       return;
@@ -887,4 +892,127 @@ test("terminal startup failure discards input before retry", async (t) => {
   await click("newShell");
   await release("connect");
   assert.equal(await p.evaluate(()=>mock.keys?.length||0),0);
+});
+test("closing the last project terminal does not focus another project", async (t) => {
+  const {p,click,open,release,get} = await app(t);
+  for (const root of ["/boardA","/boardB"]) {
+    await open(root);
+    await click("shell");
+    await release("connect");
+  }
+  await click("endShell");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator("dialog").waitFor({state:"hidden"});
+  assert.equal(await get("session").isVisible(), false);
+  await click("back");
+  assert.match(await p.innerText("#bar"),/boardA/);
+});
+
+test("reopening the terminal targets the last selected session in this project", async (t) => {
+  const { p, click, open, release } = await app(t);
+  await open();
+  await click("shell");
+  await release("connect");
+  await click("newShell");
+  await release("connect");
+  const current = await p.evaluate(() => mock.live);
+  await click("hide");
+  await click("shell");
+  await p.keyboard.type("x");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[current, "x"]]);
+});
+
+test("cross-project terminal selection identifies its owner and is never automatic on back", async (t) => {
+  const { p, click, open, release } = await app(t);
+  await open("/lab/board");
+  await click("shell");
+  await release("connect");
+  const lab = await p.evaluate(() => mock.live);
+  await open("/other/board");
+  await click("shell");
+  await release("connect");
+  const other = await p.evaluate(() => mock.live);
+  await p.locator('#bar [data-action="session"]').first().click();
+  assert.match(await p.innerText("#bar .on"), /\/lab\/board/);
+  await p.keyboard.type("a");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[lab, "a"]]);
+  await open("/third");
+  await click("back");
+  assert.equal(await p.isVisible("#terms"), false);
+  await click("shell");
+  await p.keyboard.type("b");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[lab, "a"], [other, "b"]]);
+});
+
+test("a late terminal close leaves the new project's editor focused", async (t) => {
+  const { p, click, open, release, waiting } = await app(t);
+  await open("/boardB");
+  await click("shell");
+  await release("connect");
+  await open("/boardA");
+  await click("shell");
+  await release("connect");
+  await p.evaluate(() => mock.holdClose = true);
+  await click("endShell");
+  await p.locator("dialog [type=submit]").click();
+  await waiting("close");
+  await p.keyboard.press("Escape");
+  await open("/boardB");
+  await click("file", "a.c");
+  await release("close");
+  await p.keyboard.type("x");
+  assert.equal(await p.isVisible("#terms"), false);
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+});
+
+test("closing one terminal keeps the remaining local session focused", async (t) => {
+  const { p, click, open, release } = await app(t);
+  await open();
+  await click("shell");
+  await release("connect");
+  const first = await p.evaluate(() => mock.live);
+  await click("newShell");
+  await release("connect");
+  await click("endShell");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator("dialog").waitFor({ state: "hidden" });
+  await p.keyboard.type("x");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[first, "x"]]);
+});
+
+test("ending a selected foreign terminal never redirects input to the editor project", async (t) => {
+  const { p, click, open, release } = await app(t);
+  for (const root of ["/boardA", "/boardB"]) {
+    await open(root);
+    await click("shell");
+    await release("connect");
+  }
+  await p.locator('#bar [data-action="session"]').first().click();
+  await click("endShell");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator("dialog").waitFor({ state: "hidden" });
+  await p.keyboard.type("x");
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  assert.equal(await p.isVisible("#terms"), false);
+});
+
+test("a delayed close cannot hide another project's active terminal", async (t) => {
+  const { p, click, open, release, waiting } = await app(t);
+  await open("/boardA");
+  await click("shell");
+  await release("connect");
+  await p.evaluate(() => mock.holdClose = true);
+  await click("endShell");
+  await p.locator("dialog [type=submit]").click();
+  await waiting("close");
+  await p.keyboard.press("Escape");
+  await open("/boardB");
+  await click("shell");
+  await release("connect");
+  const b = await p.evaluate(() => mock.live);
+  await release("close");
+  assert.equal(await p.isVisible("#terms"), true);
+  assert.match(await p.innerText("#bar .on"), /boardB/);
+  await p.keyboard.type("x");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[b, "x"]]);
 });

@@ -19,14 +19,25 @@ SKIP = {'.repo', '.git', 'node_modules', 'out', 'target', '__pycache__'}
 FLAGS = getattr(sp, 'CREATE_NO_WINDOW', 0)
 
 
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
+def file_version(data, meta):
+    # The editor sends this opaque token back on save. An identical copy
+    # installed by checkout or another editor is a different file.
+    h = hashlib.sha256(f'{meta.st_dev}:{meta.st_ino}:'.encode('ascii'))
+    h.update(data)
+    return h.hexdigest()
 
 
 def git(folder, *args, missing_ok=False):
+    # A listed project can disappear during a sync. Never let Git walk up
+    # to its parent and report those changes under the missing project.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(folder.parent))
+    # Shells and hooks can also export a different checkout's paths.
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+                'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'):
+        env.pop(key, None)
     p = sp.run(['git', '--no-pager', '--no-optional-locks', '-C', str(folder),
                 '-c', 'core.quotePath=false', '-c', 'color.ui=false', *args],
-               capture_output=True, timeout=45, creationflags=FLAGS)
+               env=env, capture_output=True, timeout=45, creationflags=FLAGS)
     if missing_ok and p.returncode == 1:
         return None
     if p.returncode:
@@ -76,9 +87,12 @@ def save(p, q):
         if hasattr(os, 'chown'):
             os.chown(tmp, meta.st_uid, meta.st_gid)
         shutil.copymode(p, tmp)
+        # os.replace keeps the temporary file's identity. Looking it up by
+        # destination path after publication could pick up a later writer.
+        version = file_version(data, os.stat(tmp))
         # Check identity *after* the potentially slow read. A second editor
         # can replace the path while our descriptor still reads the old file.
-        original = digest(read(p))
+        original = file_version(read(p), meta)
         now = p.lstat()
         if (not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
                 or now.st_mode != meta.st_mode or now.st_nlink != 1
@@ -88,7 +102,7 @@ def save(p, q):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    return digest(data)
+    return version
 
 
 def discover(root):
@@ -213,7 +227,12 @@ def record(name,data):
     os.replace(f, folder/name)
 def pulse():
     while True:
-        record('pulse',time.time())
+        try:
+            record('pulse',time.time())
+        except OSError:
+            # Windows readers can briefly block os.replace. A missed beat
+            # must not kill heartbeats for the rest of a long build.
+            pass
         time.sleep(3)
 threading.Thread(target=pulse,daemon=True).start()
 with open(folder/'output','ab',buffering=0) as log:
@@ -281,9 +300,10 @@ def handle(q):
                            key=lambda x: (not x[1], x[0].lower(), x[0]))
         return dict(root=str(root), items=items)
     if op == 'read':
+        meta = p.lstat()
         data = read(p)
-        return dict(text=data.decode('utf8'), hash=digest(data), link=p.is_symlink(),
-                    readonly=readonly(p, p.lstat()))
+        return dict(text=data.decode('utf8'), hash=file_version(data, meta), link=p.is_symlink(),
+                    readonly=readonly(p, meta))
     if op == 'save':
         return save(p,q)
     if op == 'search':

@@ -299,7 +299,10 @@ fn dispatch(
     thread::spawn(move || {
         let mut pipe: Option<Pipe> = None;
         loop {
-            let (q, reply, deadline) = match receive.recv_timeout(idle) {
+            // Keep the worker warm only when there is a connection to reuse.
+            // A failed handshake should not reserve a thread for five minutes.
+            let wait = if pipe.is_some() { idle } else { Duration::ZERO };
+            let (q, reply, deadline) = match receive.recv_timeout(wait) {
                 Ok(j) => j,
                 Err(_) => {
                     // Recheck under the dispatch lock before unregistering this worker.
@@ -516,6 +519,27 @@ for line in sys.stdin:
         }
         assert!(pool.lock().unwrap().is_empty());
     }
+    #[test]
+    fn failed_connection_releases_its_worker_without_the_idle_delay() {
+        let pool = Pool::default();
+        let err = dispatch(
+            &pool,
+            "offline",
+            &json!({"op":"ls"}),
+            Duration::from_secs(300),
+            |_| Err("unavailable".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "unavailable");
+        for _ in 0..100 {
+            if pool.lock().unwrap().is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("empty worker still registered for an offline host");
+    }
+
     #[test]
     fn full_queue_fails_fast_and_replacement_worker_recovers() {
         let pool = Pool::default();

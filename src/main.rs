@@ -92,7 +92,7 @@ async fn api(q: Value) -> Result<Value, String> {
 struct Session {
     write: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Option<Box<dyn MasterPty + Send>>,
-    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    child: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     stop: Arc<AtomicBool>,
 }
 impl Drop for Session {
@@ -116,6 +116,7 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
     let id = q["id"].as_str().ok_or("缺少会话")?.to_string();
     let stop = Arc::new(AtomicBool::new(false));
     let mut read: Box<dyn Read + Send>;
+    let mut process = None;
     let session = if let Some(port) = q["port"].as_str() {
         let baud = q["baud"].as_u64().ok_or("速率无效")? as u32;
         let port = serialport::new(port, baud)
@@ -152,10 +153,12 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
         read = pair.master.try_clone_reader().map_err(error)?;
         let write = pair.master.take_writer().map_err(error)?;
         let child = pair.slave.spawn_command(cmd).map_err(error)?;
+        let killer = child.clone_killer();
+        process = Some(child);
         Session {
             write: Arc::new(Mutex::new(write)),
             master: Some(pair.master),
-            child: Some(child),
+            child: Some(killer),
             stop: stop.clone(),
         }
     };
@@ -168,6 +171,22 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             return Err("重复的会话编号".into());
         }
         map.insert(id.clone(), session);
+    }
+    if let Some(mut process) = process {
+        let (store, id, stop) = (store.clone(), id.clone(), stop.clone());
+        thread::spawn(move || {
+            // ConPTY can keep its output pipe open after the shell exits.
+            // Close the console off the registry lock while the reader still
+            // drains the final output. The reader owns deregistration and EOF.
+            let _ = process.wait();
+            let master = store
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .filter(|session| Arc::ptr_eq(&session.stop, &stop))
+                .and_then(|session| session.master.take());
+            drop(master);
+        });
     }
     thread::spawn(move || {
         let mut buf = [0; 16384];
@@ -185,7 +204,10 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
         }
         let ended = {
             let mut map = store.lock().unwrap();
-            if !stop.load(Ordering::Acquire) {
+            if map
+                .get(&id)
+                .is_some_and(|session| Arc::ptr_eq(&session.stop, &stop))
+            {
                 map.remove(&id)
             } else {
                 None
@@ -272,4 +294,70 @@ fn main() {
         .invoke_handler(tauri::generate_handler![api, connect, io, quit, connected])
         .run(tauri::generate_context!())
         .expect("Workbench");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn closing_one_shell_preserves_others_and_stops_readers() {
+        let store = Store::default();
+        let (tx, rx) = mpsc::channel();
+        let root = std::env::temp_dir();
+        for id in ["one", "two"] {
+            let tx = tx.clone();
+            let channel = Channel::new(move |body| {
+                if matches!(body, tauri::ipc::InvokeResponseBody::Json(s) if s == "\"\"") {
+                    let _ = tx.send(id);
+                }
+                Ok(())
+            });
+            open(json!({"id":id, "root":root}), channel, store.clone()).unwrap();
+        }
+        drop(tx);
+        for id in ["two", "one"] {
+            let session = store.lock().unwrap().remove(id).unwrap();
+            drop(session);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), id);
+        }
+        assert!(store.lock().unwrap().is_empty());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn shell_exit_unregisters_session_and_signals_eof() {
+        let store = Store::default();
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                let _ = tx.send(STANDARD.decode(s.trim_matches('"')).unwrap());
+            }
+            Ok(())
+        });
+        let root = std::env::temp_dir();
+        open(json!({"id":"test", "root":root}), channel, store.clone()).unwrap();
+        let writer = store.lock().unwrap()["test"].write.clone();
+        writer
+            .lock()
+            .unwrap()
+            .write_all(b"Write-Output ('WB_FINAL_' + (111 * 3)); exit\r")
+            .unwrap();
+        drop(writer);
+        let mut output = Vec::new();
+        while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(12)) {
+            if chunk.is_empty() {
+                assert!(store.lock().unwrap().is_empty());
+                assert!(String::from_utf8_lossy(&output).contains("WB_FINAL_333"));
+                return;
+            }
+            output.extend(chunk);
+        }
+        let sessions = std::mem::take(&mut *store.lock().unwrap());
+        panic!("no EOF after shell exit, registered {}", sessions.len());
+    }
 }

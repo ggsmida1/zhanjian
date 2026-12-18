@@ -42,6 +42,29 @@ class Files(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call('history')
 
+    def test_removed_nested_repo_does_not_fall_back_to_parent(self):
+        self.git('init', '-q')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'outer repository')
+        outer_commit = self.git('rev-parse', 'HEAD').decode().strip()
+        self.git('init', '-q', 'nested')
+        self.assertIn('nested', self.call('repos')['dirs'])
+        (self.root/'nested'/'.git').rename(self.root/'detached')
+        for op in ('status', 'history', 'show', 'diff'):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                self.call(op, path='nested', commit=outer_commit, name='camera.c')
+
+    def test_inherited_git_directory_cannot_redirect_a_worktree(self):
+        self.git('init', '-q')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'initial')
+        self.git('worktree', 'add', '--detach', 'linked', 'HEAD')
+        (self.root/'linked'/'local.c').write_bytes(b'new')
+        with patch.dict(os.environ, GIT_DIR=str(self.root/'.git'),
+                        GIT_WORK_TREE=str(self.root)):
+            self.assertEqual(self.call('status', path='linked'),
+                             [dict(state='??', name='local.c', old='')])
+
     def test_staged_rename_with_unstaged_edit(self):
         self.git('init', '-q')
         self.git('add', '.')
@@ -73,6 +96,16 @@ class Files(unittest.TestCase):
         self.assertTrue(a['readonly'])
         with self.assertRaises(ValueError):
             self.call('save', path=self.path.name, text='oops', hash=a['hash'])
+
+    def test_stale_editor_cannot_overwrite_identical_replacement(self):
+        original = self.call('read', path=self.path.name)
+        replacement = self.root / 'new-version.c'
+        replacement.write_bytes(self.path.read_bytes())
+        os.replace(replacement, self.path)
+        with self.assertRaisesRegex(ValueError, '外部修改'):
+            self.call('save', path=self.path.name, text='stale', hash=original['hash'])
+        self.assertEqual(self.path.read_text(encoding='utf-8-sig'), 'int a;\n')
+        self.assertEqual(list(self.root.glob('.wb-*')), [])
 
     def test_external_replacement_during_hash_check(self):
         a = self.call('read', path=self.path.name)
