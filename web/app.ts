@@ -1050,7 +1050,9 @@ function build() {
   );
 }
 function append(t, text, flush = false) {
+  const trimmed = t.trimmed;
   bufferLog(t, text, flush);
+  if (!trimmed && t.trimmed && logTarget === t) bar();
   if (logTarget === t && follow && !t.frame)
     t.frame = requestAnimationFrame(() => {
       t.frame = 0;
@@ -1213,7 +1215,7 @@ function bar() {
   if (mode !== "shell" && logTarget) {
     let t = logTarget;
     b +=
-      (t.trimmed ? "<small>仅尾部</small>" : "") +
+      (t.trimmed ? '<small role="status" class="bad">日志已截断</small>' : "") +
       fill +
       '<input aria-label="过滤日志" id=filter placeholder="筛选日志" value="' +
       esc(filter) +
@@ -1225,7 +1227,7 @@ function bar() {
         "",
         follow ? "暂停跟随" : "恢复跟随",
       ) +
-      btn("export", "", "Download", "", "另存当前缓冲区");
+      btn("export", "", "Download", "", t.trimmed ? "仅导出保留的日志" : "另存当前缓冲区");
   } else b += fill;
   let old = $("filter"),
     pos = old?.selectionStart,
@@ -1571,7 +1573,7 @@ async function action(a, v = "") {
         type: "text/plain",
       }),
     );
-    a.download = "log-" + Date.now() + ".txt";
+    a.download = (logTarget.trimmed ? "log-partial-" : "log-") + Date.now() + ".txt";
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     return;
