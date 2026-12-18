@@ -8,7 +8,9 @@ import tempfile
 import time
 import unittest
 
-HOST = (Path(__file__).resolve().parents[1]/'src'/'host.py').read_text(encoding='utf-8-sig')
+HOST = (Path(__file__).resolve().parents[1]/'src'/'host.py').read_bytes()
+# Mirror the host transport. The helper can exceed Windows' command line limit.
+BOOTSTRAP = f'import sys;src=sys.stdin.buffer.read({len(HOST)});exec(src) if len(src)=={len(HOST)} else sys.exit("incomplete helper")'
 
 
 class BuildTests(unittest.TestCase):
@@ -25,9 +27,9 @@ class BuildTests(unittest.TestCase):
         query = dict(op=op, root=str(self.root), id=self.ident, offset=0)
         query.update(fields)
         result = subprocess.run(
-            [sys.executable, '-I', '-c', HOST], cwd=self.home,
+            [sys.executable, '-I', '-u', '-c', BOOTSTRAP], cwd=self.home,
             env=dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home)),
-            input=json.dumps(query).encode(), capture_output=True, check=True, timeout=8)
+            input=HOST + json.dumps(query).encode(), capture_output=True, check=True, timeout=8)
         data = json.loads(result.stdout)
         if 'error' in data:
             raise ValueError(data['error'])

@@ -1,7 +1,6 @@
 """JSON request helper for the source host's Python 3."""
 import base64
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -227,47 +226,57 @@ def original_offset(line, position, offset=0):
 
 
 def content_lines(text, term):
-    folded = text.lower()
-    at = folded.find(term)
-    if at < 0:
+    # A normalized editor line can contain only a final LF.
+    if '\r' in term or term.find('\n', 0, -1) >= 0:
         return
-    # Preserve the line-wise semantics for queries containing line breaks.
-    if '\n' in term or '\r' in term:
-        del folded
-        for i, line in enumerate(io.StringIO(text, newline=None), 1):
-            lowered = line.lower()
-            position = lowered.find(term)
-            if position >= 0 and len(lowered) != len(line):
-                position = original_offset(line, position)
-            # Negative positions let the caller check for cancellation too.
-            if position >= 0 or i % 512 == 0:
-                yield i, line, position
-        return
+    trailing_lf = term.endswith('\n')
 
-    # Count only editor line endings. Skip directly to each matching line,
-    # and never return a second hit from the same line.
-    if '\r' in text:
-        text = text.replace('\r\n', '\n').replace('\r', '\n')
-        folded = folded.replace('\r\n', '\n').replace('\r', '\n')
+    # Overlap adjacent blocks so a literal can span the boundary. Greek
+    # capital sigma needs context from both sides, even across long runs
+    # of combining marks. Fold the whole file for sigma-sensitive queries.
+    step = max(128 * 1024, len(term))
+    if ('σ' in term or 'ς' in term) and 'Σ' in text:
+        step = len(text)
+    original, counted, number = 0, 0, 1
+    normalized = False
+    while original < len(text):
+        boundary = min(original + step, len(text))
+        block = text[original:boundary + len(term) - 1]
+        folded = block.lower()
         at = folded.find(term)
-    expanded = len(folded) != len(text)
-    offset, original, number = 0, 0, 1
-    while at >= 0:
-        number += folded.count('\n', offset, at)
-        # Lowercasing can expand a character (e.g. İ). Map only hits back
-        # to the source, resuming at the end of the previous matching line.
-        hit = original_offset(text, at - offset, original) if expanded else at
-        start = max(original, text.rfind('\n', original, hit) + 1)
-        end = text.find('\n', hit)
-        if end < 0:
-            end = len(text)
-        yield number, text[start:end], hit - start
-        if end == len(text):
-            break
-        original = end + 1
-        offset = folded.find('\n', at) + 1 if expanded else original
-        number += 1
-        at = folded.find(term, offset)
+        if at >= 0 and not normalized:
+            # Most files do not match. Normalize only after the first hit,
+            # then retry this block with the CRLF pairs accounted for.
+            normalized = True
+            if '\r' in text:
+                if len(text) > step:
+                    yield number, '', -1  # check the budget before normalization
+                # A literal ending in LF can match earlier CR/CRLF lines
+                # after normalization. Revisit them only for that query.
+                original = 0 if trailing_lf else original - text.count('\r\n', 0, original)
+                text = text.replace('\r\n', '\n').replace('\r', '\n')
+                continue
+        expanded = len(folded) != len(block)
+        offset = 0
+        while at >= 0:
+            hit = (original_offset(text, at - offset, original) if expanded
+                   else original + at - offset)
+            number += text.count('\n', counted, hit)
+            start = max(counted, text.rfind('\n', counted, hit) + 1)
+            end = text.find('\n', hit)
+            if end < 0:
+                end = len(text)
+            yield number, text[start:end + trailing_lf], hit - start
+            # Resume after the entire matching line, even across blocks.
+            counted = original = end + 1
+            number += 1
+            if original >= boundary:
+                break
+            offset = folded.find('\n', at) + 1
+            at = folded.find(term, offset)
+        original = max(original, boundary)
+        if original < len(text):
+            yield number, '', -1  # let the caller check for cancellation
 
 
 def search(root, q, cancelled=None):
@@ -322,8 +331,6 @@ def search(root, q, cancelled=None):
 
     def file_order(entry):
         name = entry.name.lower()
-        if content:
-            return (name, entry.name)
         rank = path_order(prefix + entry.name) if by_path else name != term
         # Within one directory startup.S and startup.s can be different files,
         # even when the pasted parent directory uses a different spelling.
@@ -342,8 +349,7 @@ def search(root, q, cancelled=None):
             if len(result) > 200:
                 break
 
-    # Close the directory before descending. Keep DirEntry's cached file
-    # attributes instead of calling Path.stat several times per file.
+    # Close the directory before descending.
     scope = q.get('scope', '')
     targets = {}
     reason = stop_reason()
@@ -423,7 +429,8 @@ def search(root, q, cancelled=None):
                             continue
                         if entry.is_symlink():
                             continue
-                        if os.name == 'nt' and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        meta = entry.stat(follow_symlinks=False) if os.name == 'nt' else None
+                        if meta is not None and meta.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                             continue
                         if entry.is_dir(follow_symlinks=False):
                             if os.path.normcase(entry.name) not in SKIP:
@@ -431,11 +438,16 @@ def search(root, q, cancelled=None):
                         else:
                             name = prefix + entry.name if by_path else entry.name
                             if (content or term in name.lower()) and entry.is_file(follow_symlinks=False):
+                                if content:
+                                    # Windows already has the size. POSIX DirEntry
+                                    # can reuse a cached stat when d_type is unknown.
+                                    files.append((name, meta.st_size) if meta is not None else entry)
+                                    continue
                                 files.append(entry)
                                 # Only the first 201 names of a directory can ever
                                 # contribute to the final ranking or overflow flag.
                                 # Trim in batches, still checking every later entry.
-                                if not content and len(files) == 2048:
+                                if len(files) == 2048:
                                     files.sort(key=file_order)
                                     del files[201:]
                     except OSError:
@@ -482,14 +494,25 @@ def search(root, q, cancelled=None):
             if len(result) > 200 and not preferred:
                 return finish('limit')
             continue
-        files.sort(key=file_order)
-        for entry in files:
+        if os.name == 'nt':
+            files.sort(key=lambda item: (item[0].lower(), item[0]))
+            base = os.path.join(folder, '')
+        else:
+            files.sort(key=lambda e: (e.name.lower(), e.name))
+        for item in files:
             reason = stop_reason()
             if reason:
                 return finish(reason)
-            rel = prefix + entry.name
             try:
-                size = entry.stat(follow_symlinks=False).st_size
+                if os.name == 'nt':
+                    name, size = item
+                    path = base + name
+                else:
+                    info = item.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    name, path, size = item.name, item.path, info.st_size
+                rel = prefix + name
                 if size > LIMIT:
                     continue
                 reason = stop_reason()
@@ -497,7 +520,7 @@ def search(root, q, cancelled=None):
                     return finish(reason)
                 # Avoid a buffered reader for each small source file. Probe
                 # EOF explicitly to handle short reads and concurrent appends.
-                with open(entry.path, 'rb', buffering=0) as stream:
+                with open(path, 'rb', buffering=0) as stream:
                     reason = stop_reason()
                     if reason:
                         return finish(reason)
@@ -525,6 +548,10 @@ def search(root, q, cancelled=None):
                 if len(raw) > LIMIT or b'\0' in raw:
                     continue
                 text = raw.decode('utf8')
+                if len(raw) >= 128 * 1024:
+                    reason = stop_reason()
+                    if reason:
+                        return finish(reason)
             except UnicodeError:
                 continue
             except OSError:

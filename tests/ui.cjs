@@ -2939,6 +2939,32 @@ async function slowPreviews(t) {
   const reads = () => p.evaluate(() => mock.calls.filter(q=>q.op==='read').map(q=>q.path));
   return { ...ui, reads };
 }
+for (const action of ['edit','project','dialog','immediate']) test('cancelled F4 keeps the last visited hit after '+action,async t=>{
+  const ui=await slowPreviews(t),{p,release,open,click,current,reads}=ui;
+  const press=key=>p.keyboard.press(key);
+  await press('F4');
+  if(action==='project'){
+    await open('/boardB');await click('file','a.c');await p.keyboard.type('boardBdraft');
+    await click('projects');await p.locator('dialog [data-action=recent][data-value="1"]').click();
+  }else if(action==='dialog'){
+    await press('Control+Shift+f');
+    assert.equal(await p.getAttribute('dialog [name=term]','aria-activedescendant'),'hit0');
+    await press('Escape');
+  }else await p.keyboard.type('draft');
+  if(action==='immediate')await press('F4');
+  await release('slow');
+  if(action!=='immediate'){
+    assert.equal(await current(),'a.c');await press('F4');
+  }
+  assert.equal(await current(),'1.c');
+  assert.ok(!(await reads()).includes('2.c'));
+  await press('Alt+ArrowLeft'); assert.equal(await current(),'a.c');
+  if(action==='edit'||action==='immediate'){
+    await press('Control+s');
+    const save=await p.evaluate(()=>mock.calls.find(q=>q.op==='save'));
+    assert.equal(save.root,'/boardA'); assert.match(save.text,/draft/);
+  }
+});
 test('SSH previews coalesce repeated stepping into one final read',async t => {
   const {p,release,current,reads}=await slowPreviews(t);
   for(let i=2;i<=120;i++) await p.keyboard.press('F4');
@@ -4299,6 +4325,45 @@ test('recent searches bound workspace caches separately from drafts and previews
   assert.equal(await p.inputValue('dialog [name=term]'),'query0');
   assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').length),13);
 });
+for (const action of ['refresh','cancel','insert','retry','missing','change','switch']) test('recent search deep selection after '+action, async t=>{
+  const ui=await app(t), {p,open,get,click,current}=ui;
+  await open(); await p.setViewportSize({width:810,height:560});
+  const term=p.locator('dialog [name=term]'), press=key=>p.keyboard.press(key);
+  const hits = Array.from({length:200},(_,i)=>['src/'+i+'.c',2,'int line2;']);
+  hits[199]=['src/198.c',3,'int line3;'];
+  await p.evaluate(items=>mock.hits=items,hits);
+  await get('dir','src').hover();await click('findIn','src');await p.selectOption('dialog [name=type]','body');
+  await term.fill('line');await term.press('Enter');await click('result','198');
+  await searchFor(ui,[['a.c',1,'']]);
+  await press('Control+Shift+f');await press('Alt+ArrowDown');await press('ArrowDown');await press('Enter');
+  let index = 198;
+  const refresh=()=>p.locator('dialog [type=submit]').click();
+  if(action==='cancel'||action==='switch'){
+    await ui.hold('late',{op:'search'});await refresh();await ui.waiting('late');
+    if(action==='switch'){
+      await press('Escape');await open('/boardB');await click('search');await term.fill('draft');
+      await ui.release('late');assert.equal(await term.inputValue(),'draft');
+      await press('Escape');await click('projects');await p.locator('dialog [data-action=recent][data-value="1"]').click();await press('Control+Shift+f');
+    } else {
+      await press('Alt+ArrowDown');await press('Escape');await ui.release('late');
+    }
+  }else{
+    if(action==='insert'){hits.unshift(['src/new.c',2,'int line2;']);hits.pop();index++;}
+    if(action==='missing'){hits.splice(index,1);index=0;}
+    if(action==='change'){await term.fill('line2');index=0;}
+    if(action==='retry'){
+      await p.evaluate(()=>mock.searchError='读取失败');await refresh();assert.match(await p.innerText('#message'),/读取失败/);
+    }
+    await p.evaluate(items=>{mock.hits=items;mock.searchError='';},hits);
+    await refresh();
+  }
+  assert.match(await p.innerText('#scope'),/src/);
+  assert.equal((await p.innerText('#searchState')).includes('原选中项不在本次结果中'),action==='missing');
+  assert.equal(await term.getAttribute('aria-activedescendant'),'hit'+index);
+  assert.ok(await get('result',String(index)).evaluate(e=>{const r=e.getBoundingClientRect(),b=e.parentNode.getBoundingClientRect();return r.top>=b.top-1&&r.bottom<=b.bottom+1&&r.bottom<=innerHeight}));
+  await press('Enter');assert.equal(await current(),index?'src/198.c':'src/0.c');
+  await press(index?'Shift+F4':'F4');assert.equal(await current(),index?'src/197.c':'src/1.c');
+});
 test('recent searches distinguish scope and type, reject late scans and preserve pasted locations',async t=>{
   const ui=await app(t),{p,open,get,click,hold,waiting,release,current}=ui;await open();
   const term=p.locator('dialog [name=term]');
@@ -4827,6 +4892,33 @@ test('pasted location warns when position exceeds the active model', async t => 
   await input.fill('src/driver.c:900:15');await input.press('Enter');await get('result','0').waitFor();
   await input.press('Enter');assert.match(await p.innerText('#status'),/行 4，列 1/);
   assert.match(await p.innerText('#toast'),/900:15.*4:1/);
+});
+test('refreshed F4 keeps the new position across old history, drafts and cancelled reverse reads',async t=>{
+  const ui=await remoteFileTree(t),{p,hold,waiting,release,current,click,open}=ui;
+  const press=key=>p.keyboard.press(key), arrive=async (path,index)=>{
+    assert.equal(await current(),path);
+    await press('Control+Shift+f');
+    assert.equal(await p.getAttribute('dialog [name=term]','aria-activedescendant'),'hit'+index);
+    await press('Escape');
+  };
+  await searchFor(ui,[['a.c',1,''],['b.c',2,''],['c.c',3,'']]);
+  await p.keyboard.type('draftA');await press('F4');await press('F4');
+  await press('Control+Shift+f');
+  for (const names of [['b.c','c.c','a.c'],['a.c','b.c','c.c','new.c']]) {
+    await p.evaluate(names=>mock.hits=names.map(name=>[name,name==='c.c'?3:1,'']),names);
+    await p.locator('dialog [type=submit]').click();
+  }
+  await press('Escape');await press('Alt+ArrowLeft');await arrive('b.c',2);
+  await press('Alt+ArrowRight');await arrive('c.c',2);
+  await hold('reverse',{op:'read',root:'/boardA',path:'b.c'});
+  await press('Shift+F4');await waiting('reverse');
+  await open('/boardB');await click('file','a.c');await p.keyboard.type('draftB');
+  await release('reverse');await press('Alt+ArrowLeft');await arrive('c.c',2);
+  await press('Alt+ArrowRight');await press('Control+s');await press('Alt+ArrowLeft');
+  await press('F4');assert.equal(await current(),'new.c');await click('tab','0');await press('Control+s');
+  const writes=await p.evaluate(()=>mock.calls.filter(q=>q.op==='save'));
+  assert.deepEqual(writes.map(q=>[q.root,q.path]),[['/boardB','a.c'],['/boardA','a.c']]);
+  assert.match(writes[0].text,/draftB/);assert.match(writes[1].text,/draftA/);
 });
 test('result cursor follows back and forward in the same search, even on the same line number in another file', async t => {
   const ui = await app(t), {p, open, current, get} = ui;

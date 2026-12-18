@@ -655,6 +655,7 @@ class Directory(unittest.TestCase):
 
         class Metadata:
             st_file_attributes = 0
+            st_mode = 0o100644
 
             @property
             def st_size(self):
@@ -684,6 +685,76 @@ class Directory(unittest.TestCase):
         path.write_bytes(b'needle\r\nneedle\rneedle\nneedle\n')
         self.assertEqual([hit[1] for hit in self.query('needle')['items']], [1, 2, 3, 4])
         self.assertEqual(self.query('needle\nneedle')['items'], [])
+
+    def test_large_content_matches_across_blocks_and_skips_duplicate_hits(self):
+        boundary = 128 * 1024
+        path = self.root / 's.c'
+        for prefix in ('😀', 'İ', 'x'):
+            for delta in (-6, -3, 0, 1):
+                with self.subTest(prefix=prefix, delta=delta):
+                    line = prefix + 'x' * (boundary + delta - 3) + 'Needle' + 'y' * (boundary + 1) + 'NEEDLE'
+                    path.write_bytes(('a\r\n' + line + '\rNEEDLE\n' + 'İ\n' * boundary + 'Needle').encode())
+                    self.assertEqual(self.query('needle')['items'], [
+                        ['s.c', 2, 'x' * 56 + 'Needle' + 'y' * 98],
+                        ['s.c', 3, 'NEEDLE'], ['s.c', 4 + boundary, 'Needle']])
+        path.write_bytes(('x' * (boundary - 2) + 'ΟΣΑ\n' + 'x' * (boundary - 1) + 'Σ').encode())
+        self.assertEqual([hit[1] for hit in self.query('σ')['items']], [1])
+        self.assertEqual([hit[1] for hit in self.query('ς')['items']], [2])
+
+    def test_large_content_checks_cancellation_between_blocks(self):
+        (self.root / 's.c').write_bytes(('😀' + 'x' * (1024 * 1024) + 'Needle').encode())
+        scan = host.content_lines
+        now = 0
+
+        def interrupted(text, term):
+            nonlocal now
+            for line in scan(text, term):
+                self.assertLess(line[2], 0, 'reached the last block before checking cancellation')
+                now = 0.04
+                yield line
+                self.fail('scanned another block after cancellation')
+
+        with patch.object(host, 'content_lines', interrupted), patch.object(host.time, 'monotonic', lambda: now):
+            reply = host.search(self.root, dict(term='needle', content=True), cancelled=lambda: now > 0)
+        self.assertEqual(reply, dict(items=[], partial=True, reason='cancelled', skipped=0))
+
+    def test_trailing_lf_query_keeps_mixed_endings_and_expanded_offsets(self):
+        path = self.root / 's.c'
+        boundary = 128 * 1024
+        path.write_bytes(b'needle\r\nneedle\r')
+        self.assertEqual(self.query('needle\n')['items'], [])
+        line = 'İ' + 'x' * (boundary - 5) + 'Needle'
+        path.write_bytes(('needle\r\nneedle\r' + line + '\nnext\r\nneedle').encode())
+        self.assertEqual(self.query('needle\n')['items'], [
+            ['s.c', 1, 'needle\n'], ['s.c', 2, 'needle\n'], ['s.c', 3, 'x' * 56 + 'Needle\n']])
+        self.assertEqual([row[1] for row in self.query('\n')['items']], [1, 2, 3, 4])
+        lines = host.content_lines('😀' + 'x' * (boundary - 4) + 'Needle\n\nİx\n', 'needle\n')
+        self.assertEqual([(number, at) for number, _, at in lines if at >= 0], [(1, boundary - 3)])
+        lines = host.content_lines('😀' + 'x' * (2 * boundary) + 'Needle\n', 'needle\n')
+        self.assertLess(next(lines)[2], 0)
+
+    def test_large_content_stops_after_decode_and_before_normalizing(self):
+        data = b'needle\r\n' * 32768
+        (self.root / 's.c').write_bytes(data)
+
+        class Payload(bytes):
+            def decode(self, encoding):
+                nonlocal now
+                now = 11
+                return super().decode(encoding)
+
+        for reason in ('cancelled', 'timeout'):
+            now = 0
+            with self.subTest(reason=reason), patch.object(host.time, 'monotonic', lambda: now), \
+                    patch.object(host, 'open', create=True) as stream, \
+                    patch.object(host, 'content_lines', side_effect=AssertionError('searched after deadline')):
+                stream.return_value.__enter__.return_value.read.side_effect = [Payload(data), b'']
+                reply = host.search(self.root, dict(term='needle', content=True),
+                                    cancelled=lambda: reason == 'cancelled' and now > 0)
+                self.assertEqual(reply, dict(items=[], partial=True, reason=reason, skipped=0))
+        lines = host.content_lines(data.decode(), 'needle')
+        self.assertLess(next(lines)[2], 0)
+        self.assertEqual(next(lines), (1, 'needle', 0))
 
     def test_preview_keeps_hit_after_expanding_lowercase(self):
         for prefix in ['İ' * 180, 'aİ中' * 180, 'i\u0307İ' * 180, 'abc' * 90,
@@ -732,6 +803,8 @@ class Directory(unittest.TestCase):
 
     class SearchEntry:
         st_file_attributes = 0
+        st_mode = 0o100644
+        st_size = 6
 
         def __init__(self, name):
             self.name = name
@@ -747,6 +820,73 @@ class Directory(unittest.TestCase):
 
         def is_file(self, **kw):
             return True
+
+    def test_windows_content_releases_entries_without_dropping_late_hits(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from weakref import WeakSet
+        import io
+
+        live = WeakSet()
+        peak = 0
+        names = [f'驱动{i:04}.c' for i in range(4096)]
+        opened = []
+
+        def rows():
+            nonlocal peak
+            for name in reversed(names):
+                entry = self.SearchEntry(name)
+                entry.path = str(self.root / name)
+                live.add(entry)
+                peak = max(peak, len(live))
+                yield entry
+
+        def stream(path, mode, buffering):
+            opened.append(path)
+            return io.BytesIO(b'needle' if path == str(self.root / names[-1]) else b'absent')
+
+        windows = SimpleNamespace(name='nt', path=os.path, scandir=None)
+        with patch.object(host, 'os', windows), patch.object(host, 'open', stream, create=True), \
+                patch.object(windows, 'scandir', return_value=nullcontext(rows())) as scans:
+            reply = host.search(self.root, dict(term='needle', content=True))
+            scans.assert_called_once()
+        self.assertEqual(reply, dict(items=[[names[-1], 1, 'needle']], partial=False, reason='', skipped=0))
+        self.assertEqual(opened, [str(self.root / name) for name in names])
+        self.assertLessEqual(peak, 2)
+
+    def test_posix_content_reuses_stat_without_eager_size_checks(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        import io
+
+        class Entry(self.SearchEntry):
+            cached = False
+
+            def is_file(self, **kw):
+                if not dtype:
+                    self.stat(**kw)
+                return True
+
+            def stat(self, *, follow_symlinks):
+                if not self.cached:
+                    lookups.append((self.name, follow_symlinks))
+                    self.cached = True
+                return self
+
+        names = [f'{n:03}.c' for n in range(300)]
+        for dtype in (True, False):
+            lookups = []
+            rows = [Entry(name) for name in reversed(names)]
+            for entry in rows:
+                entry.path = str(self.root / entry.name)
+            posix = SimpleNamespace(name='posix', path=os.path, scandir=lambda path: nullcontext(rows))
+            with self.subTest(dtype=dtype), patch.object(host, 'os', posix), \
+                    patch.object(host, 'open', lambda *a, **kw: io.BytesIO(b'needle'), create=True):
+                reply = host.search(self.root, dict(term='needle', content=True))
+                self.assertEqual(reply['reason'], 'limit')
+                self.assertEqual([row[0] for row in reply['items']], names[:200])
+                expected = names[:201] if dtype else reversed(names)
+                self.assertEqual(lookups, [(name, False) for name in expected])
 
     def test_filename_timeout_keeps_only_verified_entries_in_rank_order(self):
         from contextlib import nullcontext

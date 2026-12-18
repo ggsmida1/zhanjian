@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.19") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.20") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -303,7 +303,7 @@ function nextTabRequest() {
   clearReadStatus(tabSeq);
   return ++tabSeq;
 }
-function watchRead(seq, x, path) {
+function watchRead(seq, x, path, position = null) {
   const timer = setTimeout(() => {
     if (pendingRead?.seq !== seq) return;
     const status = document.createElement("span");
@@ -315,7 +315,7 @@ function watchRead(seq, x, path) {
     pendingRead.element = status;
     $("status").querySelector(".grow").before(status);
   }, 800);
-  pendingRead = {seq, timer};
+  pendingRead = {seq, timer, position};
 }
 function footer() {
   let p = ed.getPosition();
@@ -995,7 +995,7 @@ async function openFile(path, {
   if (!f || force) {
     let data = loaded;
     if (!data) {
-      watchRead(seq, x, path);
+      watchRead(seq, x, path, result?.position);
       try {
         data = x.host && !force
           ? await readChoice(preview ? previewReads : fileReads, x, path, () => seq === tabSeq) : await api(x, "read", path);
@@ -1721,21 +1721,28 @@ function previewMatch(text, term) {
   const before = prefix.length <= 24 ? prefix.join("") : "…" + prefix.slice(-12).join("");
   return esc(before) + "<mark>" + esc(text.slice(left, right)) + "</mark>" + esc(text.slice(right));
 }
-function openResult(snapshot, index, preview, notice = "") {
+async function openResult(snapshot, index, preview, notice = "") {
   w.searchAccess = ++searchAccess;
-  // Advance before I/O so a missing file can be passed with one more keystroke.
-  snapshot.selected = index;
   const [path, line] = snapshot.response.items[index];
   const location = snapshot.location;
   const result = { term: snapshot.content ? snapshot.term : "", notice, location,
     position: { id: snapshot.id, index } };
-  return openFile(path, { line: location?.line ?? line, column: location?.column, track: true, preview, result });
+  try {
+    const opened = await openFile(path, { line: location?.line ?? line, column: location?.column, track: true, preview, result });
+    if (opened) snapshot.selected = index;
+    return opened;
+  } catch (error) {
+    // An actual failure is skippable. Superseded reads return without opening.
+    snapshot.selected = index;
+    throw error;
+  }
 }
 async function stepResult(delta) {
   const snapshot = w?.lastSearch;
   const items = snapshot?.response.items;
   if (!items?.length) return;
-  const index = snapshot.selected + delta;
+  const pending = pendingRead?.position;
+  const index = (pending?.id === snapshot.id ? pending.index : snapshot.selected) + delta;
   if (index < 0 || index >= items.length) {
     notify(index < 0 ? "已到首个搜索结果" : "已到最后一个搜索结果");
     resultToast = toastTimer;
@@ -1770,7 +1777,7 @@ function search(scope = "", resume = false) {
     x.searchAccess = ++searchAccess;
     scope = previous.scope;
   }
-  let generation = 0, selected = -1;
+  let generation = 0, selected = -1, refreshing = null;
   form(
     "查找 · " + project(x),
     '<div id=searchHeader><div class=line><small class=ellipsis title="' + esc(address(x)) + '">' + esc(address(x)) + '</small>' + fill +
@@ -1785,7 +1792,9 @@ function search(scope = "", resume = false) {
       '<div id=searchState role=status></div><div id=results role=listbox aria-label="匹配结果"></div>',
     "搜索",
     async (d) => {
+      const before = box.snapshot ?? refreshing;
       reset();
+      refreshing = before;
       // Disabling the clicked submit button drops focus. Restore it before
       // waiting so a late response never overrides a subsequent Tab or click.
       input.focus();
@@ -1825,9 +1834,12 @@ function search(scope = "", resume = false) {
           state.textContent = "搜索已取消";
           return false;
         }
-        rememberSearch(x, { id: Symbol(), term: d.term, content, scope, response: r, selected: 0,
+        // A refresh can reorder the list. Follow the exact result, never its old row number.
+        const hit = before?.response.items[before.selected];
+        const index = hit ? r.items.findIndex(([path,line]) => path === hit[0] && line === hit[1]) : -1;
+        rememberSearch(x, { id: Symbol(), term: d.term, content, scope, response: r, selected: Math.max(0, index),
           location: query.line ? { line: query.line, column: query.column } : null });
-        render(x.lastSearch, false);
+        render(x.lastSearch, false, !!hit && index < 0);
       } catch (e) {
         if (current()) {
           state.textContent = "";
@@ -1854,7 +1866,11 @@ function search(scope = "", resume = false) {
     if (!queries.hidden) { hideQueries(); input.focus(); return; }
     // Opening history supersedes a pending scan or direct open. Preserve the
     // text and any completed results so Esc can return to the same query.
-    if (submit.disabled || direct.disabled) changed();
+    if (submit.disabled || direct.disabled) {
+      const before = refreshing;
+      changed();
+      if (before) render(before, true);
+    }
     const entries = x.recentSearches;
     queries.innerHTML = entries.map((s,i) => item("restoreSearch", s.term,
       (s.content ? "内容" : "文件名或路径") + " · " + (s.scope || "整个工程") + " · " +
@@ -1927,7 +1943,8 @@ function search(scope = "", resume = false) {
     dialog.close();
     await openFile(path, { line, column, track: true, loaded, result: { location: !!line } }).catch(notify);
   };
-  function render(snapshot, restored) {
+  function render(snapshot, restored, missing = false) {
+    refreshing = null;
     hideQueries();
     const {term, content, response: r, location} = snapshot;
     const destination = location ? " · " + location.line + ":" + location.column : "";
@@ -1942,6 +1959,7 @@ function search(scope = "", resume = false) {
     }
     const count = r.items.length ? r.items.length + " 个结果" : r.partial ? "已查范围内暂无匹配" : "未找到匹配项";
     if (restored) notes.unshift("上次结果 · 文件可能已变化");
+    if (missing) notes.unshift(r.items.length ? "原选中项不在本次结果中，已选首项" : "原选中项不在本次结果中");
     state.textContent = [...notes, count].join(" · ") +
       (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览　打开后 F4 下一条，Shift+F4 上一条" : "");
     box.innerHTML = r.items.map(([path, line, snippet], i) =>
@@ -1955,6 +1973,7 @@ function search(scope = "", resume = false) {
     if (r.items.length) select(snapshot.selected);
   }
   function reset() {
+    refreshing = null;
     cancelActiveSearch();
     generation++;
     direct.disabled = false;
