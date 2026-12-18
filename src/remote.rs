@@ -229,7 +229,14 @@ impl Pipe {
         data.push(b'\n');
         self.requests.send(data).map_err(error)?;
         match self.lines.recv_timeout(timeout) {
-            Ok(line) => serde_json::from_str(&line[3..]).map_err(error),
+            Ok(line) => {
+                let reply: Value = serde_json::from_str(&line[3..]).map_err(error)?;
+                match (reply.get("data"), reply.get("error")) {
+                    (Some(data), None) if !data.is_null() => Ok(reply),
+                    (None, Some(Value::String(_))) => Ok(reply),
+                    _ => Err("SSH 目录响应格式不正确，请重试".into()),
+                }
+            }
             Err(_) => {
                 let msg = String::from_utf8_lossy(&self.errors.lock().unwrap())
                     .trim()
@@ -262,6 +269,11 @@ fn dispatch(
     idle: Duration,
     start: fn(&str) -> Result<Pipe, String>,
 ) -> Result<Value, String> {
+    // The worker may replay once after a stale transport. No mutation ever
+    // belongs on this queue, even if a future caller skips the outer check.
+    if !matches!(q["op"].as_str(), Some("ls" | "read")) {
+        return Err("SSH 目录连接仅支持只读操作".into());
+    }
     let deadline = Instant::now() + Duration::from_secs(25);
     let (tx, rx) = mpsc::channel();
     let mut map = pool.lock().unwrap();
@@ -367,7 +379,7 @@ for line in sys.stdin:
                     let response = dispatch(
                         &pool,
                         "local",
-                        &json!({"n":n}),
+                        &json!({"op":"read","n":n}),
                         Duration::from_millis(300),
                         echo,
                     )
@@ -442,5 +454,79 @@ for line in sys.stdin:
             ));
         }
         assert!(echo("c").is_err());
+    }
+
+    fn mock_stream(_: &str) -> Result<Pipe, String> {
+        Pipe::spawn(local(
+            r#"import sys, json, os
+for line in sys.stdin:
+    q=json.loads(line)
+    n=q["n"]
+    if n=="garbled": print("WB:invalid")
+    elif n=="missing": print("WB:{}")
+    elif n=="null": print('WB:{"data":null}')
+    elif n=="baderror": print('WB:{"error":42}')
+    elif n=="both": print('WB:{"error":"confused","data":123}')
+    elif n=="file": print('WB:{"error":"No such file"}')
+    else:
+        print("WB:"+json.dumps({"data":[os.getpid(),n]}))
+        if n=="disconnect": break
+"#,
+        ))
+    }
+    fn mock_call(pool: &Pool, n: &str) -> Result<Value, String> {
+        dispatch(
+            pool,
+            "mock",
+            &json!({"op":"ls","n":n}),
+            Duration::from_millis(500),
+            mock_stream,
+        )
+    }
+    #[test]
+    fn read_connection_recovers_without_replaying_application_failures() {
+        let pool = Pool::default();
+        let first = mock_call(&pool, "disconnect").unwrap();
+        let recovered = mock_call(&pool, "recovered").unwrap();
+        assert_eq!(recovered[1], "recovered");
+        assert_ne!(first[0], recovered[0]);
+        assert_eq!(mock_call(&pool, "file").unwrap_err(), "No such file");
+        assert_eq!(mock_call(&pool, "next").unwrap()[0], recovered[0]);
+    }
+    #[test]
+    fn invalid_responses_do_not_pollute_subsequent_requests() {
+        let pool = Pool::default();
+        for entry in ["garbled", "missing", "both", "null", "baderror"] {
+            assert!(mock_call(&pool, entry).is_err(), "accepted {entry}");
+            assert_eq!(mock_call(&pool, "ok").unwrap()[1], "ok")
+        }
+    }
+    #[test]
+    fn read_only_pool_rejects_all_other_operations() {
+        let pool = Pool::default();
+        for op in ["start", "save", "poll", "", "show"] {
+            let result = dispatch(
+                &pool,
+                "mock",
+                &json!({"op":op,"n":1}),
+                Duration::from_secs(1),
+                mock_stream,
+            );
+            assert!(result.is_err(), "operation {op} forwarded");
+        }
+        assert!(pool.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn full_queue_fails_fast_and_replacement_worker_recovers() {
+        let pool = Pool::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send((Value::Null, mpsc::channel().0, Instant::now()))
+            .unwrap();
+        pool.lock().unwrap().insert("mock".into(), tx);
+        let now = Instant::now();
+        assert!(mock_call(&pool, "waiting").unwrap_err().contains("过多"));
+        assert!(now.elapsed() < Duration::from_secs(1));
+        drop(rx);
+        assert_eq!(mock_call(&pool, "next").unwrap()[1], "next");
     }
 }

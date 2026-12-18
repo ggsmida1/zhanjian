@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.10") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.11") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -422,6 +422,7 @@ async function enter(target, ready = null) {
     };
     workspaces.set(k, x);
   }
+  x.errors.delete("");
   x.dirs.set("", data.items);
   x.ages.set("", Date.now());
   recent = [c, ...recent.filter((a) => identity(a) !== k)].slice(0, 12);
@@ -792,7 +793,10 @@ function panel() {
   w.positions ??= {};
   displayedPanel = w.positions[side] ??= { top: 0 };
   const top = displayedPanel.top;
-  html("list", side === "tree" ? cap(project(w)) + tree() : gitView());
+  const warning = w.errors.has("")
+    ? btn("retryDirectory", "根目录刷新失败，显示缓存 · 重试", "RefreshCw", "bad row", w.errors.get(""), "")
+    : "";
+  html("list", side === "tree" ? cap(project(w)) + warning + tree() : gitView());
   $("list").scrollTop = top;
 }
 async function directory(path, force = false, x = w) {
@@ -1460,7 +1464,7 @@ async function action(a, v = "") {
     w.visible.set(v, (w.visible.get(v) || directoryPage) + directoryPage);
     return panel();
   }
-  if (a === "retryDirectory") return directory(v, true);
+  if (a === "retryDirectory") return v ? directory(v, true) : action("refresh");
   if (a === "cancel") return dialog.close();
   if (a === "browse") {
     const input = dialog.querySelector("[name=root]");
@@ -1611,6 +1615,7 @@ async function action(a, v = "") {
         if (w !== target || side !== "tree") break;
         if (path && !$("list").querySelector('[data-action="dir"][aria-expanded="true"][data-value="' + CSS.escape(path) + '"]')) continue;
         await directory(path, true, target);
+        if (!path && target.errors.has("")) break;
       }
     } finally {
       target.refreshing = false;

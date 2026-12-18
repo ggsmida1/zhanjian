@@ -782,3 +782,13 @@ test("slow save undo during the write can explicitly restore the original text",
   assert.equal(calls[1].hash, "saved");
   assert.equal(await dirty(), false);
 });
+test("failed root refresh marks stale cache and stops descendant requests", async (t) => {
+  const {p,click,get} = await largeTree(t);
+  await p.evaluate(()=>{mock.failPath="/boardA";mock.calls.length=0});
+  await click("refresh");
+  assert.equal(await get("retryDirectory").count(),1);
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==="ls").length),1);
+  await click("retryDirectory");
+  assert.equal(await get("retryDirectory").count(),0);
+  assert.equal(await get("moreFiles").count(),1);
+});
