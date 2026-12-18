@@ -302,7 +302,13 @@ def search(root, q, cancelled=None):
                     info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 raise ValueError('请在普通目录搜索，链接或文件不支持')
         child(root, scope)
-    pending = [(str(folder), scope + '/' if scope else '')]
+    prefix = scope + '/' if scope else ''
+    # Rank paths relative to the selected folder as well as project paths.
+    # Keep the actual substring filter unchanged for copies in subfolders.
+    preferred = term
+    if by_path and not term.startswith(prefix.lower()):
+        preferred = prefix.lower() + term
+    pending = [(str(folder), prefix)]
     while pending:
         reason = stop_reason()
         if reason:
@@ -343,8 +349,8 @@ def search(root, q, cancelled=None):
         dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
         # Visit the branch of a pasted project path before similarly named
         # copies can fill the result limit. Only reorder eligible entries.
-        if by_path and term.startswith(prefix.lower()):
-            part, _, rest = term[len(prefix.lower()):].partition('/')
+        if by_path and preferred.startswith(prefix.lower()):
+            part, _, rest = preferred[len(prefix.lower()):].partition('/')
             if rest:
                 # The stack pops the last directory first.
                 dirs.sort(key=lambda d: d.name.lower() == part)
@@ -505,11 +511,15 @@ def directory(root, p, q, cache=None, retry=True):
                   or (offset and (not revision or anchor is not None))):
         raise ValueError('无效的目录分页参数')
     stamp = dir_stamp(p) if paged and cache is not None else None
-    if (cache and revision and stamp is not None and cache['revision'] == revision
+    reveal = revision is None and anchor is not None and offset == 0
+    if (cache and stamp is not None and (reveal or cache['revision'] == revision)
             and cache['dirs_only'] == dirs_only
             and cache['path'] == str(p) and cache['stamp'] == stamp
             and time.monotonic() < cache['expires']):
-        return slice_page(root, cache['items'], revision, anchor, offset, limit)
+        page = slice_page(root, cache['items'], cache['revision'], anchor, offset, limit,
+                          verify_at=p if reveal else None)
+        if page is not None:
+            return page
     # Expanding a small child should not evict its paginated parent.
     if cache and (cache['path'] == str(p) or time.monotonic() >= cache['expires']):
         cache.clear()
@@ -551,9 +561,21 @@ def directory(root, p, q, cache=None, retry=True):
     return slice_page(root, items, current, anchor, offset, limit)
 
 
-def slice_page(root, items, current, anchor, offset, limit):
+def slice_page(root, items, current, anchor, offset, limit, verify_at=None):
     if anchor is not None:
         index = next((i for i, item in enumerate(items) if item[0] == anchor), None)
+        if verify_at is not None:
+            # An unversioned reveal may target a new or replaced entry on a
+            # filesystem with coarse timestamps. Fall back to a fresh listing.
+            if index is None:
+                return None
+            name, folder = items[index]
+            try:
+                mode = (verify_at / name).lstat().st_mode
+            except OSError:
+                return None
+            if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) != folder:
+                return None
         if index is None:
             raise ValueError('找不到指定目录项，请刷新后重试')
         offset = index // limit * limit

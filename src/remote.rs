@@ -445,46 +445,105 @@ impl Pipe {
         }
     }
 }
+const QUEUE_LIMIT: usize = 32;
+// Neither internal queue label can be an SSH hostname. They must never be
+// passed to Pipe::start: both workers run the same isolated local command.
+const LOCAL_KEYS: [&str; 2] = ["", "\0"];
+
+// A scheduling hint only. Never resolve paths or query a possibly slow drive.
+fn volume(q: &Value) -> String {
+    use std::path::{Component, Path, Prefix};
+    let root = Path::new(q["root"].as_str().unwrap_or_default());
+    if let Some(Component::Prefix(p)) = root.components().next() {
+        match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) if root.is_absolute() => {
+                return char::from(d.to_ascii_uppercase()).to_string();
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                return format!("{}/{}", server.to_string_lossy(), share.to_string_lossy())
+                    .to_lowercase();
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+fn local_slot(map: &HashMap<String, Queue>, root: &str) -> (&'static str, bool) {
+    // Active requests for one volume stay together. Otherwise prefer a
+    // shorter queue, then an already-running worker over a cold start.
+    let mut best = (usize::MAX, true, 0);
+    let mut same = None;
+    let mut queued = 0;
+    let now = Instant::now();
+    for (i, key) in LOCAL_KEYS.iter().enumerate() {
+        let Some(q) = map.get(*key) else {
+            best = best.min((0, true, i));
+            continue;
+        };
+        let count = q.files.len() + q.dirs.len();
+        queued += count;
+        if q.running.as_deref() == Some(root)
+            || q.files
+                .iter()
+                .chain(&q.dirs)
+                .any(|job| job.2 > now && volume(&job.0) == root)
+        {
+            same = Some(i);
+        }
+        best = best.min((count + usize::from(q.running.is_some()), false, i));
+    }
+    (LOCAL_KEYS[same.unwrap_or(best.2)], queued >= QUEUE_LIMIT)
+}
+
 type Job = (Value, mpsc::Sender<Result<Value, String>>, Instant);
 // One wake token per queued job. Always enqueue/dequeue under the pool lock,
 // never hold the lock while waiting on a token or doing IO. Keep one worker
-// per host and alternate classes under contention, FIFO within each class.
+// per SSH host or local slot and alternate classes under contention, FIFO within each class.
 struct Queue {
     wake: mpsc::SyncSender<()>,
     files: VecDeque<Job>,
     dirs: VecDeque<Job>,
     prefer_dir: bool,
+    running: Option<String>,
 }
 impl Queue {
     fn new() -> (Self, mpsc::Receiver<()>) {
-        let (wake, rx) = mpsc::sync_channel(32);
+        let (wake, rx) = mpsc::sync_channel(QUEUE_LIMIT);
         (
             Self {
                 wake,
                 files: VecDeque::new(),
                 dirs: VecDeque::new(),
                 prefer_dir: false,
+                running: None,
             },
             rx,
         )
     }
     fn push(&mut self, job: Job) -> Result<(), mpsc::TrySendError<Job>> {
-        match self.wake.try_send(()) {
+        self.enqueue(job, false)
+    }
+    fn enqueue(&mut self, job: Job, local_full: bool) -> Result<(), mpsc::TrySendError<Job>> {
+        let wake = if local_full {
+            Err(mpsc::TrySendError::Full(()))
+        } else {
+            self.wake.try_send(())
+        };
+        match wake {
             Ok(()) => {}
             Err(mpsc::TrySendError::Disconnected(())) => {
-                return Err(mpsc::TrySendError::Disconnected(job));
+                return Err(mpsc::TrySendError::Disconnected(job))
             }
             Err(mpsc::TrySendError::Full(())) => {
                 // Reuse the expired job's wake token. Never drop a live read.
                 let now = Instant::now();
-                let mut classes = [&mut self.dirs, &mut self.files];
-                let reclaimed = classes.iter_mut().any(|jobs| {
+                let reclaimed = [&mut self.dirs, &mut self.files].iter_mut().any(|jobs| {
                     if let Some(i) = jobs.iter().position(|queued| queued.2 <= now) {
                         jobs.remove(i);
-                        true
-                    } else {
-                        false
+                        return true;
                     }
+                    false
                 });
                 if !reclaimed {
                     return Err(mpsc::TrySendError::Full(job));
@@ -497,6 +556,13 @@ impl Queue {
             self.dirs.push_back(job);
         }
         Ok(())
+    }
+    fn begin(&mut self, local: bool) -> Job {
+        let job = self.next();
+        if local {
+            self.running = Some(volume(&job.0));
+        }
+        job
     }
     fn next(&mut self) -> Job {
         let dir = !self.dirs.is_empty() && (self.prefer_dir || self.files.is_empty());
@@ -515,8 +581,7 @@ impl Queue {
 type Pool = Arc<Mutex<HashMap<String, Queue>>>;
 static POOL: OnceLock<Pool> = OnceLock::new();
 pub fn fetch(host: &str, q: &Value) -> Result<Value, String> {
-    // The empty key is reserved for one local helper across all roots.
-    // Named SSH hosts keep their own queues and longer idle lifetime.
+    // A second local worker starts only on contention across volumes.
     let idle = Duration::from_secs(if host.is_empty() { 60 } else { 300 });
     dispatch(
         POOL.get_or_init(Default::default),
@@ -558,11 +623,16 @@ fn dispatch(
     }
     let deadline = Instant::now() + remaining;
     let (tx, rx) = mpsc::channel();
-    let key = host.to_owned();
+    let transport = host.to_owned();
+    let root = host.is_empty().then(|| volume(q));
     let mut job = (q.clone(), tx, deadline);
     let mut map = pool.lock().unwrap();
-    if let Some(queue) = map.get_mut(&key) {
-        match queue.push(job) {
+    let (key, local_full) = match root {
+        Some(root) => local_slot(&map, &root),
+        None => (host, false),
+    };
+    if let Some(queue) = map.get_mut(key) {
+        match queue.enqueue(job, local_full) {
             Ok(()) => {
                 drop(map);
                 return rx
@@ -573,6 +643,10 @@ fn dispatch(
             Err(mpsc::TrySendError::Disconnected(j)) => job = j,
         }
     }
+    if local_full {
+        return Err("目录请求过多，请稍后重试".into());
+    }
+    let key = key.to_owned();
     let (mut queue, receive) = Queue::new();
     queue.push(job).map_err(error)?;
     map.insert(key.clone(), queue);
@@ -585,12 +659,17 @@ fn dispatch(
             // A failed handshake should not reserve a thread for five minutes.
             let wait = if pipe.is_some() { idle } else { Duration::ZERO };
             let (q, reply, deadline) = match receive.recv_timeout(wait) {
-                Ok(()) => pool.lock().unwrap().get_mut(&key).unwrap().next(),
+                Ok(()) => pool
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key)
+                    .unwrap()
+                    .begin(transport.is_empty()),
                 Err(_) => {
                     // Recheck under the dispatch lock before unregistering this worker.
                     let mut map = pool.lock().unwrap();
                     match receive.try_recv() {
-                        Ok(()) => map.get_mut(&key).unwrap().next(),
+                        Ok(()) => map.get_mut(&key).unwrap().begin(transport.is_empty()),
                         Err(_) => {
                             map.remove(&key);
                             break;
@@ -605,7 +684,7 @@ fn dispatch(
                     break;
                 }
                 if pipe.is_none() {
-                    match start(&key) {
+                    match start(&transport) {
                         Ok(p) => pipe = Some(p),
                         Err(e) => {
                             result = Err(e);
@@ -631,6 +710,9 @@ fn dispatch(
                         result = Err(e)
                     }
                 }
+            }
+            if transport.is_empty() {
+                pool.lock().unwrap().get_mut(&key).unwrap().running = None;
             }
             let _ = reply.send(result);
         }
@@ -746,6 +828,108 @@ for line in sys.stdin:
         for op in ["search", "save", "start", "poll"] {
             assert!(fetch("", &json!({"op":op})).unwrap_err().contains("只读"));
         }
+    }
+
+    #[test]
+    fn volume_hint_is_lexical_and_keeps_windows_aliases_together() {
+        let hint = |root: &str| volume(&json!({"root":root}));
+        for path in [r"Q:\", "q:/x", r"\\?\Q:\board"] {
+            assert_eq!(hint(path), "Q");
+        }
+        for path in [
+            r"\\LAB\板卡 A\drivers",
+            "//lab/板卡 A/out",
+            r"\\?\UNC\lab\板卡 a\src",
+        ] {
+            assert_eq!(hint(path), "lab/板卡 a");
+        }
+        assert_ne!(hint(r"\\lab\share"), hint(r"\\lab\other"));
+        for path in ["", r"Q:relative", r"\relative", r"\\.\COM1", "~"] {
+            assert_eq!(hint(path), "");
+        }
+    }
+
+    #[test]
+    fn local_slots_share_capacity_and_reuse_idle_workers() {
+        let mut map = HashMap::new();
+        let (mut a, _hold_a) = Queue::new();
+        let (mut b, _hold_b) = Queue::new();
+        let [first, second] = LOCAL_KEYS;
+        map.insert(second.to_owned(), b);
+        assert_eq!(local_slot(&map, "W"), (second, false));
+        b = map.remove(second).unwrap();
+        a.running = Some("Q".into());
+        b.running = Some("W".into());
+        let deadline = Instant::now() + Duration::from_secs(25);
+        for n in 0..QUEUE_LIMIT {
+            let q = if n < 24 { &mut a } else { &mut b };
+            q.push((json!({"op":"ls","n":n}), mpsc::channel().0, deadline))
+                .unwrap();
+        }
+        map.insert(first.to_owned(), a);
+        map.insert(second.to_owned(), b);
+        assert_eq!(local_slot(&map, "Q"), (first, true));
+        assert_eq!(local_slot(&map, "W"), (second, true));
+        assert_eq!(local_slot(&map, "Z"), (second, true));
+        let pool = Arc::new(Mutex::new(map));
+        let err = dispatch(
+            &pool,
+            "",
+            &json!({"op":"ls","root":"Z:/dir"}),
+            Duration::from_secs(1),
+            |_| panic!("must not spawn a third worker"),
+        );
+        assert!(err.unwrap_err().contains("过多"));
+        let mut map = pool.lock().unwrap();
+        let q = map.get_mut(second).unwrap();
+        q.dirs[0].2 = Instant::now();
+        q.enqueue(
+            (
+                json!({"op":"read","root":"Z:/dir"}),
+                mpsc::channel().0,
+                deadline,
+            ),
+            true,
+        )
+        .unwrap();
+        assert_eq!(q.dirs.len() + q.files.len(), 8);
+        assert_eq!(local_slot(&map, "Z"), (second, true));
+    }
+
+    #[test]
+    fn unrelated_local_volume_bypasses_busy_worker() {
+        let pool = Pool::default();
+        // Simulate a worker with an outstanding request. Its wake token is
+        // deliberately not consumed, so no real volume or network is touched.
+        let (mut blocked, _held) = Queue::new();
+        let pending = json!({"op":"ls","root":r"W:\board"});
+        blocked
+            .push((
+                pending,
+                mpsc::channel().0,
+                Instant::now() + Duration::from_secs(5),
+            ))
+            .unwrap();
+        pool.lock().unwrap().insert("".into(), blocked);
+        let call = |root: &str, op: &str| {
+            dispatch(
+                &pool,
+                "",
+                &json!({"op":op,"root":root,"n":root,"queueWaitMs":23000}),
+                Duration::from_secs(5),
+                |host| {
+                    assert!(host.is_empty());
+                    echo(host)
+                },
+            )
+        };
+        let first = call(r"Q:\other", "ls").unwrap();
+        for root in [r"\\demo\share\dir", "E:/project", r"\\?\V:\drivers"] {
+            let reply = call(root, "read").unwrap();
+            assert_eq!(reply[0], first[0]);
+            assert_eq!(reply[1], root);
+        }
+        assert_eq!(pool.lock().unwrap().len(), 2);
     }
 
     #[test]

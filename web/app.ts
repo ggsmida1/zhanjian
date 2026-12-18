@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.10") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.11") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -538,7 +538,7 @@ function openForm(remote) {
   };
   $("host").oninput = reset;
   $("host").onkeydown = (e) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       browseHost("~");
     }
@@ -663,7 +663,7 @@ async function browseHost(path, mode = "browse", offset = 0) {
         (start ? btn("folderPage", "", "ArrowLeft", "", "上一页", start - directoryPage) : "") +
         cap(count) +
         (end < total ? btn("folderPage", "", "ArrowRight", "", "下一页", end) : "") +
-        fill +
+        nameHint +
         btn("useFolder", "打开当前目录", "FolderOpen", "primary") +
         "</div>",
     );
@@ -674,7 +674,7 @@ async function browseHost(path, mode = "browse", offset = 0) {
     if (row) list.scrollTop = row.getBoundingClientRect().top - list.getBoundingClientRect().top - position.y;
     folderKeys(list, row || list.querySelector("button"), parent, canFocus());
     $("jumpPath").onkeydown = (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         browseHost(e.target.value.trim());
       }
@@ -716,22 +716,49 @@ async function browseHost(path, mode = "browse", offset = 0) {
 }
 // Match only names already rendered in this list. Moving focus never reads a directory.
 nameKeys($("list"), '[data-action=dir], [data-action=file]');
+const nameHint = '<small class="grow ellipsis nameHint" style="text-align:center" role="status"></small>';
 function nameKeys(list, selector = "button") {
-  let query = "", last = 0;
-  list.addEventListener("focusout", () => { query = ""; });
+  let query = "", missed = false, timer, hint;
+  const reset = () => {
+    clearTimeout(timer);
+    if (hint) hint.textContent = "";
+    hint = null;
+    query = "";
+    missed = false;
+  };
+  list.addEventListener("focusout", reset);
+  list.addEventListener("pointerdown", reset);
   list.addEventListener("keydown", e => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey ||
-        !e.target.matches(selector) || e.key.length !== 1 || e.key === " ") return;
-    const now = performance.now();
-    const next = (now - last < 900 ? query : "") + e.key.toLowerCase();
-    last = now;
+        e.target !== document.activeElement || !e.target.matches(selector)) return;
+    let next;
+    if (e.key === "Backspace" && !e.shiftKey && query) {
+      e.preventDefault();
+      next = Array.from(query).slice(0, -1).join("");
+      if (!next) return reset();
+    } else if (Array.from(e.key).length === 1 && e.key !== " ") {
+      // After a miss, Backspace corrects the fragment. Typing starts a fresh one.
+      next = (missed ? "" : query) + e.key;
+    } else {
+      if (e.key !== "Shift") reset();
+      return;
+    }
+    const term = next.toLowerCase();
+    let match;
     for (const row of list.querySelectorAll(selector)) {
-      if (row.textContent.toLowerCase().includes(next)) {
-        row.focus();
+      if (row.textContent.toLowerCase().includes(term)) {
+        match = row;
         break;
       }
     }
+    // A focus change clears the previous fragment synchronously.
+    match?.focus();
     query = next;
+    missed = !match;
+    clearTimeout(timer);
+    hint = list.parentElement.querySelector(".nameHint");
+    hint.textContent = match ? next : list.id === "folders" ? "本页未匹配 · " + next : "未匹配";
+    timer = setTimeout(reset, 900);
   });
 }
 // One Tab stop for the page. Browsing a row never opens the project itself.
@@ -747,7 +774,7 @@ function folderKeys(list, initial, parent, moveFocus) {
     selected.tabIndex = 0;
   });
   list.onkeydown = (e) => {
-    if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     const row = e.target;
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
       e.preventDefault();
@@ -1252,7 +1279,7 @@ function panel(pageFocus = null, change = null) {
     "panel",
     btn("tree", "文件", "Folder", side === "tree" ? "on" : "") +
       btn("git", "Git", "GitBranch", side === "git" ? "on" : "") +
-      fill +
+      (side === "tree" ? nameHint : fill) +
       btn("refresh", "", "RefreshCw", "", "刷新") +
       btn("toggle", "", "X", "", "收起"),
   );
@@ -2200,7 +2227,12 @@ async function newShell(cwd = "") {
     const epoch = s.inputEpoch;
     writes = writes.then(() => {
       if (live() && epoch === s.inputEpoch) return io(id, "write", { text });
-    }).catch(report);
+    }).catch(e => {
+      // A missing prefix can change a command. Discard its queued tail, including Enter.
+      if (!live() || epoch !== s.inputEpoch) return;
+      s.inputEpoch++;
+      notify("终端 " + s.no + " 输入失败，已取消待发输入，请核对命令行。" + (e?.message || e), true);
+    });
   });
   let emptyStartup = true;
   ch.onmessage = (data) => {

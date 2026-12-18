@@ -125,6 +125,66 @@ class Pages(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '找不到'):
             self.ls(limit=2, anchor='removed.c')
 
+    def test_reveal_reuses_live_snapshot_without_extending_expiry(self):
+        cache = {}
+        q = dict(op='ls', root=str(self.root), limit=2)
+        reveal = dict(q, anchor='b.c')
+        with patch.object(host.time, 'monotonic', return_value=10) as clock, \
+                patch.object(host.os, 'scandir', wraps=host.os.scandir) as scan:
+            first = host.handle(q, cache)
+            clock.return_value = 14
+            page = host.handle(reveal, cache)
+            self.assertEqual(page['revision'], first['revision'])
+            self.assertEqual(page['offset'], 2)
+            self.assertEqual(page['items'], [['A.c', False], ['b.c', False]])
+            last = host.handle(dict(q, offset=4, revision=page['revision']), cache)
+            self.assertEqual(last['items'], [['中文 驱动.c', False]])
+            self.assertEqual(scan.call_count, 1)
+            clock.return_value = 15
+            self.assertEqual(host.handle(reveal, cache), page)
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(host.handle(q, cache), first)
+            self.assertEqual(scan.call_count, 3)
+
+    def test_reveal_rechecks_missing_name_even_when_directory_stamp_is_coarse(self):
+        q = dict(op='ls', root=str(self.root), limit=2)
+        cache = {}
+        with patch.object(host, 'dir_stamp', return_value=(1, 2, 3, 4)), \
+                patch.object(host.os, 'scandir', wraps=host.os.scandir) as scan:
+            first = host.handle(q, cache)
+            (self.root / 'new.c').touch()
+            page = host.handle(dict(q, anchor='new.c'), cache)
+            self.assertEqual(scan.call_count, 2)
+            self.assertNotEqual(page['revision'], first['revision'])
+            self.assertIn(['new.c', False], page['items'])
+            with self.assertRaisesRegex(ValueError, '找不到'):
+                host.handle(dict(q, anchor='missing', revision=page['revision']), cache)
+            self.assertEqual(scan.call_count, 2)
+            (self.root / 'new.c').unlink()
+            (self.root / 'new.c').mkdir()
+            changed = host.handle(dict(q, anchor='new.c'), cache)
+            self.assertIn(['new.c', True], changed['items'])
+            (self.root / 'new.c').rmdir()
+            with self.assertRaisesRegex(ValueError, '找不到'):
+                host.handle(dict(q, anchor='new.c'), cache)
+            self.assertEqual(scan.call_count, 4)
+
+    def test_reveal_separates_filter_path_and_directory_identity(self):
+        q = dict(op='ls', root=str(self.root), limit=1, anchor='空')
+        cache = {}
+        (self.root / 'zDir' / '空').mkdir()
+        with patch.object(host, 'dir_stamp', return_value=(1, 2, 3, 4)) as stamp, \
+                patch.object(host.os, 'scandir', wraps=host.os.scandir) as scan:
+            self.assertEqual(host.handle(q, cache)['total'], 5)
+            picker = dict(q, dirsOnly=True)
+            self.assertEqual(host.handle(picker, cache)['total'], 2)
+            self.assertEqual(host.handle(dict(picker, path='zDir'), cache)['total'], 1)
+            self.assertEqual(scan.call_count, 3)
+            (self.root / 'before').mkdir()
+            stamp.return_value = (1, 9, 3, 4)
+            self.assertEqual(host.handle(picker, cache)['offset'], 2)
+            self.assertEqual(scan.call_count, 4)
+
     def test_modified_directory_refuses_to_mix_pages(self):
         first = self.ls(limit=2)
         (self.root/'b.c').rename(self.root/'other.c')

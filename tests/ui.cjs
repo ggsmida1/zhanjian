@@ -56,7 +56,10 @@ function installMock() {
         await new Promise((ok) => (waiting.close = ok));
         delete waiting.close;
       }
-      if (q.op === "write" && mock.failWrite) throw Error("模拟发送失败");
+      if (q.op === "write" && (mock.failWrite || mock.failWriteOnce)) {
+        mock.failWriteOnce = false;
+        throw Error("模拟发送失败");
+      }
       if (q.op === "close" && mock.failClose) throw Error("模拟断开失败");
       if (q.op === "write") (mock.keys ??= []).push([q.id, q.text]);
       if (q.op === "close" && window.mock.live === q.id)
@@ -748,6 +751,91 @@ test("picker name fragment resets after cursor movement and focus changes", asyn
   await p.locator("#folders [tabindex='0']").focus();
   await p.keyboard.type("418");
   assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board418");
+  assert.deepEqual(await requests(), before);
+});
+test("picker name fragment can be corrected or restarted immediately after a miss", async t => {
+  const {p, click, requests} = await largePicker(t);
+  await click("folderPage", "250");
+  const before = await requests();
+  const focused = () => p.evaluate(() => document.activeElement.dataset.value);
+  await p.keyboard.type("43x");
+  assert.equal(await focused(), "/home/board343");
+  await p.keyboard.press("Backspace");
+  await p.keyboard.press("7");
+  assert.equal(await focused(), "/home/board437");
+  await p.keyboard.type("x298");
+  assert.equal(await focused(), "/home/board298");
+  assert.deepEqual(await requests(), before);
+});
+test("tree name fragment can backspace a matching digit without opening anything", async t => {
+  const {p, open, click, get} = await app(t);
+  await open();
+  await p.evaluate(() => mock.deep = true);
+  await click("dir", "src");
+  await get("dir", "src/folder0").focus();
+  const reads = () => p.evaluate(() => mock.calls.filter(c => c.op === "ls" || c.op === "read"));
+  const before = await reads();
+  await p.keyboard.type("187");
+  await p.keyboard.press("Backspace");
+  await p.keyboard.press("2");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "src/folder182");
+  const hint = p.locator("#panel [role=status]");
+  assert.equal(await hint.count(), 1);
+  assert.equal(await hint.textContent(), "182");
+  await p.keyboard.press("x");
+  assert.equal(await hint.textContent(), "未匹配");
+  await p.keyboard.press("ArrowDown");
+  assert.equal(await hint.textContent(), "");
+  assert.deepEqual(await reads(), before);
+});
+test("picker name fragment ignores IME arrows and confirmation in either address field", async t => {
+  const {p, requests} = await largePicker(t);
+  const before = await requests();
+  const send = (key, guard) => p.evaluate(({key, guard}) => document.activeElement.dispatchEvent(
+    new KeyboardEvent("keydown", {key, bubbles:true, cancelable:true, ...guard})), {key, guard});
+  for (const guard of [{isComposing:true}, {keyCode:229}]) {
+    assert.ok(await send("ArrowDown", guard));
+    assert.ok(await send("ArrowRight", guard));
+    assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board0");
+  }
+  for (const field of ["#jumpPath", "#host"]) {
+    await p.locator(field).focus();
+    for (const guard of [{isComposing:true}, {keyCode:229}]) assert.ok(await send("Enter", guard));
+    assert.ok(await p.locator(field).evaluate(el => el === document.activeElement));
+  }
+  assert.deepEqual(await requests(), before);
+});
+test("picker name fragment feedback stays local and clears without refocusing", async t => {
+  const {p, click, requests} = await largePicker(t);
+  await p.setViewportSize({width:850, height:560});
+  await click("folderPage", "250");
+  const before = await requests();
+  const hint = p.locator("#picker [role=status]");
+  const geometry = () => p.locator("#folders").boundingBox();
+  const bounds = await geometry();
+  await p.keyboard.type("43x");
+  assert.equal(await hint.count(), 1);
+  assert.match(await hint.textContent(), /本页未匹配.*43x/);
+  assert.equal(await p.innerText("#message"), "");
+  assert.deepEqual(await geometry(), bounds);
+  await p.keyboard.press("Backspace");
+  assert.equal(await hint.textContent(), "43");
+  await p.keyboard.press("Control+Backspace");
+  assert.equal(await hint.textContent(), "43");
+  await p.locator("#jumpPath").focus();
+  assert.equal(await hint.textContent(), "");
+  await p.locator("#folders [tabindex='0']").dispatchEvent("keydown", {key:"9"});
+  assert.ok(await p.locator("#jumpPath").evaluate(el => el === document.activeElement));
+  await p.keyboard.press("End");
+  await p.keyboard.press("Backspace");
+  assert.equal(await p.inputValue("#jumpPath"), "/hom");
+  await p.locator("#folders [tabindex='0']").focus();
+  await p.keyboard.type("418");
+  assert.equal(await hint.textContent(), "418");
+  await p.waitForFunction(() => !document.querySelector("#picker [role=status]").textContent);
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board418");
+  await p.keyboard.type("390");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board390");
   assert.deepEqual(await requests(), before);
 });
 async function largePicker(t) {
@@ -1629,6 +1717,37 @@ test('terminal startup during a failed close restores the original input target'
   assert.doesNotMatch(await get('session','0').innerText(),/连接中|正在关闭/);
   const id = await p.evaluate(() => mock.connections[0].id);
   assert.deepEqual(await p.evaluate(() => mock.keys),[[id,'y']]);
+});
+
+test('terminal write failure discards queued command and Enter only in the original session', async t => {
+  const {p, open, click, waiting, release} = await app(t);
+  await open(); await click('shell'); await release('connect');
+  await p.evaluate(() => mock.holdWrite = true);
+  await p.keyboard.type('#'); await waiting('write');
+  await p.keyboard.type('echo test'); await p.keyboard.press('Enter');
+  await click('newShell'); await release('connect'); await p.keyboard.type('x');
+  await p.evaluate(() => mock.failWriteOnce = true);
+  await release('write');
+  await click('session','0'); await p.keyboard.type('y');
+  const [first, second] = await p.evaluate(() => mock.connections.map(q => q.id));
+  assert.deepEqual(await p.evaluate(() => mock.operations.filter(q => q.op === 'write').map(q => [q.id,q.text])),
+    [[first,'#'],[second,'x'],[first,'y']]);
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[second,'x'],[first,'y']]);
+  assert.match(await p.textContent('#toast'),/模拟发送失败/);
+});
+
+test('terminal late write error after failed close preserves new input', async t => {
+  const {p, open, click, waiting, release} = await app(t);
+  await open(); await click('shell'); await release('connect');
+  await p.evaluate(() => { mock.holdWrite = true; mock.failClose = true; });
+  await p.keyboard.type('a'); await waiting('write');
+  await click('endShell'); await p.locator('dialog [type=submit]').click();
+  assert.match(await p.innerText('dialog #message'),/模拟断开失败/);
+  await p.keyboard.press('Escape'); await click('shell'); await p.keyboard.type('y');
+  await p.evaluate(() => mock.failWriteOnce = true);
+  await release('write');
+  assert.equal(await p.textContent('#toast'),'');
+  assert.deepEqual(await p.evaluate(() => mock.keys.map(([,text]) => text)),['y']);
 });
 
 test('terminal write error never overwrites a later exit confirmation', async t => {

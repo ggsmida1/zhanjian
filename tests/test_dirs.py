@@ -168,6 +168,33 @@ class Directory(unittest.TestCase):
         self.assertTrue(all(row[0].startswith('archive/') for row in scoped['items']))
         self.assertEqual(len(scoped['items']), 200)
 
+    def test_scoped_path_precedes_copies_before_truncation(self):
+        scope = 'vendor/板 卡'
+        path = 'drivers/相机 A/Sensor.c'
+        target = self.root / scope / path
+        target.parent.mkdir(parents=True)
+        target.write_bytes('中文\r\nprobe();'.encode())
+        copies = self.root / scope / 'archive' / Path(path).parent
+        copies.mkdir(parents=True)
+        for i in range(201):
+            (copies / f'sensor.c.{i:03}').touch()
+        outside = self.root / path
+        outside.parent.mkdir(parents=True)
+        outside.touch()
+        for term in [r'DRIVERS\相机 A\sensor.c', 'VENDOR/板 卡/' + path]:
+            with self.subTest(term=term), patch.object(os, 'scandir', wraps=os.scandir) as scans:
+                result = host.handle(dict(op='search', root=str(self.root), term=term, scope=scope))
+                self.assertEqual(result['items'][0], [scope + '/' + path, 1, ''])
+                self.assertTrue(all(Path(c.args[0]).is_relative_to(self.root / scope)
+                                    for c in scans.call_args_list))
+                self.assertEqual(scans.call_count, 6)
+                if term.startswith('DRIVERS'):
+                    self.assertEqual(result['reason'], 'limit')
+                    self.assertEqual(len(result['items']), 200)
+                    self.assertEqual(result['items'][1][0], scope + '/archive/drivers/相机 A/sensor.c.000')
+                else:
+                    self.assertFalse(result['partial'])
+
     def test_relative_paths_and_content_separators(self):
         for folder in ['drivers/media', 'vendor/media', 'drivers/out', 'drivers/media/camera']:
             path = self.root / folder
