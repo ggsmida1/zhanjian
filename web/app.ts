@@ -78,6 +78,7 @@ function notify(e) {
 }
 window.addEventListener("unhandledrejection", (e) => notify(e.reason));
 function form(title, body, ok = "", fn = null) {
+  picker = null;
   formHandler = fn;
   html(
     "dialog",
@@ -104,15 +105,15 @@ function form(title, body, ok = "", fn = null) {
 }
 dialog.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const fn = formHandler;
+  const fn = formHandler, origin = e.target;
   if (!fn) return;
   let el = e.target.querySelector("[type=submit]");
   el.disabled = true;
   try {
     let r = await fn(Object.fromEntries(new FormData(e.target)));
-    if (fn === formHandler && r !== false) dialog.close();
+    if (origin.isConnected && dialog.open && fn === formHandler && r !== false) dialog.close();
   } catch (e) {
-    notify(e);
+    if (origin.isConnected && dialog.open) notify(e);
   } finally {
     el.disabled = false;
   }
@@ -197,7 +198,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.3") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.4") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -448,6 +449,7 @@ function openForm(remote) {
   const state = (picker = { seq: 0, host: "", current: null });
   const reset = () => {
     state.seq++;
+    state.loading = null;
     state.current = null;
     html("picker", "");
     $("message").textContent = "";
@@ -470,7 +472,7 @@ function openForm(remote) {
         all.map((x) => btn("alias", x, "Server", "", x, x)).join(""),
       );
     })
-    .catch(notify);
+    .catch((e) => { if (state === picker && dialog.open) notify(e); });
 }
 dialog.addEventListener("close", () => {
   if (!dialog.open) {
@@ -481,6 +483,9 @@ async function browseHost(path) {
   const state = picker,
     host = $("host").value.trim();
   if (!host) return notify("选择或输入一个 SSH 主机");
+  if (!path) return notify("请填写远程目录，或点击主目录");
+  if (state.loading === path && state.host === host) return;
+  state.loading = path;
   const seq = ++state.seq;
   state.host = host;
   $("message").textContent = "";
@@ -550,10 +555,12 @@ async function browseHost(path) {
         "</div>",
     );
     notify(
-      String(e).includes("Permission denied")
+      String(e).includes("Permission denied") && !String(e).includes("Errno 13")
         ? "SSH 登录失败，请选正确的主机别名并检查免交互登录。"
         : e,
     );
+  } finally {
+    if (state.seq === seq) state.loading = null;
   }
 }
 function projects() {
@@ -1338,6 +1345,7 @@ async function newShell() {
       writes = writes.then(() => io(id, "write", { text })).catch(notify);
   });
   ch.onmessage = (data) => {
+    if (s.removed) return;
     if (!data) {
       s.closed = true;
       term.writeln("\r\n[会话已结束]");
@@ -1350,11 +1358,13 @@ async function newShell() {
       q: { id, host: x.host, root: x.root, cols: term.cols, rows: term.rows },
       ch,
     });
+    if (s.removed || s.closing) return io(id, "close");
     term.onResize(({ cols, rows }) => {
       if (!s.closed) io(id, "resize", { cols, rows }).catch(notify);
     });
     fit.fit();
   } catch (e) {
+    if (s.removed) return;
     term.writeln(String(e));
     s.closed = true;
   }
@@ -1452,8 +1462,9 @@ async function action(a, v = "") {
   if (a === "retryDirectory") return directory(v, true);
   if (a === "cancel") return dialog.close();
   if (a === "browse") {
+    const input = dialog.querySelector("[name=root]");
     const path = await invoke("api", { q: { op: "browse" } });
-    if (path && dialog.open) dialog.querySelector("[name=root]").value = path;
+    if (path && dialog.open && input?.isConnected) input.value = path;
     return;
   }
   if (["recent", "local", "remote", "result", "task"].includes(a))
@@ -1623,10 +1634,21 @@ async function action(a, v = "") {
       "<p>" + esc(s.desc) + "<br>前台程序可能被中断。</p>",
       "结束会话",
       async () => {
-        await io(s.id, "close");
-        sessions.splice(sessions.indexOf(s), 1);
+        if (s.closing || s.removed) return false;
+        s.closing = true;
+        try {
+          await io(s.id, "close");
+        } finally {
+          s.closing = false;
+        }
+        const index = sessions.indexOf(s);
+        if (index < 0) return;
+        s.removed = true;
+        s.closed = true;
+        sessions.splice(index, 1);
         s.term.dispose();
         s.el.remove();
+        if (shell !== s) return;
         shell = sessions.at(-1);
         tool(shell ? "shell" : "");
       },

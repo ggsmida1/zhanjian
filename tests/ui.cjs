@@ -23,6 +23,16 @@ function installMock() {
       window.mock.quit = true;
       return;
     }
+    if (cmd === "connect") {
+      await new Promise((ok) => (waiting.connect = ok));
+      window.mock.live = q.id;
+      return;
+    }
+    if (cmd === "io") {
+      if (q.op === "close" && window.mock.live === q.id)
+        window.mock.live = null;
+      return;
+    }
     if (cmd !== "api") throw Error("Unexpected IPC: " + cmd);
     calls.push(q);
     const idx = queue.findIndex((x) =>
@@ -37,10 +47,23 @@ function installMock() {
       case "aliases":
         return ["lab-a", "lab-b"];
       case "ls":
+        if (window.mock.failPath === q.root) {
+          window.mock.failPath = null;
+          throw Error("模拟目录失败");
+        }
+        if (q.host === "lab-b" && q.root === "~")
+          return { root: "/second", items: [["other", true]] };
         if (q.path === "src" && window.mock.large)
-          return {root:q.root,items:[["sub",true], ...Array.from({length:500}, (_,i)=>[i+".c",false])]};
+          return {
+            root: q.root,
+            items: [
+              ["sub", true],
+              ...Array.from({ length: 500 }, (_, i) => [i + ".c", false]),
+            ],
+          };
 
-        if (q.root === "~") return { root: "/home", items: [["board", true]] };
+        if (q.root === "~" || q.root === "/home")
+          return { root: "/home", items: [["board", true]] };
         if (!q.path)
           return {
             root: q.root,
@@ -371,9 +394,9 @@ test("saving conflict preserves draft and does not replay queued writes", async 
 });
 
 test("large folders page locally and refresh skips hidden children", async (t) => {
-  const {p, click, open, get} = await app(t);
+  const { p, click, open, get } = await app(t);
   await open();
-  await p.evaluate(() => window.mock.large = true);
+  await p.evaluate(() => (window.mock.large = true));
   await click("dir", "src");
   await get("moreFiles").waitFor();
   assert.equal(await get("file", "src/499.c").count(), 0);
@@ -384,6 +407,103 @@ test("large folders page locally and refresh skips hidden children", async (t) =
   await get("file", "src/sub/driver.c").waitFor();
   await click("dir", "src");
   await click("refresh");
-  const paths = await p.evaluate(() => window.mock.calls.filter(q=>q.op==="ls").map(q=>q.path||""));
+  const paths = await p.evaluate(() =>
+    window.mock.calls.filter((q) => q.op === "ls").map((q) => q.path || ""),
+  );
   assert.deepEqual(paths, ["", "src", "src/sub", ""]);
+});
+
+test("closing during terminal startup releases a late session", async (t) => {
+  const { p, click, open, waiting, release } = await app(t);
+  await open();
+  await click("shell");
+  await waiting("connect");
+  await click("endShell");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator("dialog").waitFor({ state: "hidden" });
+  await release("connect");
+  assert.equal(await p.evaluate(() => window.mock.live), null);
+});
+
+test("picker coalesces repeated host Enter while connecting", async (t) => {
+  const { p, click, hold, waiting, release } = await app(t);
+  await click("remote");
+  await hold("first", { op: "ls", host: "lab-a" });
+  await p.fill("#host", "lab-a");
+  await p.press("#host", "Enter");
+  await waiting("first");
+  await p.press("#host", "Enter");
+  await release("first");
+  assert.equal(
+    await p.evaluate(() => mock.calls.filter((q) => q.op === "ls").length),
+    1,
+  );
+  assert.equal(await p.inputValue("#jumpPath"), "/home");
+});
+test("picker ignores stale host after switching aliases", async (t) => {
+  const { p, click, hold, waiting, release } = await app(t);
+  await click("remote");
+  await hold("first", { op: "ls", host: "lab-a" });
+  await click("alias", "lab-a");
+  await waiting("first");
+  await click("alias", "lab-b");
+  await release("first");
+  assert.equal(await p.inputValue("#host"), "lab-b");
+  assert.equal(await p.inputValue("#jumpPath"), "/second");
+  assert.match(await p.innerText("#folders"), /other/);
+  await click("useFolder");
+  assert.match(await p.innerText("#top"), /lab-b/);
+});
+test("picker isolates delayed failures across reopen and clears stale host selection", async (t) => {
+  const { p, click, hold, waiting, release, get } = await app(t);
+  await click("remote");
+  await click("alias", "lab-a");
+  await p.evaluate(() => (mock.failPath = "/home/board"));
+  await hold("first", { op: "ls", root: "/home/board" });
+  await click("browseDir", "/home/board");
+  await waiting("first");
+  await p.keyboard.press("Escape");
+  await click("remote");
+  await click("alias", "lab-b");
+  await release("first");
+  assert.equal(await p.innerText("#message"), "");
+  assert.equal(await p.inputValue("#jumpPath"), "/second");
+  await p.fill("#host", "lab-a");
+  assert.equal(await get("useFolder").isVisible(), false);
+});
+test("picker retries or returns to last successful directory", async (t) => {
+  const { p, click } = await app(t);
+  await click("remote");
+  await click("alias", "lab-a");
+  for (const root of ["/home", "/home/board"]) {
+    await p.evaluate(() => (mock.failPath = "/home/board"));
+    await click("browseDir", "/home/board");
+    assert.match(await p.innerText("#message"), /模拟目录失败/);
+    await click("browseDir", root);
+    assert.equal(await p.inputValue("#jumpPath"), root);
+    assert.equal(await p.innerText("#message"), "");
+  }
+  await click("browseDir", "/home");
+  assert.equal(await p.inputValue("#jumpPath"), "/home");
+});
+test("picker validates edits and preserves non-ASCII paths with spaces", async (t) => {
+  const { p, click, get } = await app(t);
+  await click("remote");
+  await click("alias", "lab-a");
+  await p.fill("#jumpPath", "   ");
+  await p.press("#jumpPath", "Enter");
+  assert.equal(
+    await p.evaluate(() => mock.calls.filter((q) => q.op === "ls").length),
+    1,
+  );
+  const path = "/项目/板子 A";
+  await p.fill("#jumpPath", path);
+  assert.ok(await get("useFolder").isDisabled());
+  await p.press("#jumpPath", "Enter");
+  assert.equal(await p.inputValue("#jumpPath"), path);
+  assert.ok(await get("useFolder").isEnabled());
+  assert.equal(
+    await p.evaluate(() => mock.calls.filter((q) => q.op === "ls").at(-1).root),
+    path,
+  );
 });
