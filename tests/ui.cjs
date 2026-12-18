@@ -82,6 +82,15 @@ function installMock() {
           window.mock.failPath = null;
           throw Error("模拟目录失败");
         }
+        if (mock.folderRev && q.host === "lab-a" && ["~", "/home"].includes(q.root)) {
+          const revision = mock.folderRev;
+          if (q.revision && q.revision !== revision) throw Error("目录已变化，请刷新后重试");
+          const entries = Array.from({length:503}, (_, i) => [revision + i, true]);
+          if (!q.dirsOnly) entries.push(["hidden.c", false]);
+          const offset = q.offset ?? 0;
+          return {root:"/home", items:entries.slice(offset, offset+(q.limit ?? entries.length)),
+            total:entries.length, offset, revision};
+        }
         if (q.host === "lab-b" && q.root === "~")
           return { root: "/second", items: [["other", true]] };
         if (q.path === "src" && window.mock.large)
@@ -460,6 +469,85 @@ test("closing during terminal startup releases a late session", async (t) => {
   assert.equal(await p.evaluate(() => window.mock.live), null);
 });
 
+async function largePicker(t) {
+  const ui = await app(t);
+  await ui.p.evaluate(() => mock.folderRev = "board");
+  await ui.click("remote");
+  await ui.click("alias", "lab-a");
+  assert.equal(await ui.p.locator("#folders button").count(), 250);
+  ui.requests = () => ui.p.evaluate(() => mock.calls.filter(q => q.op === "ls")
+    .map(q => [q.root, q.limit, !!q.dirsOnly, q.offset ?? 0, q.revision ?? ""]));
+  return ui;
+}
+test("picker pages directories on demand and opens a fresh tree with files", async t => {
+  const {p, get, click, requests} = await largePicker(t);
+  assert.deepEqual(await requests(), [["~",250,true,0,""]]);
+  await click("folderPage", "250");
+  assert.deepEqual((await requests()).at(-1), ["/home",250,true,250,"board"]);
+  assert.equal(await get("browseDir", "/home/board0").count(), 0);
+  await click("folderPage", "500");
+  assert.equal(await p.locator("#folders button").count(), 3);
+  assert.match(await p.innerText("#picker"), /501.*503/);
+  await click("folderPage", "250");
+  await click("browseDir", "/home/board273");
+  assert.deepEqual((await requests()).at(-1), ["/home/board273",250,true,0,""]);
+  await click("useFolder");
+  await get("file", "a.c").waitFor();
+  assert.deepEqual((await requests()).at(-1), ["/home/board273",250,false,0,""]);
+});
+test("picker pages keep the last good page on failure and refresh without a stale revision", async t => {
+  const {p, click, get, requests} = await largePicker(t);
+  await p.evaluate(() => mock.failPath = "/home");
+  await click("folderPage", "250");
+  assert.match(await p.innerText("#message"), /模拟目录失败/);
+  assert.ok(await get("browseDir", "/home/board0").isVisible());
+  await click("folderPage", "250");
+  assert.ok(await get("browseDir", "/home/board250").isVisible());
+  await p.evaluate(() => mock.folderRev = "new");
+  await click("folderPage", "0");
+  assert.match(await p.innerText("#message"), /变化/);
+  await click("refreshFolders");
+  assert.deepEqual((await requests()).at(-1), ["/home",250,true,0,""]);
+  assert.ok(await get("browseDir", "/home/new0").isVisible());
+  assert.equal(await p.innerText("#message"), "");
+});
+test("picker pages discard late page and project opens when switching hosts", async t => {
+  const {p, click, hold, waiting, release, get} = await largePicker(t);
+  for (const [action, value, match] of [["folderPage","250",{offset:250}], ["useFolder",undefined,{root:"/home"}]]) {
+    await hold(action, {op:"ls", host:"lab-a", ...match});
+    await click(action, value);
+    await waiting(action);
+    await click("alias", "lab-b");
+    await release(action);
+    assert.equal(await p.inputValue("#jumpPath"), "/second");
+    assert.equal(await get("folderPage").count(), 0);
+    assert.equal(await p.innerText("#message"), "");
+    assert.doesNotMatch(await p.innerText("#top"), /lab-a/);
+    await click("alias", "lab-a");
+  }
+});
+test("picker pages preserve the selection after open errors, and reject late errors on reopen", async t => {
+  const {p, click, hold, waiting, release, get} = await largePicker(t);
+  await click("folderPage", "250");
+  await p.evaluate(() => mock.failPath = "/home");
+  await click("useFolder");
+  assert.match(await p.innerText("#message"), /模拟目录失败/);
+  assert.ok(await get("browseDir", "/home/board250").isVisible());
+  await p.fill("#jumpPath", "/tmp");
+  for (const action of ["useFolder", "folderPage", "refreshFolders"])
+    assert.ok(await get(action).isDisabled());
+  await p.fill("#jumpPath", "/home");
+  await p.evaluate(() => mock.failPath = "/home");
+  await hold("pending", {op:"ls", root:"/home"});
+  await click("useFolder");
+  await waiting("pending");
+  await p.keyboard.press("Escape");
+  await click("remote");
+  await click("alias", "lab-b");
+  await release("pending");
+  assert.equal(await p.inputValue("#jumpPath"), "/second");
+  assert.equal(await p.innerText("#message"), "");
+});
 test("picker coalesces repeated host Enter while connecting", async (t) => {
   const { p, click, hold, waiting, release } = await app(t);
   await click("remote");

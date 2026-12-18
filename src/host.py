@@ -352,6 +352,9 @@ def dir_stamp(p):
 
 
 def directory(root, p, q, cache=None):
+    dirs_only = q.get('dirsOnly', False)
+    if type(dirs_only) is not bool:
+        raise ValueError('无效的目录筛选参数')
     paged = any(key in q for key in ('limit', 'offset', 'revision', 'anchor'))
     limit, offset = q.get('limit'), q.get('offset', 0)
     revision, anchor = q.get('revision'), q.get('anchor')
@@ -361,6 +364,7 @@ def directory(root, p, q, cache=None):
         raise ValueError('无效的目录分页参数')
     stamp = dir_stamp(p) if paged and cache is not None else None
     if (cache and revision and stamp is not None and cache['revision'] == revision
+            and cache['dirs_only'] == dirs_only
             and cache['path'] == str(p) and cache['stamp'] == stamp
             and time.monotonic() < cache['expires']):
         return slice_page(root, cache['items'], revision, anchor, offset, limit)
@@ -375,13 +379,17 @@ def directory(root, p, q, cache=None):
             # A link target can change sort order without changing the parent stamp.
             if cacheable and e.is_symlink():
                 cacheable = False
-            items.append([e.name, e.is_dir()])
+            folder = e.is_dir()
+            if folder or not dirs_only:
+                items.append([e.name, folder])
     items.sort(key=lambda x: (not x[1], x[0].lower(), x[0]))
     if not paged:
         return dict(root=str(root), items=items)
     # No directory descriptors survive a request. Check the exact visible
     # ordering even when a directory timestamp did not change.
     digest = hashlib.sha256(os.fsencode(p))
+    if dirs_only:
+        digest.update(b'\0picker')
     for name, folder in items:
         digest.update(b'\0d' if folder else b'\0f')
         digest.update(name.encode('utf8', 'surrogatepass'))
@@ -389,7 +397,7 @@ def directory(root, p, q, cache=None):
     if revision is not None and revision != current:
         raise ValueError('目录已变化，请刷新后重试')
     if cacheable and limit < len(items) <= 10000 and stamp == dir_stamp(p):
-        cache.update(path=str(p), items=items, revision=current,
+        cache.update(path=str(p), items=items, revision=current, dirs_only=dirs_only,
                      expires=time.monotonic()+5, stamp=stamp)
     return slice_page(root, items, current, anchor, offset, limit)
 

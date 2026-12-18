@@ -417,11 +417,11 @@ function switchTo(x, save = true) {
   panel();
 }
 let opening = 0;
-async function enter(target, ready = null) {
+async function enter(target, stale = () => false) {
   const seq = ++opening,
     origin = dialog.open ? dialog.querySelector("form") : null;
-  const data = ready || (await api(target, "ls", "", target.host ? {limit: directoryPage} : {}));
-  if (seq !== opening || (origin && (!dialog.open || !origin.isConnected)))
+  const data = await api(target, "ls", "", target.host ? {limit: directoryPage} : {});
+  if (stale() || seq !== opening || (origin && (!dialog.open || !origin.isConnected)))
     return false;
   const c = {
     host: target.host,
@@ -508,24 +508,40 @@ dialog.addEventListener("close", () => {
     picker = null;
   }
 });
-async function browseHost(path) {
+async function browseHost(path, mode = "browse", offset = 0) {
   const state = picker,
     host = $("host").value.trim();
   if (!host) return notify("选择或输入一个 SSH 主机");
   if (!path) return notify("请填写远程目录，或点击主目录");
-  if (state.loading === path && state.host === host) return;
-  state.loading = path;
+  const key = JSON.stringify([host, path, mode, offset]);
+  if (state.loading === key) return;
+  state.loading = key;
   const seq = ++state.seq;
+  if (host !== state.host) state.current = null;
   state.host = host;
   $("message").textContent = "";
   const current = state.current;
-  html("picker", cap("正在读取 " + host + " · " + path + " …"));
   const stale = () => state !== picker || state.seq !== seq || !dialog.open;
+  const previous = mode !== "browse" ? Array.from($("picker").childNodes) : [];
+  html("picker", cap((mode === "open" ? "正在打开 " : "正在读取 ") + host + " · " + path + " …"));
   try {
-    const data = await api({ host, root: path }, "ls");
+    const target = { host, root: path };
+    if (mode === "open") {
+      // A directory-only page is never a valid file tree, even on page one.
+      if (await enter(target, stale)) dialog.close();
+      else if (!stale()) $("picker").replaceChildren(...previous);
+      return;
+    }
+    const data = await api(target, "ls", "", {
+      limit: directoryPage, dirsOnly: true,
+      ...(mode === "page" ? {offset, revision: current.revision} : {}),
+    });
     if (stale()) return;
     state.current = data;
     const dirs = data.items.filter((x) => x[1]);
+    const start = data.offset ?? 0, end = start + dirs.length;
+    const total = data.total ?? dirs.length;
+    const count = total > directoryPage ? (start + 1) + "–" + end + " / " + total : total + " 个子目录";
     const parent = data.root.slice(0, data.root.lastIndexOf("/")) || "/";
     html(
       "picker",
@@ -536,6 +552,7 @@ async function browseHost(path) {
         esc(data.root) +
         '">' +
         btn("goDir", "", "ArrowRight", "", "转到路径") +
+        btn("refreshFolders", "", "RefreshCw", "", "刷新当前目录并回到第一页") +
         "</div><div id=folders>" +
         (dirs
           .map(([n]) =>
@@ -550,7 +567,9 @@ async function browseHost(path) {
           )
           .join("") || cap("没有子目录，可打开当前文件夹")) +
         "</div><div class=line>" +
-        cap(dirs.length + " 个子目录") +
+        (start ? btn("folderPage", "", "ArrowLeft", "", "上一页", start - directoryPage) : "") +
+        cap(count) +
+        (end < total ? btn("folderPage", "", "ArrowRight", "", "下一页", end) : "") +
         fill +
         btn("useFolder", "打开当前目录", "FolderOpen", "primary") +
         "</div>",
@@ -562,12 +581,15 @@ async function browseHost(path) {
       }
     };
     $("jumpPath").oninput = () => {
-      dialog.querySelector("[data-action=useFolder]").disabled =
-        $("jumpPath").value !== data.root;
+      const changed = $("jumpPath").value !== data.root;
+      for (const button of $("picker").querySelectorAll(
+        "[data-action=useFolder],[data-action=folderPage],[data-action=refreshFolders]",
+      )) button.disabled = changed;
     };
   } catch (e) {
     if (stale()) return;
-    html(
+    if (previous.length) $("picker").replaceChildren(...previous);
+    else html(
       "picker",
       "<div class=line>" +
         btn("browseDir", "重试", "RefreshCw", "", "重试", path) +
@@ -1703,12 +1725,9 @@ async function action(a, v = "") {
   }
   if (a === "browseDir") return browseHost(v);
   if (a === "goDir") return browseHost($("jumpPath").value.trim());
-  if (a === "useFolder") {
-    const { host, current } = picker;
-    await enter({ host, root: current.root }, current);
-    dialog.close();
-    return;
-  }
+  if (a === "folderPage") return browseHost(picker.current.root, "page", Number(v));
+  if (a === "refreshFolders") return browseHost(picker.current.root, "refresh");
+  if (a === "useFolder") return browseHost(picker.current.root, "open");
   if (a === "fillGap" || a === "previousFiles" || a === "moreFiles") {
     const [path, at] = a === "fillGap" ? JSON.parse(v) : [v];
     const page = w.pages.get(path);

@@ -20,6 +20,44 @@ class Pages(unittest.TestCase):
     def ls(self, **opts):
         return host.handle(dict(op='ls', root=str(self.root), **opts))
 
+    def test_picker_filter_and_tree_cache_isolation(self):
+        cache = {}
+        tree = dict(op='ls', root=str(self.root), limit=1)
+        picker = dict(tree, dirsOnly=True)
+        first = host.handle(tree, cache)
+        with self.assertRaisesRegex(ValueError, '变化'):
+            host.handle(dict(picker, revision=first['revision'], offset=1), cache)
+        with patch.object(host.os, 'scandir', wraps=host.os.scandir) as scan:
+            page = host.handle(picker, cache)
+            self.assertEqual(page['total'], 2)
+            second = dict(picker, offset=1, revision=page['revision'])
+            self.assertEqual(host.handle(second, cache)['items'], [['空', True]])
+            self.assertEqual(scan.call_count, 1)
+        with self.assertRaisesRegex(ValueError, '变化'):
+            host.handle(dict(second, dirsOnly=False), cache)
+        with self.assertRaisesRegex(ValueError, '找不到'):
+            self.ls(limit=1, dirsOnly=True, anchor='A.c')
+        self.assertEqual(host.handle(tree, cache), first)
+
+    def test_picker_pages_detect_changed_directories_and_skip_files(self):
+        for i in range(501):
+            (self.root / f'板 {i:03}').mkdir()
+        request = dict(limit=250, dirsOnly=True)
+        first = self.ls(**request)
+        self.assertEqual(first['total'], 503)
+        self.assertEqual(len(first['items']), 250)
+        second = dict(request, revision=first['revision'], offset=250)
+        (self.root / 'new.c').touch()
+        rows = first['items'] + self.ls(**second)['items'] + self.ls(**dict(second, offset=500))['items']
+        self.assertEqual(rows, [entry for entry in self.ls()['items'] if entry[1]])
+        (self.root / 'new').mkdir()
+        with self.assertRaisesRegex(ValueError, '变化'):
+            self.ls(**second)
+        (self.root / 'new' / 'test.c').touch()
+        self.assertEqual(self.ls(path='new', **request)['total'], 0)
+        with self.assertRaises(ValueError):
+            self.ls(limit=1, dirsOnly='false')
+
     def test_paged_matches_legacy(self):
         full = self.ls()
         self.assertEqual(set(full), {'root', 'items'})
