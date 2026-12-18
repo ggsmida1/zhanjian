@@ -1,3 +1,4 @@
+import { bufferLog, exportLog } from "./log.mjs";
 import { diagnostic as diag } from "./diagnostic.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 import "monaco-editor/esm/vs/basic-languages/cpp/cpp.contribution.js";
@@ -199,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.5") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.6") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -1049,23 +1050,7 @@ function build() {
   );
 }
 function append(t, text, flush = false) {
-  let a = (t.carry + text).split(/\r?\n/);
-  t.carry = a.pop() || "";
-  if (flush && t.carry) {
-    a.push(t.carry);
-    t.carry = "";
-  }
-  for (let l of a) {
-    l = l.replace(/\x1b\[[\d;]*m/g, "");
-    if (!t.serial && !t.first && diag(l)?.error) t.first = l;
-    t.lines.push(
-      t.serial ? "[" + new Date().toLocaleTimeString() + "] " + l : l,
-    );
-  }
-  if (t.lines.length > 150000) {
-    t.lines.splice(0, t.lines.length - 120000);
-    t.trimmed = true;
-  }
+  bufferLog(t, text, flush);
   if (logTarget === t && follow && !t.frame)
     t.frame = requestAnimationFrame(() => {
       t.frame = 0;
@@ -1263,7 +1248,7 @@ function relog() {
       ? t.lines.filter((s) => s.toLowerCase().includes(filter.toLowerCase()))
       : t.lines
     : [];
-  if (t?.carry && (!filter || t.carry.includes(filter)))
+  if (t?.carry && (!filter || t.carry.toLowerCase().includes(filter.toLowerCase())))
     display = display.concat(t.carry);
   draw();
   if (follow) {
@@ -1400,6 +1385,7 @@ async function ports() {
       };
       ch.onmessage = (data) => {
         if (!data) {
+          append(s, dec.decode(), true);
           s.closed = true;
           if (serial === s) {
             notify("串口已断开，历史数据仍可导出");
@@ -1581,7 +1567,7 @@ async function action(a, v = "") {
   if (a === "export") {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(
-      new Blob([logTarget.lines.join("\n") + "\n" + logTarget.carry], {
+      new Blob([exportLog(logTarget)], {
         type: "text/plain",
       }),
     );
