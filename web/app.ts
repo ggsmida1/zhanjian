@@ -1358,10 +1358,12 @@ async function newShell() {
   term.loadAddon(fit);
   term.open(el);
   tool("shell");
+  const live = () => !s.closed && !s.closing && !s.removed;
+  const report = (e) => { if (live()) notify(e); };
   let writes = Promise.resolve();
   term.onData((text) => {
-    if (!s.closed)
-      writes = writes.then(() => io(id, "write", { text })).catch(notify);
+    if (live())
+      writes = writes.then(() => live() ? io(id, "write", { text }) : undefined).catch(report);
   });
   ch.onmessage = (data) => {
     if (s.removed) return;
@@ -1379,7 +1381,7 @@ async function newShell() {
     });
     if (s.removed || s.closing) return io(id, "close");
     term.onResize(({ cols, rows }) => {
-      if (!s.closed) io(id, "resize", { cols, rows }).catch(notify);
+      if (live()) io(id, "resize", { cols, rows }).catch(report);
     });
     fit.fit();
   } catch (e) {
