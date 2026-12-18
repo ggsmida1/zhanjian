@@ -15,7 +15,8 @@ import time
 import uuid
 
 LIMIT = 4 * 1024 * 1024
-SKIP = {'.repo', '.git', 'node_modules', 'out', 'target', '__pycache__'}
+METADATA = {'.repo', '.git'}
+SKIP = METADATA | {'node_modules', 'out', 'target', '__pycache__'}
 FLAGS = getattr(sp, 'CREATE_NO_WINDOW', 0)
 
 
@@ -233,14 +234,18 @@ def content_lines(text, term):
 
 def search(root, q, cancelled=None):
     term = q['term'].lower()
+    content = q.get('content')
+    if not content and ('/' in term or '\\' in term):
+        term = term.replace('\\', '/')
+        # Clean pasted relative fragments only. Keep '..' literal and the
+        # last component intact, including a trailing slash or hidden name.
+        if not term.startswith('/') and not re.match(r'^[a-z]:', term):
+            *folders, name = term.split('/')
+            term = '/'.join([p for p in folders if p not in ('', '.')] + [name])
     if not term:
         raise ValueError('请输入搜索内容')
-    content = q.get('content')
-    # Keep basename queries narrow. Pasted relative paths can use either
-    # separator, including Windows paths pasted into an SSH project.
-    by_path = not content and ('/' in term or '\\' in term)
-    if by_path:
-        term = term.replace('\\', '/')
+    # A cleaned './name' gets the same filtering and ranking as 'name'.
+    by_path = not content and '/' in term
     result = []
     skipped = 0
     deadline = time.monotonic() + 10
@@ -260,7 +265,9 @@ def search(root, q, cancelled=None):
     def finish(reason=''):
         if reason == 'cancelled':
             result.clear()
-        elif not content and not by_path:
+        elif by_path:
+            result.sort(key=lambda row: targets.get(row[0].lower(), 2))
+        elif not content:
             # Stable partition across visited directories, including a hit
             # at the truncation boundary. Do not scan ahead for more hits.
             result.sort(key=lambda row: row[0].rsplit('/', 1)[-1].lower() != term)
@@ -270,11 +277,35 @@ def search(root, q, cancelled=None):
 
     def file_order(entry):
         name = entry.name.lower()
-        return (not content and not by_path and name != term, name, entry.name)
+        if by_path:
+            return (targets.get(lower_prefix + name, 2), name, entry.name)
+        return (not content and name != term, name, entry.name)
 
     # Close the directory before descending. Keep DirEntry's cached file
     # attributes instead of calling Path.stat several times per file.
     scope = q.get('scope', '')
+    targets = {}
+    reason = stop_reason()
+    if reason:
+        return finish(reason)
+    try:
+        exists = root.is_absolute() and root.is_dir()
+        reason = stop_reason()
+        if reason:
+            return finish(reason)
+        if not exists:
+            raise ValueError('请输入存在的工程绝对路径')
+        root = root.resolve()
+    except OSError as exc:
+        reason = stop_reason()
+        if reason:
+            return finish(reason)
+        raise ValueError('工程目录不存在或不可访问') from exc
+    reason = stop_reason()
+    if reason:
+        return finish(reason)
+    if q.get('path', '') != '':
+        child(root, q['path'])
     folder = root
     if not isinstance(scope, str):
         raise ValueError('搜索范围必须是工程内目录')
@@ -303,17 +334,18 @@ def search(root, q, cancelled=None):
                 raise ValueError('请在普通目录搜索，链接或文件不支持')
         child(root, scope)
     prefix = scope + '/' if scope else ''
-    # Rank paths relative to the selected folder as well as project paths.
-    # Keep the actual substring filter unchanged for copies in subfolders.
-    preferred = term
-    if by_path and not term.startswith(prefix.lower()):
-        preferred = prefix.lower() + term
+    # A pasted path can be relative to either the project or the scope.
+    # Follow only eligible entries returned by scandir, never the query.
+    if by_path:
+        targets = {prefix.lower() + term: 1, term: 0}
+    preferred = []
     pending = [(str(folder), prefix)]
-    while pending:
+    while pending or preferred:
         reason = stop_reason()
         if reason:
             return finish(reason)
-        folder, prefix = pending.pop()
+        folder, prefix = (preferred or pending).pop()
+        lower_prefix = prefix.lower() if by_path else ''
         dirs = []
         files = []
         try:
@@ -326,6 +358,8 @@ def search(root, q, cancelled=None):
                     if reason:
                         return finish(reason)
                     try:
+                        if entry.name.startswith('.') and os.path.normcase(entry.name) in METADATA:
+                            continue
                         if entry.is_symlink():
                             continue
                         if os.name == 'nt' and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -347,14 +381,26 @@ def search(root, q, cancelled=None):
         if reason:
             return finish(reason)
         dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
-        # Visit the branch of a pasted project path before similarly named
-        # copies can fill the result limit. Only reorder eligible entries.
-        if by_path and preferred.startswith(prefix.lower()):
-            part, _, rest = preferred[len(prefix.lower()):].partition('/')
-            if rest:
-                # The stack pops the last directory first.
-                dirs.sort(key=lambda d: d.name.lower() == part)
-        pending.extend((d.path, prefix+d.name+'/') for d in dirs)
+        if by_path:
+            # Promote at most one branch per next component. A parent can
+            # already contain 201 matches; never visit unrelated subtrees
+            # once full, even when an exact path has yet to be checked.
+            parts = set()
+            for target in targets:
+                if target.startswith(lower_prefix):
+                    part, _, rest = target[len(lower_prefix):].partition('/')
+                    if rest:
+                        parts.add(part)
+            for d in dirs:
+                child_dir = (d.path, prefix+d.name+'/')
+                name = d.name.lower()
+                if name in parts:
+                    preferred.append(child_dir)
+                    parts.remove(name)
+                elif len(result) <= 200:
+                    pending.append(child_dir)
+        else:
+            pending.extend((d.path, prefix+d.name+'/') for d in dirs)
         files.sort(key=file_order)
         for entry in files:
             reason = stop_reason()
@@ -362,9 +408,12 @@ def search(root, q, cancelled=None):
                 return finish(reason)
             rel = prefix + entry.name
             if not content:
+                # Once full, only an exact path can displace an earlier hit.
+                if len(result) > 200 and rel.lower() not in targets:
+                    break
                 result.append([rel, 1, ''])
                 if len(result) > 200:
-                    return finish('limit')
+                    break
                 continue
             try:
                 size = entry.stat(follow_symlinks=False).st_size
@@ -423,6 +472,8 @@ def search(root, q, cancelled=None):
                     if not term[-1].isspace():
                         preview = preview.rstrip()
                     result.append([rel, i, preview])
+        if len(result) > 200 and not preferred:
+            return finish('limit')
     # The final entry may also have stalled in stat/open or failed to decode.
     return finish(stop_reason() or '')
 
@@ -527,7 +578,7 @@ def directory(root, p, q, cache=None, retry=True):
     cacheable = stamp is not None
     with os.scandir(p) as entries:
         for e in entries:
-            if os.path.normcase(e.name) in ('.git', '.repo'):
+            if os.path.normcase(e.name) in METADATA:
                 continue
             # A link target can change sort order without changing the parent stamp.
             if cacheable and e.is_symlink():
@@ -588,6 +639,8 @@ def slice_page(root, items, current, anchor, offset, limit, verify_at=None):
 def handle(q, cache=None, cancelled=None):
     op = q['op']
     root = Path(q['root']).expanduser()
+    if op == 'search':
+        return search(root, q, cancelled)
     if op == 'poll' and root.is_absolute():
         return task(q, root.resolve())
     if not root.is_absolute() or not root.is_dir():
@@ -605,8 +658,6 @@ def handle(q, cache=None, cancelled=None):
                     readonly=readonly(p, meta))
     if op == 'save':
         return save(p,q)
-    if op == 'search':
-        return search(root, q, cancelled)
     if op == 'repos':
         return discover(root)
     if op == 'status':

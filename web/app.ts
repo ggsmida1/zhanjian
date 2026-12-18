@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.12") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.13") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -371,6 +371,11 @@ function tabs() {
     .querySelector(".tab.on")
     ?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
+function clearStaleSelection() {
+  // Old offsets can select unrelated text. Keep the primary caret and scroll.
+  const selections = ed.getSelections();
+  if (selections.length > 1 || !selections[0].isEmpty()) ed.setPosition(ed.getPosition());
+}
 function showFile(f, line = 0, column = 1, result = null) {
   tabSeq++;
   if (w.file && ed.getModel() === w.file.m) w.file.view = ed.saveViewState();
@@ -434,6 +439,9 @@ function remember(stack = back, navigating = false) {
       active,
       shellId: shell?.id,
       view: w.file?.view,
+      modelId: w.file?.m.id,
+      version: w.file?.m.getAlternativeVersionId(),
+      hash: w.file?.dirty ? undefined : w.file?.hash,
     });
     if (stack.length > 40) stack.shift();
     head();
@@ -504,6 +512,8 @@ async function enter(target, stale = () => false) {
   x.ages.set("", Date.now());
   recent = [c, ...recent.filter((a) => identity(a) !== k)].slice(0, 12);
   put("recent", recent);
+  // A modal blocks editor focus until the successful picker closes.
+  if (origin) dialog.close();
   switchTo(x);
   return true;
 }
@@ -604,8 +614,7 @@ async function browseHost(path, mode = "browse", offset = 0) {
     const target = { host, root: path };
     if (mode === "open") {
       // A directory-only page is never a valid file tree, even on page one.
-      if (await enter(target, stale)) dialog.close();
-      else if (!stale()) restore();
+      if (!(await enter(target, stale)) && !stale()) restore();
       return;
     }
     const readPage = (options = {}) => api(target, "ls", "", {
@@ -933,6 +942,7 @@ async function openFile(path, {
     displayTool();
   }
   showFile(f, line, column, result);
+  if (previous && previous.hash !== f.hash) clearStaleSelection();
   return true;
 }
 async function save() {
@@ -1515,6 +1525,7 @@ function cancelActiveSearch() {
   const job = activeSearch;
   if (!job || job.cancelled) return;
   job.cancelled = true;
+  clearTimeout(job.timer);
   // The scan still owns its slot until its worker returns, even if cancellation fails.
   invoke("api", { q: { op: "cancelSearch", searchId: job.id } }).catch(() => {
     if (activeSearch === job && job.state.isConnected && dialog.open)
@@ -1587,6 +1598,9 @@ function search(scope = "", resume = false) {
     "搜索",
     async (d) => {
       reset();
+      // Disabling the clicked submit button drops focus. Restore it before
+      // waiting so a late response never overrides a subsequent Tab or click.
+      input.focus();
       const token = generation;
       const current = () => token === generation && box.isConnected && dialog.open && x === w;
       try {
@@ -1599,8 +1613,23 @@ function search(scope = "", resume = false) {
         const content = d.type === "body";
         const id = uid();
         const request = api(x, "search", "", { searchId: id, term: d.term, content, scope });
-        const finished = () => { if (activeSearch?.id === id) activeSearch = null; };
-        activeSearch = { id, state, done: request.then(finished, finished), cancelled: false };
+        const finished = () => {
+          clearTimeout(job.timer);
+          if (activeSearch === job) activeSearch = null;
+        };
+        const job = { id, state, done: request.then(finished, finished), cancelled: false, timer: undefined };
+        activeSearch = job;
+        if (x.host) {
+          const start = performance.now();
+          const host = x.host.length > 24 ? x.host.slice(0, 21) + "…" : x.host;
+          const progress = () => {
+            if (activeSearch !== job || job.cancelled || !current()) return;
+            const seconds = Math.round((performance.now() - start) / 1000);
+            state.textContent = "正在搜索 " + host + " · 已等待 " + seconds + " 秒";
+            job.timer = setTimeout(progress, 1000);
+          };
+          job.timer = setTimeout(progress, 800);
+        }
         const r = await request;
         if (!current()) return false;
         if (r.reason === "cancelled") {
@@ -2552,10 +2581,16 @@ async function action(a, v = "") {
     big = !!mode && b.big;
     if (b.previewPath) {
       await openFile(b.previewPath, { preview: true, loaded: data });
-      if (b.view) ed.restoreViewState(b.view);
     } else if (b.file && w.tabs.includes(b.file)) {
       showFile(b.file);
-      if (b.view) ed.restoreViewState(b.view);
+    }
+    const f = w.file;
+    if (b.view && f && (f === b.file || (b.previewPath && f.path === b.previewPath))) {
+      ed.restoreViewState(b.view);
+      const unchanged = b.modelId === f.m.id
+        ? b.version === f.m.getAlternativeVersionId()
+        : !f.dirty && b.hash != null && b.hash === f.hash;
+      if (!unchanged) clearStaleSelection();
     }
     // Reading history must leave typing in the restored editor, even with a terminal below it.
     displayTool(big || !w.file);

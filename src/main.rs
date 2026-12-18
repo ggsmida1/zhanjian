@@ -82,6 +82,45 @@ struct Session {
     child: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     stop: Arc<AtomicBool>,
     serial_released: Option<std::sync::mpsc::Receiver<()>>,
+    // Let the writer and master close first, then wake a still-blocked reader.
+    reader: ReaderGuard,
+}
+struct TerminalReader {
+    thread: thread::JoinHandle<()>,
+    reading: Arc<Mutex<bool>>,
+}
+impl TerminalReader {
+    fn retry_cancel(&self) -> bool {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CancelSynchronousIo(thread: RawHandle) -> i32;
+        }
+        let reading = self.reading.lock().unwrap();
+        if !*reading || self.thread.is_finished() {
+            return false;
+        }
+        // SAFETY: the JoinHandle owns this exact thread's handle. While the
+        // flag is locked, it cannot advance from ReadFile to a channel send.
+        let ok = unsafe { CancelSynchronousIo(self.thread.as_raw_handle()) };
+        // ERROR_NOT_FOUND if the thread has announced the read but not issued it.
+        ok == 0 && std::io::Error::last_os_error().raw_os_error() == Some(1168)
+    }
+}
+struct ReaderGuard(Option<TerminalReader>);
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if let Some(reader) = self.0.take().filter(TerminalReader::retry_cancel) {
+            let _ = thread::Builder::new().spawn(move || {
+                for _ in 0..64 {
+                    thread::sleep(Duration::from_millis(1));
+                    if !reader.retry_cancel() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -131,6 +170,7 @@ fn serial_session(
         child: None,
         stop,
         serial_released: Some(rx),
+        reader: ReaderGuard(None),
     };
     (session, Box::new(reader))
 }
@@ -182,7 +222,7 @@ fn ssh_shell(dir: &str) -> String {
 fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
     let id = q["id"].as_str().ok_or("缺少会话")?.to_string();
     let stop = Arc::new(AtomicBool::new(false));
-    let mut read: Box<dyn Read + Send>;
+    let read: Box<dyn Read + Send>;
     let mut process = None;
     let session = if let Some(port) = q["port"].as_str() {
         let baud = q["baud"].as_u64().ok_or("速率无效")? as u32;
@@ -220,6 +260,7 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             master: Some(pair.master),
             child: Some(killer),
             serial_released: None,
+            reader: ReaderGuard(None),
             stop: stop.clone(),
         }
     };
@@ -249,10 +290,33 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             drop(master);
         });
     }
-    thread::spawn(move || {
+    start_reader(read, stop, ch, id, store, q["port"].is_string());
+    Ok(())
+}
+fn start_reader(
+    mut read: Box<dyn Read + Send>,
+    stop: Arc<AtomicBool>,
+    ch: Channel<String>,
+    id: String,
+    store: Store,
+    serial: bool,
+) {
+    let reading = Arc::new(Mutex::new(false));
+    let active = reading.clone();
+    let (registry, key, token) = (store.clone(), id.clone(), stop.clone());
+    let reader = thread::spawn(move || {
         let mut buf = [0; 16384];
-        while !stop.load(Ordering::Acquire) {
-            match read.read(&mut buf) {
+        loop {
+            {
+                let mut reading = active.lock().unwrap();
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                *reading = true;
+            }
+            let result = read.read(&mut buf);
+            *active.lock().unwrap() = false;
+            match result {
                 Ok(0) => break,
                 Ok(n) => {
                     if ch.send(STANDARD.encode(&buf[..n])).is_err() {
@@ -278,7 +342,18 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
         drop(ended);
         let _ = ch.send(String::new());
     });
-    Ok(())
+    if serial {
+        return;
+    }
+    // Close may race registration. Drop the unclaimed guard outside the map.
+    let mut guard = ReaderGuard(Some(TerminalReader {
+        thread: reader,
+        reading,
+    }));
+    let mut map = registry.lock().unwrap();
+    if let Some(session) = map.get_mut(&key).filter(|s| Arc::ptr_eq(&token, &s.stop)) {
+        session.reader.0 = guard.0.take();
+    }
 }
 #[tauri::command]
 async fn connect(
@@ -448,6 +523,100 @@ mod tests {
         drop(reader);
         close_session(&store, "s", Duration::ZERO).unwrap();
         assert!(store.try_lock().unwrap().is_empty());
+    }
+
+    fn fake_terminal(read: impl Read + Send + 'static, ch: Channel<String>) -> Store {
+        let store = Store::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let session = Session {
+            write: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            master: None,
+            child: None,
+            serial_released: None,
+            reader: ReaderGuard(None),
+            stop: stop.clone(),
+        };
+        store.lock().unwrap().insert("pty".into(), session);
+        start_reader(Box::new(read), stop, ch, "pty".into(), store.clone(), false);
+        store
+    }
+
+    #[test]
+    fn terminal_close_does_not_cancel_an_ipc_send() {
+        let (ipc, mut release) = std::io::pipe().unwrap();
+        let ipc = Mutex::new(ipc);
+        let (enter, ready) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                if !s.trim_matches('"').is_empty() {
+                    enter.send(()).unwrap();
+                    let _ = tx.send(ipc.lock().unwrap().read_exact(&mut [0]).is_ok());
+                }
+            }
+            Ok(())
+        });
+        let store = fake_terminal(&b"output"[..], ch);
+        let timeout = Duration::from_secs(2);
+        ready.recv_timeout(timeout).unwrap();
+        let (done, closed) = mpsc::channel();
+        thread::spawn(move || {
+            done.send(close_session(&store, "pty", Duration::ZERO))
+                .unwrap()
+        });
+        closed.recv_timeout(timeout).unwrap().unwrap();
+        release.write_all(b"x").unwrap();
+        assert_eq!(rx.recv_timeout(timeout), Ok(true));
+        assert_eq!(
+            rx.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn terminal_close_releases_reader_even_when_writer_stays_open() {
+        struct DelayedRead(std::io::PipeReader, mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Read for DelayedRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1.send(()).unwrap();
+                self.2.recv().unwrap();
+                self.0.read(buf)
+            }
+        }
+        for close_before_read in [false, true] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let (enter, ready) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let read = DelayedRead(reader, enter, wait);
+            let (tx, rx) = mpsc::channel();
+            let ch = Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                    let _ = tx.send(s.trim_matches('"').is_empty());
+                }
+                Ok(())
+            });
+            let store = fake_terminal(read, ch);
+            let timeout = Duration::from_secs(2);
+            ready.recv_timeout(timeout).unwrap();
+            if !close_before_read {
+                resume.send(()).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+            close_session(&store, "pty", Duration::ZERO).unwrap();
+            if close_before_read {
+                resume.send(()).unwrap();
+            }
+            assert_eq!(
+                rx.recv_timeout(timeout),
+                Ok(true),
+                "before={close_before_read}"
+            );
+            assert!(writer.write_all(b"x").is_err());
+            assert_eq!(
+                rx.recv_timeout(timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
     }
 
     // A headless test has no xterm.js to answer ConPTY's startup probes.

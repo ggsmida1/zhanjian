@@ -105,6 +105,7 @@ class Directory(unittest.TestCase):
         self.assertEqual(result['reason'], 'limit')
         self.assertEqual(len(result['items']), 200)
         self.assertEqual(result['items'][0], ['相机 驱动/Sensor.c', 1, ''])
+        self.assertEqual(self.query(r'.\SENSOR.C', False), result)
         self.assertEqual([row[0] for row in result['items'][1:]],
                          ['相机 驱动/' + name for name in names[:-1]])
         (folder / names[-1]).unlink()
@@ -181,19 +182,136 @@ class Directory(unittest.TestCase):
         outside = self.root / path
         outside.parent.mkdir(parents=True)
         outside.touch()
-        for term in [r'DRIVERS\相机 A\sensor.c', 'VENDOR/板 卡/' + path]:
+        for term in [r'DRIVERS\相机 A\sensor.c', './DRIVERS//./相机 A/sensor.c', 'VENDOR/板 卡/' + path]:
             with self.subTest(term=term), patch.object(os, 'scandir', wraps=os.scandir) as scans:
                 result = host.handle(dict(op='search', root=str(self.root), term=term, scope=scope))
                 self.assertEqual(result['items'][0], [scope + '/' + path, 1, ''])
                 self.assertTrue(all(Path(c.args[0]).is_relative_to(self.root / scope)
                                     for c in scans.call_args_list))
                 self.assertEqual(scans.call_count, 6)
-                if term.startswith('DRIVERS'):
+                if not term.startswith('VENDOR/'):
                     self.assertEqual(result['reason'], 'limit')
                     self.assertEqual(len(result['items']), 200)
                     self.assertEqual(result['items'][1][0], scope + '/archive/drivers/相机 A/sensor.c.000')
                 else:
                     self.assertFalse(result['partial'])
+
+    def test_scoped_path_outranks_parent_copies_without_scanning_other_branches(self):
+        scope = 'drivers/media'
+        folder = self.root / scope
+        target = folder / 'media' / 'Sensor.c'
+        target.parent.mkdir(parents=True)
+        target.touch()
+        (folder / 'archive').mkdir()
+        (target.parent / 'archive').mkdir()
+        copies = [f'sensor.c.{i:03}' for i in range(201)]
+        for name in copies:
+            (folder / name).touch()
+        params = dict(op='search', root=str(self.root), scope=scope, term=r'MEDIA\sensor.c')
+        with patch.object(os, 'scandir', wraps=os.scandir) as scans, \
+                patch.object(host, 'open', create=True) as opened:
+            result = host.handle(params)
+        self.assertEqual(result['reason'], 'limit')
+        self.assertEqual([r[0] for r in result['items']],
+                         [scope + '/media/Sensor.c'] + [scope + '/' + n for n in copies[:199]])
+        self.assertEqual([Path(c.args[0]) for c in scans.call_args_list], [folder, target.parent])
+        opened.assert_not_called()
+
+        # A slow preferred directory still shares the original search budget.
+        original = os.scandir
+        for reason in ['timeout', 'cancelled']:
+            now = 0
+            visited = []
+
+            def slow(path):
+                nonlocal now
+                visited.append(Path(path))
+                if Path(path) == target.parent:
+                    now = 11 if reason == 'timeout' else 0.030
+                return original(path)
+
+            with patch.object(os, 'scandir', slow), patch.object(host.time, 'monotonic', lambda: now):
+                result = host.handle(params, cancelled=lambda: now > 0 and reason == 'cancelled')
+            self.assertEqual(result['reason'], reason)
+            self.assertEqual(len(result['items']), 200 if reason == 'timeout' else 0)
+            self.assertEqual(visited, [folder, target.parent])
+
+    def test_scoped_path_can_also_start_with_scope_name(self):
+        for name in ['src/arch/src/sensor.c.old', 'src/src/sensor.c']:
+            p = self.root / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        params = dict(op='search', root=str(self.root), scope='src', term='src/sensor.c')
+        self.assertEqual([r[0] for r in host.handle(params)['items']],
+                         ['src/src/sensor.c', 'src/arch/src/sensor.c.old'])
+        (self.root / 'src/sensor.c').touch()
+        self.assertEqual([r[0] for r in host.handle(params)['items']],
+                         ['src/sensor.c', 'src/src/sensor.c', 'src/arch/src/sensor.c.old'])
+
+    def test_search_skips_git_pointer_files_before_opening_them(self):
+        (self.root / 'sub').mkdir()
+        hidden = ['.git', 'sub/.repo', 'sub/.GIT']
+        keep = ['.gitignore', '.repo-local', 'target', 'out']
+        for name in hidden + keep:
+            (self.root / name).write_bytes(b'gitdir: synthetic')
+        if os.name != 'nt':
+            keep.append('sub/.GIT')
+        with patch.object(host, 'open', wraps=open, create=True) as opened:
+            result = self.query('gitdir:')
+        self.assertCountEqual([r[0] for r in result['items']], keep)
+        self.assertCountEqual([Path(c.args[0]) for c in opened.call_args_list],
+                              [self.root / name for name in keep])
+        for term in ['.git', '.repo']:
+            self.assertCountEqual([r[0] for r in self.query(term, False)['items']],
+                                  [name for name in keep if term in name.lower()])
+
+    def test_pasted_relative_path_normalizes_only_filename_queries(self):
+        scope = 'vendor/板 卡'
+        target = 'drivers/相机 A/Sensor.c'
+        pasted = r'.\drivers//.\相机 A\\./sensor.c'
+        for path in [target, scope + '/' + target, scope + '/archive/' + target,
+                     scope + '/drivers/相机 A/.config', scope + '/out/' + target]:
+            p = self.root / path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(target.encode())
+        (self.root / 'literal.txt').write_bytes(pasted.encode())
+        params = dict(op='search', root=str(self.root), scope=scope)
+        for term in [pasted, '././DRIVERS///././相机 A//Sensor.c', target]:
+            with self.subTest(term=term), patch.object(os, 'scandir', wraps=os.scandir) as scans:
+                result = host.handle(dict(params, term=term))
+            self.assertEqual([r[0] for r in result['items']],
+                             [scope + '/' + target, scope + '/archive/' + target])
+            self.assertTrue(all(Path(c.args[0]).is_relative_to(self.root / scope)
+                                for c in scans.call_args_list))
+        self.assertEqual(self.query(pasted)['items'], [['literal.txt', 1, pasted]])
+        for raw, expected in [('./drivers//./', 'drivers/'),
+                              ('./drivers//相机 A/.', 'drivers/相机 A/.')]:
+            self.assertEqual(self.query(raw, False), self.query(expected, False))
+
+    def test_pasted_single_name_uses_basename_filter_and_exact_order(self):
+        for name in ['sensor.c/other.txt', 'old_sensor.c', 'src/Sensor.c', '.config']:
+            p = self.root / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        for term in ['./sensor.c', r'.\SENSOR.C', './/./sensor.c']:
+            self.assertEqual([r[0] for r in self.query(term, False)['items']],
+                             ['src/Sensor.c', 'old_sensor.c'])
+        self.assertEqual(self.query('./.config', False)['items'], [['.config', 1, '']])
+
+    def test_pasted_path_does_not_resolve_parents_or_broaden_empty_queries(self):
+        (self.root / 'src').mkdir()
+        (self.root / 'sensor.c').touch()
+        for term in ['src/../sensor.c', '../sensor.c', '/sensor.c', r'C:\sensor.c',
+                     r'\\server\share\sensor.c']:
+            with self.subTest(term=term), patch.object(os, 'scandir', wraps=os.scandir) as scans:
+                self.assertEqual(self.query(term, False)['items'], [])
+                self.assertEqual([Path(c.args[0]) for c in scans.call_args_list],
+                                 [self.root, self.root / 'src'])
+        with patch.object(os, 'scandir') as scans:
+            for term in ['./', '.\\', './/./']:
+                with self.assertRaisesRegex(ValueError, '请输入搜索内容'):
+                    self.query(term, False)
+            scans.assert_not_called()
 
     def test_relative_paths_and_content_separators(self):
         for folder in ['drivers/media', 'vendor/media', 'drivers/out', 'drivers/media/camera']:
@@ -585,6 +703,58 @@ class Directory(unittest.TestCase):
             return json.loads(p.stdout)['data']
         self.assertEqual(run()['items'], [['needle.c', 1, '']])
         self.assertEqual(run('search'), dict(items=[], partial=True, reason='cancelled', skipped=0))
+
+    def test_cancelled_search_does_not_touch_project(self):
+        q = dict(op='search', root=str(self.root), term='needle')
+        with patch.object(Path, 'is_dir') as exists, patch.object(Path, 'resolve') as resolve:
+            self.assertEqual(host.handle(q, cancelled=lambda: True),
+                             dict(items=[], partial=True, reason='cancelled', skipped=0))
+            exists.assert_not_called()
+            resolve.assert_not_called()
+
+    def test_search_budget_includes_root_checks(self):
+        q = dict(op='search', root=str(self.root), term='needle')
+        for method in ['is_dir', 'resolve']:
+            now = 0
+
+            def stall(*args):
+                nonlocal now
+                now = 11
+                return self.root if method == 'resolve' else True
+
+            with self.subTest(method=method), patch.object(Path, method, stall), \
+                    patch.object(host.time, 'monotonic', lambda: now), patch.object(os, 'scandir') as scan:
+                self.assertEqual(host.handle(q), dict(items=[], partial=True, reason='timeout', skipped=0))
+                scan.assert_not_called()
+
+    def test_slow_failed_root_lookup_observes_stop_and_never_starts_scanning(self):
+        q = dict(op='search', root=str(self.root), term='needle')
+        for method in ['is_dir', 'resolve']:
+            for reason in ['cancelled', 'timeout', 'error']:
+                now = 0
+
+                def denied(*args):
+                    nonlocal now
+                    now = 11 if reason == 'timeout' else 0.030
+                    raise PermissionError('denied')
+
+                with self.subTest(method=method, reason=reason), patch.object(Path, method, denied), \
+                        patch.object(host.time, 'monotonic', lambda: now), patch.object(os, 'scandir') as scan:
+                    if reason == 'error':
+                        with self.assertRaisesRegex(ValueError, '工程目录不存在或不可访问'):
+                            host.handle(q)
+                    else:
+                        result = host.handle(q, cancelled=lambda: reason == 'cancelled' and now > 0)
+                        self.assertEqual(result, dict(items=[], partial=True, reason=reason, skipped=0))
+                    scan.assert_not_called()
+
+    def test_search_resolves_empty_path_only_once_and_checks_nonempty_path(self):
+        q = dict(op='search', root=str(self.root), path='', term='needle')
+        with patch.object(Path, 'resolve', autospec=True, side_effect=Path.resolve) as resolve:
+            self.assertEqual(host.handle(q)['items'], [])
+            self.assertEqual(resolve.call_count, 1)
+        with self.assertRaisesRegex(ValueError, '超出当前工程'):
+            host.handle(dict(q, path='../outside'))
 
     def test_search_stream_reuses_buffered_input_and_recovers_after_errors(self):
         from concurrent.futures import ThreadPoolExecutor

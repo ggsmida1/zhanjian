@@ -146,7 +146,7 @@ function installMock() {
         if (mock.deleted === q.path) throw Error("文件不存在");
         return {
           text: mock.longFile || "// " + q.root + " " + q.path + "\nint line2;\nint line3;\n",
-          hash: "fixture",
+          hash: mock.fileHash || "fixture",
         };
       case "save":
         if (window.mock.rejectSave) {
@@ -2869,6 +2869,90 @@ test("same-name tabs show the shortest distinguishing parent and keep drafts", a
   assert.equal(await get("file","a.c").evaluate(el => el.classList.contains("on")), true);
 });
 
+test('SSH search shows elapsed time only for the running scan and clears it on retry', async t => {
+  const { p, click, hold } = await remotePages(t);
+  await click('search');
+  for (const term of ['first', 'next', 'retry']) await hold(term, {op:'search', term});
+  await p.clock.install({time: new Date('2026-01-01T00:00:00Z')});
+  await p.clock.pauseAt(new Date('2026-01-01T00:00:05Z'));
+  const state = () => p.textContent('#searchState');
+  const start = async term => {
+    await p.fill('dialog [name=term]', term);
+    await p.keyboard.press('Enter');
+  };
+  await start('first');
+  await p.clock.runFor(799);
+  assert.equal(await state(), '正在搜索…');
+  await p.clock.runFor(1);
+  assert.match(await state(), /lab-a.*已等待/);
+  await p.clock.runFor(3200);
+  assert.match(await state(), /已等待 4 秒/);
+  await start('next');
+  await p.clock.runFor(2000);
+  assert.match(await state(), /^等待上一次搜索结束/);
+  await p.evaluate(() => mock.waiting.first());
+  await p.clock.runFor(500);
+  assert.equal(await state(), '正在搜索…');
+  await p.evaluate(() => { mock.searchError = '读取失败'; mock.waiting.next(); });
+  await p.clock.runFor(1500);
+  assert.equal(await state(), '');
+  assert.match(await p.innerText('#message'), /读取失败/);
+  await p.evaluate(() => mock.searchError = '');
+  await start('retry');
+  await p.clock.runFor(2000);
+  assert.match(await state(), /已等待 2 秒/);
+  await p.evaluate(() => mock.waiting.retry());
+  await p.clock.runFor(2000);
+  assert.match(await state(), /1 个结果/);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'cancelSearch').length), 1);
+});
+
+test('SSH search button allows keyboard selection after a delayed response', async t => {
+  const { p, click, hold, waiting, release, get, current } = await remotePages(t);
+  await p.evaluate(() => mock.hits = [['a.c', 1, ''], ['b.c', 2, '']]);
+  await hold('scan', { op: 'search', host: 'lab-a' });
+  await click('search');
+  await p.fill('dialog [name=term]', '.c');
+  await p.click('dialog [type=submit]');
+  await waiting('scan');
+  await release('scan');
+  await get('result').waitFor();
+  await p.keyboard.press('ArrowDown');
+  assert.equal(await get('result', '1').getAttribute('aria-selected'), 'true');
+  await p.keyboard.press('Enter');
+  assert.equal(await current(), 'b.c');
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'search').length), 1);
+});
+
+test('SSH search button keeps Enter retry available after failure', async t => {
+  const { p, click, hold, release, waiting, get } = await remotePages(t);
+  await click('search');
+  await hold('scan', { op: 'search', host: 'lab-a' });
+  await p.fill('dialog [name=term]', 'driver');
+  await p.click('dialog [type=submit]');
+  await waiting('scan');
+  await p.evaluate(() => mock.searchError = '读取失败');
+  await release('scan');
+  assert.match(await p.innerText('#message'), /读取失败/);
+  await p.evaluate(() => mock.searchError = '');
+  await p.keyboard.press('Enter');
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'search').map(q => q.term)), ['driver', 'driver']);
+  await get('result').waitFor();
+});
+
+test('SSH search button leaves later focus on the type selector', async t => {
+  const { p, click, hold, waiting, release, get } = await remotePages(t);
+  await click('search');
+  await hold('scan', { op: 'search', host: 'lab-a' });
+  await p.fill('dialog [name=term]', 'driver');
+  await p.click('dialog [type=submit]');
+  await waiting('scan');
+  await p.focus('dialog [name=type]');
+  await release('scan');
+  await get('result').waitFor();
+  assert.equal(await p.evaluate(() => document.activeElement.name), 'type');
+});
+
 test("search keyboard keeps the query focused and opens the selected line once", async t => {
   const { open, click, p, current, get } = await app(t);
   await open();
@@ -3741,6 +3825,69 @@ test('content results use the active draft and keep stale ranges empty', async t
   assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'save').map(q => [q.path, q.text])),
     [['a.c', 'only probe left']]);
   assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').length), 1);
+});
+
+for (const route of ['local', 'recent']) test('cross-project history restores search focus and protects drafts via ' + route, async t => {
+  const {p, open, click, current, hold, waiting, release} = await app(t);
+  const state = () => p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    return [ed.getValue(), ed.getModel().getValueInRange(ed.getSelection()), ed.hasTextFocus()];
+  });
+  await open();
+  await p.keyboard.press('Control+Shift+f');
+  await p.fill('dialog [name=term]', 'line3');
+  await p.keyboard.press('Enter'); await click('result','0');
+  await open('/boardB');
+  await click('dir','src'); await click('file','src/driver.c');
+  await p.keyboard.type('B'); await p.keyboard.press('Shift+ArrowLeft');
+  const boardB = await state();
+  await hold('saveB', {op:'save', root:'/boardB'});
+  await p.keyboard.press('Control+s'); await waiting('saveB');
+  if (route === 'recent') {
+    await click('projects'); await click('recent','1');
+  } else await open('/boardA');
+  await release('saveB');
+  assert.deepEqual((await state()).slice(1), ['line3', true]);
+  await p.keyboard.insertText('replacement');
+  const draft = (await state())[0];
+  assert.match(draft, /int replacement;/);
+  await p.keyboard.press('Alt+ArrowLeft');
+  assert.deepEqual(await state(), boardB);
+  await p.keyboard.press('Alt+ArrowLeft');
+  assert.equal(await current(), 'src/driver.c');
+  assert.deepEqual(await state(), [draft, '', true]);
+  await p.keyboard.type('x');
+  assert.ok((await state())[0].includes('replacement'));
+});
+
+for (const route of ['reload', 'preview', 'draft']) test('rebuilt model protects selection on ' + route, async t => {
+  const ui = await app(t), {p, open, click} = ui;
+  const selected = () => p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    return ed.getModel().getValueInRange(ed.getSelection());
+  });
+  await open();
+  await p.evaluate(() => mock.longFile = 'probe();');
+  await previewFile(ui, 'a.c');
+  await p.keyboard.press('Shift+End');
+  async function rebuild() {
+    if (route === 'reload') return click('reload');
+    await previewFile(ui, 'b.c');
+    await click('back');
+  }
+  await rebuild();
+  assert.equal(await selected(), 'probe();');
+  if (route === 'draft') {
+    await previewFile(ui, 'b.c');
+    await click('file', 'a.c');
+    await p.keyboard.type('draft');
+    await click('back');
+  } else {
+    await p.evaluate(() => {mock.longFile = 'checked();'; mock.fileHash = 'changed';});
+    await rebuild();
+  }
+  assert.equal(await selected(), '');
+  assert.match(await p.innerText('#status'), /行 1，列 9/);
 });
 
 test('a delayed content hit cannot change the newer selected match or notice', async t => {

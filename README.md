@@ -1,4 +1,4 @@
-# Workbench 0.2.12 · Windows x64 试用版
+# Workbench 0.2.13 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
@@ -54,6 +54,14 @@
 ## 开发
 
 Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。早期讨论和当前产品规划分开保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.2.13 更新
+
+- 回到先前位置时，如果文字已改动，旧选区会收起，避免继续输入时覆盖新草稿。通过目录表单重开已有工程，焦点会回到打开的文件。
+- 文件名查询支持从终端粘贴带 ./、连续分隔符或中间 /./ 的相对路径。正文查询仍按输入的原文匹配。
+- 在目录内粘贴路径时，优先显示与工程相对路径、所选目录相对路径完全匹配的文件。即使同目录有 200 多个相似备份，也会优先检查准确路径所在的分支。文件名和正文搜索都跳过名为 .git 或 .repo 的元数据文件，仍可查找 .gitignore。
+- 点击搜索按钮后可直接按方向键选择，回车打开。SSH 搜索等待约 0.8 秒后显示主机和已等待秒数，Esc 关闭并请求取消。等待时间包含连接等开销。执行端的 10 秒搜索预算从检查工程目录前开始，系统调用阻塞时仍可能超时返回。
+- 主动断开终端时，尝试唤醒仍在等待读取的 Windows 终端线程。命令行自然退出时保留末尾输出。
 
 ## 0.2.12 更新
 
