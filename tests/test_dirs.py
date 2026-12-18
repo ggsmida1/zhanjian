@@ -132,6 +132,53 @@ class Directory(unittest.TestCase):
             with self.subTest(scope=forbidden), self.assertRaises(ValueError):
                 host.handle(dict(params, scope=forbidden, term='sensor'))
 
+    def test_scope_stops_before_next_lookup_or_resolution(self):
+        scope = 'src/驱动'
+        (self.root / scope).mkdir(parents=True)
+        original = Path.lstat
+        for reason in ('cancelled', 'timeout'):
+            for stop_after in (0, 1, 2):
+                if stop_after == 0 and reason == 'timeout':
+                    continue
+                calls = []
+
+                def lookup(path):
+                    calls.append(path.name)
+                    return original(path)
+
+                def clock():
+                    if len(calls) < stop_after:
+                        return 0
+                    return 0.030 if reason == 'cancelled' else 11
+
+                with self.subTest(reason=reason, stop_after=stop_after), \
+                        patch.object(Path, 'lstat', lookup), patch.object(host, 'child') as resolve, \
+                        patch.object(host.os, 'scandir') as scan, patch.object(host.time, 'monotonic', clock):
+                    result = host.search(self.root, dict(term='needle', scope=scope),
+                                         cancelled=lambda: reason == 'cancelled' and len(calls) >= stop_after)
+                    self.assertEqual(result, dict(items=[], partial=True, reason=reason, skipped=0))
+                    self.assertEqual(calls, scope.split('/')[:stop_after])
+                    resolve.assert_not_called()
+                    scan.assert_not_called()
+
+    def test_scope_distinguishes_slow_denial_from_interruption(self):
+        def denied(path):
+            nonlocal now
+            now = delay
+            raise PermissionError('unavailable')
+
+        for delay, reason in [(0, ''), (0.030, 'cancelled'), (11, 'timeout')]:
+            now = 0
+            with self.subTest(reason=reason), patch.object(Path, 'lstat', denied), \
+                    patch.object(host.time, 'monotonic', lambda: now):
+                params = dict(term='needle', scope='src/sub')
+                if not reason:
+                    with self.assertRaisesRegex(ValueError, '搜索目录不存在或不可访问'):
+                        host.search(self.root, params)
+                else:
+                    result = host.search(self.root, params, cancelled=lambda: reason == 'cancelled' and now > 0)
+                    self.assertEqual(result, dict(items=[], partial=True, reason=reason, skipped=0))
+
     def test_preview_for_long_line(self):
         p = self.root / 'test.c'
         p.write_text('first\n'+'x'*600+'needle'+'y'*600, encoding='utf8')

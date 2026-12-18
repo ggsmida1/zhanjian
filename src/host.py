@@ -271,6 +271,10 @@ def search(root, q, cancelled=None):
     if not isinstance(scope, str):
         raise ValueError('搜索范围必须是工程内目录')
     if scope:
+        # A scoped search can stall before scandir, even on its first lookup.
+        reason = stop_reason()
+        if reason:
+            return finish(reason)
         for part in scope.split('/'):
             if (part in ('', '.', '..') or os.path.normcase(part) in SKIP or '\\' in part or
                     (os.name == 'nt' and (':' in part or part.rstrip(' .') != part))):
@@ -279,7 +283,13 @@ def search(root, q, cancelled=None):
             try:
                 info = folder.lstat()
             except OSError as exc:
+                reason = stop_reason()
+                if reason:
+                    return finish(reason)
                 raise ValueError('搜索目录不存在或不可访问') from exc
+            reason = stop_reason()
+            if reason:
+                return finish(reason)
             if not stat.S_ISDIR(info.st_mode) or (os.name == 'nt' and
                     info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                 raise ValueError('请在普通目录搜索，链接或文件不支持')

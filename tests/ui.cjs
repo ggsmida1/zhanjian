@@ -1,5 +1,5 @@
 // Run npm run ui first. Requires playwright-core on NODE_PATH and a local Chrome.
-// Only the compiled UI is loaded. All host calls are simulated in memory.
+// Only the compiled UI is loaded. Tauri calls are simulated. Search position fixtures use the local Python host.
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 const path = require("node:path");
@@ -965,6 +965,89 @@ async function largeTree(t) {
   await ui.get("moreFiles").waitFor();
   return ui;
 }
+test("tree branch expansion and collapse preserve sibling rows and the focused button", async t => {
+  const {p, get, hold, waiting, release} = await largeTree(t);
+  await hold("child", {op: "ls", path: "src/sub"});
+  const folder = get("dir", "src/sub");
+  await folder.evaluate(el => {
+    mock.folder = el;
+    mock.peer = document.querySelector('[data-value="src/99.c"]');
+  });
+  await folder.press("Enter");
+  await waiting("child");
+  assert.equal(await folder.getAttribute("aria-busy"), "true");
+  await release("child");
+  await get("file", "src/sub/driver.c").waitFor();
+  await p.keyboard.press("Enter");
+  assert.equal(await folder.getAttribute("aria-expanded"), "false");
+  assert.ok(await p.evaluate(() => mock.folder === document.activeElement && mock.peer.isConnected));
+});
+
+test("tree local page moves keyboard focus to the new rows through the final page", async t => {
+  const {p, get} = await largeTree(t);
+  const focused = () => p.evaluate(() => document.activeElement.dataset.value);
+  await get("moreFiles").press("Enter");
+  const first = await focused();
+  await get("moreFiles").press("Enter");
+  assert.deepEqual([first, await focused()], ["src/249.c", "src/499.c"]);
+});
+
+test("SSH tree appending a page keeps earlier rows and panel keyboard focus", async t => {
+  const {p, click, get, hold, waiting, release} = await remotePages(t);
+  await click("dir", "board");
+  await get("file", "board/a-0.c").evaluate(el => mock.peer = el);
+  await hold("next", {op: "ls", offset: 250});
+  await click("moreFiles");
+  await waiting("next");
+  await get("refresh").focus();
+  await release("next");
+  await get("file", "board/a-499.c").waitFor();
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.action), "refresh");
+  assert.ok(await p.evaluate(() => mock.peer.isConnected));
+});
+
+test("tree selection preserves rows, scroll and editor focus across opens and previews", async t => {
+  const ui = await largeTree(t), {p, get, click, current} = ui;
+  await click("moreFiles");
+  const top = await get("file", "src/356.c").evaluate(row => {
+    row.scrollIntoView({block: "center"});
+    mock.row = row;
+    return row.closest("#list").scrollTop;
+  });
+  assert.ok(top > 0);
+  await click("file", "src/356.c");
+  await previewFile(ui, "src/357.c");
+  await previewFile(ui, "src/358.c");
+  await click("file", "src/358.c");
+  assert.equal(await current(), "src/358.c");
+  assert.equal(await p.locator("#list .row.on").getAttribute("data-value"), "src/358.c");
+  assert.equal(await p.locator("#list").evaluate(el => el.scrollTop), top);
+  assert.ok(await p.evaluate(() => !!document.activeElement.closest(".monaco-editor")));
+  assert.ok(await get("file", "src/356.c").evaluate(row => row === mock.row));
+});
+
+test("tree selection follows tabs, close and reopening a collapsed folder", async t => {
+  const {p, open, click, get} = await app(t);
+  const selected = () => p.locator("#list .row.on").evaluateAll(rows => rows.map(row => row.dataset.value));
+  await open();
+  await click("dir", "src");
+  await click("file", "src/driver.c");
+  await click("file", "a.c");
+  await click("tab", "0");
+  assert.deepEqual(await selected(), ["src/driver.c"]);
+  await click("dir", "src");
+  await click("tab", "1");
+  await click("tab", "0");
+  assert.deepEqual(await selected(), []);
+  await click("dir", "src");
+  await get("file", "src/driver.c").waitFor();
+  assert.deepEqual(await selected(), ["src/driver.c"]);
+  await click("untab", "0");
+  assert.deepEqual(await selected(), ["a.c"]);
+  await click("untab", "0");
+  assert.deepEqual(await selected(), []);
+});
+
 test("busy panel repeated tree refresh during child load reuses the whole pass", async (t) => {
   const { p, click, hold, waiting, release } = await largeTree(t);
   await hold("child", { op: "ls", path: "src" });
@@ -1720,6 +1803,138 @@ for (const next of ["project", "edit", "search", "terminal"]) {
     if (next === "search") assert.equal(await p.isVisible("dialog [name=term]"), true);
   });
 }
+test('late terminal close preserves the keyboard target when surviving tabs change index', async t => {
+  const {p, click, open, get, release, waiting} = await app(t);
+  await p.setViewportSize({width:860, height:560});
+  await open('/workspace/board');
+  for (let i = 0; i < 3; i++) {
+    await click(i ? 'newShell' : 'shell');
+    await release('connect');
+  }
+  await click('session', '0');
+  await p.evaluate(() => mock.holdClose = true);
+  await click('endShell');
+  await p.locator('dialog [type=submit]').click();
+  await waiting('close');
+  await p.keyboard.press('Escape');
+  await click('session', '2');
+  await get('session', '1').focus();
+  await release('close');
+  assert.equal(await get('session','0').evaluate(el => document.activeElement === el), true);
+  await p.keyboard.press('Enter');
+  await p.keyboard.type('x');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.connections[1].id),'x']]);
+});
+
+test('repeated terminal retries replace only empty failures for the same project and cwd', async t => {
+  const {p, click, open, get, release, waiting} = await app(t);
+  await open('/a/board');
+  await click('shell');
+  await release('connect');
+  await p.evaluate(() => mock.failConnect = true);
+  await click('newShell');
+  await waiting('connect');
+  await p.evaluate(() => mock.channels.at(-1).onmessage(btoa('diagnostic')));
+  await release('connect');
+  await click('newShell');
+  await release('connect');
+  await get('dir','src').hover();
+  await click('shellIn','src');
+  await release('connect');
+  await open('/b/board');
+  await click('shell');
+  await release('connect');
+  for (let i = 0; i < 3; i++) {
+    await click('shell');
+    await release('connect');
+    assert.equal(await p.locator('#terms > div').count(), 5);
+  }
+  await p.evaluate(() => mock.failConnect = false);
+  await click('shell');
+  await release('connect');
+  await p.evaluate(() => mock.channels[4].onmessage(''));
+  assert.equal(await p.locator('.xterm').count(), 5);
+  assert.match(await get('session','2').getAttribute('title'), /连接失败.*\/a\/board/);
+  assert.match(await get('session','3').getAttribute('title'), /连接失败.*src/);
+  await p.keyboard.type('b');
+  await click('back');
+  await get('dir','src').hover();
+  await click('shellIn','src');
+  await release('connect');
+  await p.keyboard.type('s');
+  await click('newShell');
+  await release('connect');
+  await p.keyboard.type('a');
+  assert.equal(await p.locator('.xterm').count(), 5);
+  await click('session','1');
+  assert.match(await p.innerText('#terms > div:visible'), /diagnostic/);
+  await click('session','0');
+  await p.keyboard.type('x');
+  const ids = await p.evaluate(() => mock.connections.map(q => q.id));
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[ids[8],'b'],[ids[9],'s'],[ids[10],'a'],[ids[0],'x']]);
+});
+
+test('terminal tab keeps its keyboard target across a late file preview', async t => {
+  const ui = await app(t), {p, open, click, get, hold, waiting, release, current} = ui;
+  await open();
+  await click('file','a.c');
+  await click('shell'); await release('connect');
+  await click('newShell'); await release('connect');
+  await hold('late', {op:'read',path:'b.c'});
+  await previewFile(ui,'b.c'); await waiting('late');
+  const tab = get('session','0');
+  await tab.focus();
+  await release('late');
+  assert.equal(await current(), 'a.c');
+  assert.ok(await tab.evaluate(el => el === document.activeElement));
+  await p.keyboard.press('Enter');
+  await p.keyboard.type('x');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.connections[0].id),'x']]);
+});
+
+for (const input of ['key','paste','composition','pointer','reply','insert']) {
+  test('terminal during a slow search preview receives ' + input, async t => {
+    const {p, open, click, get, hold, waiting, release, current} = await app(t);
+    await open();
+    await click('file','a.c');
+    await click('shell'); await release('connect');
+    await p.evaluate(()=>mock.hits=[['b.c',2,'']]);
+    // Open search without moving focus away from the terminal first.
+    await get('search').evaluate(button => button.click());
+    const field = p.locator('dialog [name=term]');
+    await field.fill('b.c'); await field.press('Enter'); await get('result','0').waitFor();
+    await hold('late', {op:'read',path:'b.c'});
+    await field.press('Control+Enter'); await waiting('late');
+    assert.ok(await p.evaluate(()=>!!document.activeElement.closest('.xterm')));
+    if (input === 'key') await p.keyboard.type('x');
+    if (input === 'insert') await p.keyboard.insertText('x');
+    if (input === 'paste') await p.evaluate(() => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain','hello');
+      document.activeElement.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true}));
+    });
+    if (input === 'composition') await p.locator('.xterm-helper-textarea').dispatchEvent('compositionstart');
+    if (input === 'pointer') await p.locator('.xterm-screen').click();
+    if (input === 'reply') {
+      await p.evaluate(()=>mock.channels[0].onmessage(btoa('\x1b[6n')));
+      await p.waitForFunction(()=>mock.keys?.length);
+    }
+    await release('late');
+    if (input === 'reply') {
+      assert.equal(await current(), 'b.c');
+      return;
+    }
+    if (input !== 'composition') await p.keyboard.type('y');
+    assert.equal(await p.locator('.dirtyMark').count(), 0);
+    assert.equal(await current(), 'a.c');
+    assert.ok(await p.evaluate(()=>!!document.activeElement.closest('.xterm')));
+    if (input === 'composition') return;
+    const id = await p.evaluate(()=>mock.connections[0].id);
+    const expected = input==='pointer'?[]:[[id,input==='paste'?'hello':'x']];
+    assert.deepEqual(await p.evaluate(() => mock.keys), [...expected,[id,'y']]);
+  });
+}
+
 test('closing terminals releases window resize listeners and keeps live sessions responsive', async t => {
   const {p, open, click, release} = await app(t);
   await open();
@@ -2914,6 +3129,88 @@ test('search distinguishes a hovered row from the keyboard selection in both the
   }
 });
 
+test('host search positions match Monaco ranges',async t=>{
+  const searchPositions = JSON.parse(require('node:child_process').execFileSync('python', [path.join(__dirname, 'search_positions.py')], {encoding:'utf8'}));
+  const ui=await app(t), {open,click,p}=ui;
+  await open();
+  const wrong=[];
+  for (const {id,term,text,reply,expected} of searchPositions) {
+    await p.evaluate(({text,reply})=>{mock.longFile=text;mock.searchReply=reply},{text,reply});
+    await click('search');await p.selectOption('dialog select','body');await p.fill('dialog [name=term]',term);
+    await p.locator('dialog [type=submit]').click();await click('result');
+    for(const [i,target] of expected.entries()) {
+      if(i>0)await p.keyboard.press('F4');
+      await p.waitForFunction(()=>monaco.editor.getEditors()[0].getModel()!==null);
+      const got=await p.evaluate(({line,column,endColumn})=>{
+        const ed=monaco.editor.getEditors()[0], m=ed.getModel(), s=ed.getSelection();
+        return {line:s.startLineNumber, column:s.startColumn, endColumn:s.endColumn, selected:m.getValueInRange(s),
+          oracle:m.getValueInRange({startLineNumber:line,endLineNumber:line,startColumn:column,endColumn})};
+      },target);
+      assert.equal(got.oracle,target.selected,id);
+      delete got.oracle;
+      if(got.line!==target.line || got.column!==target.column || got.endColumn!==target.endColumn ||
+          got.selected!==target.selected)wrong.push({id,got,target});
+    }
+  }
+  assert.deepEqual(wrong,[]);
+});
+
+test('content results use the active draft and keep stale ranges empty', async t => {
+  const {p, open, click, get, current} = await app(t);
+  const selected = () => p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    return ed.getModel().getValueInRange(ed.getSelection());
+  });
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = 'void prep();\n  int PROBE;\nint probe();';
+    mock.hits = [['a.c', 2, 'int PROBE;'], ['a.c', 3, 'int probe();']];
+  });
+  await p.keyboard.press('Control+Shift+f');
+  await p.fill('dialog [name=term]', 'probe');
+  await p.keyboard.press('Enter'); await get('result', '0').waitFor();
+  await p.keyboard.press('Control+Enter'); await get('pinTab').waitFor();
+  assert.equal(await selected(), 'PROBE');
+  await p.keyboard.insertText('draft');
+  await p.locator('.dirtyMark').waitFor();
+  await p.keyboard.press('F4');
+  assert.equal(await selected(), 'probe');
+  await p.keyboard.press('Shift+F4');
+  assert.equal(await selected(), '');
+  assert.match(await p.innerText('#toast'), /该行已找不到关键词/);
+  await p.keyboard.insertText('  /* Probe */');
+  await p.keyboard.press('Control+Shift+f'); await get('result', '0').waitFor();
+  await p.keyboard.press('Enter');
+  assert.equal(await selected(), 'Probe');
+  assert.match(await p.innerText('#status'), /行 2，列 6　/);
+  await p.keyboard.press('Control+a'); await p.keyboard.insertText('only probe left');
+  await p.keyboard.press('F4');
+  assert.equal(await current(), 'a.c'); assert.equal(await selected(), '');
+  assert.match(await p.innerText('#toast'), /该行已找不到关键词/);
+  await click('save');
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'save').map(q => [q.path, q.text])),
+    [['a.c', 'only probe left']]);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').length), 1);
+});
+
+test('a delayed content hit cannot change the newer selected match or notice', async t => {
+  const {p, open, click, hold, waiting, release, current} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = 'int PROBE;\nint probe;';
+    mock.hits = [['a.c', 1, 'int PROBE;'], ['b.c', 4, 'int probe;'], ['c.c', 2, 'int probe;']];
+  });
+  await p.keyboard.press('Control+Shift+f'); await p.fill('dialog [name=term]', 'probe');
+  await p.keyboard.press('Enter'); await click('result', '0');
+  await hold('late', {op:'read', path:'b.c'}); await p.keyboard.press('F4'); await waiting('late');
+  await p.keyboard.press('F4'); await release('late');
+  assert.equal(await current(), 'c.c'); assert.match(await p.innerText('#toast'), /3 \/ 3/);
+  assert.equal(await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    return ed.getModel().getValueInRange(ed.getSelection());
+  }), 'probe');
+});
+
 test('result stepping opens previews without rescanning, retains edits and uses selection across return', async t => {
   const ui = await app(t), {p,open,current,get,click} = ui;
   await open(); await searchFor(ui, [['a.c',1,''],['a.c',3,''],['b.c',2,''],['c.c',1,'']]);
@@ -2957,4 +3254,38 @@ test('result stepping leaves the terminal, serial fields, dialogs and IME alone'
   await click('tab','0');await p.evaluate(()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'F4',isComposing:true,bubbles:true})));
   await p.keyboard.press('Control+F4');assert.equal(await current(),'a.c');
   assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='read'&&q.path==='b.c').length),0);
+});
+
+test('zoomed favorite directory opens and focuses the directory', async t => {
+  const ui=await app(t),{p,open,click,get,release}=ui;
+  await open();await click('file','a.c');
+  await get('dir','src').click({button:'right'}); await click('starFolder','src');
+  await click('shell');await release('connect');await click('zoom');
+  await get('newShell').focus(); await p.keyboard.press('Control+Shift+o');await click('goFavorite','src');
+  await get('file','src/driver.c').waitFor();
+  assert.ok(await get('dir','src').evaluate(el=>el===document.activeElement));
+});
+test('Ctrl+Shift+S from terminal cannot save a dirty source model', async t => {
+  const {p,open,click,release}=await app(t);
+  await open();await click('file','a.c');await p.keyboard.type('dirty');
+  await click('shell');await release('connect');
+  await p.keyboard.press('Control+Shift+s');
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='save').length),0);
+});
+test('Ctrl+Shift+O from terminal cannot open the project picker', async t => {
+  const {p,open,click,release}=await app(t);
+  await open();await click('file','a.c');await click('shell');await release('connect');
+  await p.keyboard.press('Control+Shift+o');
+  assert.equal(await p.locator('dialog').isVisible(),false);
+});
+
+test('modified shortcut chords cannot silently save a draft', async t => {
+  const {p,open,click} = await app(t);
+  await open(); await click('file','a.c'); await p.keyboard.type('dirty');
+  for (const chord of ['Control+Shift+s','Control+Alt+s','Control+Alt+Shift+s']) {
+    await p.keyboard.press(chord);
+    assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'save').length), 0, chord);
+  }
+  await p.keyboard.press('Control+s');
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'save').length), 1);
 });

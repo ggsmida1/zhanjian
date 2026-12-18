@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.7") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.8") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -308,8 +308,16 @@ function footer() {
 ed.onDidChangeCursorPosition(footer);
 // A new input target wins over pending reads, previews and navigation.
 $("bottom").addEventListener("focusin", (event) => {
-  if (event.target.closest("#terms, #send, #filter")) tabSeq++;
+  if (mode === "shell" || event.target.closest("#send, #filter")) tabSeq++;
 });
+// A search dialog can restore terminal focus before its preview starts.
+// Only user activity supersedes that preview, not automatic PTY replies.
+for (const type of ["keydown", "input", "paste", "compositionstart", "pointerdown"]) {
+  $("terms").addEventListener(type, e => {
+    if (type === "keydown" && ["Shift", "Control", "Alt", "Meta"].includes(e.key)) return;
+    tabSeq++;
+  }, true);
+}
 ed.onDidChangeModelContent(() => { tabSeq++; });
 // An explicit selection, even without edits, establishes the next typing target.
 ed.onDidChangeCursorSelection(e => { if (e.source === "keyboard") tabSeq++; });
@@ -357,10 +365,11 @@ function tabs() {
     .querySelector(".tab.on")
     ?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
-function showFile(f, line = 0, column = 1) {
+function showFile(f, line = 0, column = 1, result = null) {
   tabSeq++;
   if (w.file && ed.getModel() === w.file.m) w.file.view = ed.saveViewState();
   w.file = f;
+  syncTreeSelection();
   tabs();
   hide("welcome", !!f);
   hide("editor", !f);
@@ -389,8 +398,19 @@ function showFile(f, line = 0, column = 1) {
   ed.layout();
   if (f.view) ed.restoreViewState(f.view);
   if (line) {
-    ed.setPosition({ lineNumber: line, column });
-    ed.revealLineInCenter(line);
+    // The snippet may be trimmed, truncated or older than this draft.
+    const hit = result?.term && line <= f.m.getLineCount()
+      ? matchOffsets(f.m.getLineContent(line), result.term) : null;
+    if (hit) {
+      const selection = new monaco.Selection(line, hit.right + 1, line, hit.left + 1);
+      ed.setSelection(selection);
+      ed.revealRangeInCenter(selection);
+    } else {
+      ed.setPosition({ lineNumber: line, column });
+      ed.revealLineInCenter(ed.getPosition().lineNumber);
+    }
+    if (result?.term && !hit) notify("该行已找不到关键词，请重新搜索");
+    else if (result?.notice) notify(result.notice);
   }
   ed.focus();
   footer();
@@ -440,7 +460,6 @@ function switchTo(x, save = true) {
   displayTool();
   head();
   showFile(w.file);
-  panel();
 }
 let opening = 0;
 async function enter(target, stale = () => false) {
@@ -688,7 +707,7 @@ function readPreview(x, path, seq, queuedAt = performance.now()) {
   return job.promise;
 }
 async function openFile(path, {
-  line = 0, column = 1, force = false, track = false, preview = false, loaded = null,
+  line = 0, column = 1, force = false, track = false, preview = false, loaded = null, result = null,
 } = {}) {
   const x = w,
     seq = ++tabSeq;
@@ -779,8 +798,7 @@ async function openFile(path, {
     big = false;
     displayTool();
   }
-  showFile(f, line, column);
-  if (side === "tree") panel();
+  showFile(f, line, column, result);
   return true;
 }
 async function save() {
@@ -847,7 +865,6 @@ function closeTab(i, discard = false) {
   w.tabs.splice(i, 1);
   if (w.file === f) {
     showFile(w.tabs[i] || w.tabs.at(-1));
-    if (side === "tree") panel();
   }
   f.m.dispose();
   tabs();
@@ -951,7 +968,16 @@ $("list").addEventListener("contextmenu", e => {
   row.focus({preventScroll:true});
   folderMenu(row);
 });
-function tree(folder = "", depth = 0) {
+function treeBranch(path, depth) {
+  const loading = w.pending.has(path) && w.pages.get(path)?.loading == null;
+  const warning = w.errors.has(path) ? btn("retryDirectory",
+    w.dirs.has(path) ? "读取失败，显示缓存 · 重试" : "读取失败 · 重试",
+    "RefreshCw", "bad row", w.errors.get(path), path) : "";
+  return (loading ? cap("正在读取…") : "") + warning +
+    (w.dirs.get(path)?.length === 0 && !w.pending.has(path) ? cap("空目录") : "") +
+    tree(path, depth);
+}
+function tree(folder = "", depth = 0, start = 0) {
   const entries = w.dirs.get(folder) || [];
   const page = w.pages.get(folder);
   const limit = page ? entries.length : w.visible.get(folder) || directoryPage;
@@ -964,15 +990,16 @@ function tree(folder = "", depth = 0) {
       previous ? "ChevronUp" : "ChevronDown", "row", label,
       middle ? JSON.stringify([folder, start]) : folder);
   };
-  const rows = entries.slice(0, limit)
-    .map(([n, d], index) => {
+  const rows = entries.slice(start, limit)
+    .map(([n, d], i) => {
+      const index = start + i;
       let path = join(folder, n),
         opened = w.expanded.has(path);
       return (
         (page?.gaps.has(index) ? gap(...page.gaps.get(index), !index) : "") +
         '<div class=folderRow>' +
         '<button type=button class="row ' +
-        (path === w.file?.path ? "on" : "") +
+        (!d && path === w.file?.path ? "on" : "") +
         '" data-action="' +
         (d ? "dir" : "file") +
         '" data-value="' +
@@ -997,23 +1024,7 @@ function tree(folder = "", depth = 0) {
         "</span></button>" +
         (d ? folderActions(path)
         : btn("previewFile", "", "Eye", "findIn", "预览 · " + path, path)) + "</div>" +
-        (d && opened
-          ? (w.pending.has(path) && w.pages.get(path)?.loading == null ? cap("正在读取…") : "") +
-            (w.errors.has(path)
-              ? btn(
-                  "retryDirectory",
-                  w.dirs.has(path) ? "读取失败，显示缓存 · 重试" : "读取失败 · 重试",
-                  "RefreshCw",
-                  "bad row",
-                  w.errors.get(path),
-                  path,
-                )
-              : "") +
-            (w.dirs.get(path)?.length === 0 && !w.pending.has(path)
-              ? cap("空目录")
-              : "") +
-            tree(path, depth + 1)
-          : "")
+        (d ? '<div class="treeChildren">' + (opened ? treeBranch(path, depth + 1) : "") + "</div>" : "")
       );
     })
     .join("");
@@ -1025,6 +1036,16 @@ function tree(folder = "", depth = 0) {
 let displayedPanel = null;
 function rowSelector(action, value) {
   return '[data-action="' + action + '"][data-value="' + CSS.escape(value) + '"]';
+}
+// Opening, previewing or switching files only changes selection. Keep the
+// mounted rows and scroll position even when the active path is collapsed.
+function syncTreeSelection() {
+  if (side !== "tree" || displayedPanel !== w.positions?.tree) return;
+  const list = $("list"), path = w.file?.path;
+  const current = list.querySelector(".row.on");
+  if (current?.dataset.value === path) return;
+  current?.classList.remove("on");
+  if (path) list.querySelector(rowSelector("file", path))?.classList.add("on");
 }
 // During a page request the user can scroll or leave this tree. Save a row
 // from the last visible frame, including its offset inside the viewport.
@@ -1047,7 +1068,37 @@ function pageAnchor(list, position) {
     return { selector: rowSelector(row.dataset.action, row.dataset.value), y: rect.top - view.top };
   }
 }
-function panel(pageFocus = null) {
+// Directory reads need not replace a sibling's rows or the panel toolbar.
+// In a contiguous append only the tail button changes, including while busy.
+function updateBranch(list, {path, append}) {
+  const button = path && list.querySelector(rowSelector("dir", path));
+  if (path && !button) return;
+  const depth = path ? path.split("/").length : 0;
+  if (button) {
+    const expanded = w.expanded.has(path);
+    button.setAttribute("aria-busy", String(w.pending.has(path)));
+    if (button.getAttribute("aria-expanded") !== String(expanded)) {
+      button.setAttribute("aria-expanded", String(expanded));
+      button.querySelector("svg").outerHTML = ICONS[expanded ? "ChevronDown" : "ChevronRight"];
+      button.querySelector("svg:nth-child(2)").outerHTML = ICONS[expanded ? "FolderOpen" : "Folder"];
+    }
+  }
+  const children = button ? button.parentElement.nextElementSibling : list;
+  if (button && !w.expanded.has(path)) {
+    children.replaceChildren();
+    return;
+  }
+  if (append != null) {
+    const tail = children.querySelector(rowSelector("moreFiles", path));
+    if (tail) {
+      tail.outerHTML = tree(path, depth, append);
+      return;
+    }
+  }
+  if (button) children.innerHTML = treeBranch(path, depth);
+  else return false;
+}
+function panel(pageFocus = null, change = null) {
   const list = $("list"), previous = displayedPanel;
   let focused;
   if (previous && list.clientHeight) {
@@ -1063,7 +1114,9 @@ function panel(pageFocus = null) {
   if (w) w.side = side;
   document.querySelector("aside").hidden = !w || !side || big;
   if (!w || !side) return;
-  html(
+  w.positions ??= {};
+  displayedPanel = w.positions[side] ??= { top: 0 };
+  if (previous !== displayedPanel) html(
     "panel",
     btn("tree", "文件", "Folder", side === "tree" ? "on" : "") +
       btn("git", "Git", "GitBranch", side === "git" ? "on" : "") +
@@ -1071,13 +1124,12 @@ function panel(pageFocus = null) {
       btn("refresh", "", "RefreshCw", "", "刷新") +
       btn("toggle", "", "X", "", "收起"),
   );
-  w.positions ??= {};
-  displayedPanel = w.positions[side] ??= { top: 0 };
   const top = displayedPanel.top;
   const warning = w.pending.has("") && w.pages.get("")?.loading == null ? cap("正在读取…") : w.errors.has("")
     ? btn("retryDirectory", "根目录刷新失败，显示缓存 · 重试", "RefreshCw", "bad row", w.errors.get(""), "")
     : "";
-  html("list", side === "tree" ? '<div class="line treeHeading">' + cap(project(w)) + fill +
+  if (!change || previous !== displayedPanel || updateBranch(list, change) === false)
+    html("list", side === "tree" ? '<div class="line treeHeading">' + cap(project(w)) + fill +
     btn("favorites", "", "Star", "", "常用路径 Ctrl+Shift+O") + '</div>' + warning + tree() : gitView());
   list.scrollTop = top;
   const anchor = displayedPanel.anchor;
@@ -1174,13 +1226,14 @@ async function directory(path, force = false, x = w, options = {}, pager = null)
   if (!force && x.expanded.has(path)) {
     x.expanded.delete(path);
     cancelExpansions(x, path);
-    panel();
+    panel(null, {path});
     return;
   }
   if (!force) x.expanded.add(path);
   let pageFocus;
+  let append = pager?.action === "moreFiles" && !x.errors.has(path) ? x.dirs.get(path).length : null;
   const redraw = () => {
-    if (w === x && side === "tree") panel(pageFocus);
+    if (w === x && side === "tree") panel(pageFocus, {path, append});
   };
   if (x.pending.has(path)) {
     redraw();
@@ -1200,6 +1253,7 @@ async function directory(path, force = false, x = w, options = {}, pager = null)
   const pending = (x.host && !force && !options.anchor ? queueExpansion(x, path, read) : read())
     .then((data) => {
       if (x.pending.get(path) !== pending) return;
+      if (append != null && (data.offset !== options.offset || data.revision !== options.revision)) append = null;
       cacheDirectory(x, path, data);
       if (pager && data.items.length) {
         const [name, dir] = data.items.at(pager.action === "previousFiles" ? -1 : 0);
@@ -1209,6 +1263,7 @@ async function directory(path, force = false, x = w, options = {}, pager = null)
     })
     .catch((e) => {
       if (x.pending.get(path) !== pending) return;
+      append = null;
       x.errors.set(path, String(e));
       if (w === x) notify(e);
     })
@@ -1265,7 +1320,7 @@ async function revealPath(path, folder = false, fromFavorites = false) {
   side = "tree";
   if (big) {
     big = false;
-    displayTool();
+    displayTool(false);
   } else panel();
   head();
   if (!folder) ed.focus();
@@ -1310,12 +1365,12 @@ function cancelActiveSearch() {
 dialog.addEventListener("close", () => {
   if (!dialog.open) cancelActiveSearch();
 });
-function previewMatch(text, term) {
+function matchOffsets(text, term) {
   const folded = text.toLowerCase(), query = term.toLowerCase();
   const at = folded.indexOf(query);
-  if (at < 0) return esc(text);
+  if (at < 0) return null;
   let left = at, right = at + query.length;
-  // Map both edges back to the original snippet when folding expands a letter.
+  // Map both edges back to the original UTF-16 offsets when folding expands a letter.
   if (folded.length !== text.length) {
     let offset = 0, index = 0;
     for (const c of text) {
@@ -1326,9 +1381,22 @@ function previewMatch(text, term) {
       offset = next;
     }
   }
+  return { left, right };
+}
+function previewMatch(text, term) {
+  const hit = matchOffsets(text, term);
+  if (!hit) return esc(text);
+  const { left, right } = hit;
   const prefix = Array.from(text.slice(0, left));
   const before = prefix.length <= 24 ? prefix.join("") : "…" + prefix.slice(-12).join("");
   return esc(before) + "<mark>" + esc(text.slice(left, right)) + "</mark>" + esc(text.slice(right));
+}
+function openResult(snapshot, index, preview, notice = "") {
+  // Advance before I/O so a missing file can be passed with one more keystroke.
+  snapshot.selected = index;
+  const [path, line] = snapshot.response.items[index];
+  const result = { term: snapshot.content ? snapshot.term : "", notice };
+  return openFile(path, { line, track: true, preview, result });
 }
 async function stepResult(delta) {
   const snapshot = w?.lastSearch;
@@ -1339,12 +1407,7 @@ async function stepResult(delta) {
     notify(index < 0 ? "已到首个搜索结果" : "已到最后一个搜索结果");
     return;
   }
-  // Advance before I/O so a missing file can be passed with one more keystroke.
-  snapshot.selected = index;
-  const [path, line] = items[index];
-  const opened = await openFile(path, { line, track: true, preview: true });
-  if (opened && snapshot === w?.lastSearch && index === snapshot.selected)
-    notify("上次搜索 · " + (index + 1) + " / " + items.length);
+  return openResult(snapshot, index, true, "上次搜索 · " + (index + 1) + " / " + items.length);
 }
 function search(scope = "", resume = false) {
   const x = w;
@@ -1946,6 +2009,20 @@ function projectShell() {
   const usable = (s) => s.key === key && !s.closed && !s.closing;
   return sessions.find((s) => s.id === w.lastShellId && usable(s)) ?? sessions.findLast(usable);
 }
+function disposeShell(s) {
+  const index = sessions.indexOf(s);
+  if (index < 0) return -1;
+  s.removed = true;
+  s.closed = true;
+  sessions.splice(index, 1);
+  // xterm 5.5 does not register its screen DPR monitor for disposal.
+  // Recheck this private compatibility hook when upgrading xterm.
+  s.term._core?._coreBrowserService?._screenDprMonitor?.dispose?.();
+  s.ch.onmessage = () => {};
+  s.term.dispose();
+  s.el.remove();
+  return index;
+}
 async function newShell(cwd = "") {
   if (!w) return projects();
   const x = w,
@@ -1975,6 +2052,10 @@ async function newShell(cwd = "") {
     no: ++shellCount,
     status: "连接中",
   };
+  // Retry only empty startup failures. Preserve any actual terminal output.
+  for (const previous of sessions.filter(t =>
+    t.retryable && !t.closing && t.key === s.key && t.cwd === cwd
+  )) disposeShell(previous);
   sessions.push(s);
   shell = s;
   $("terms").append(el);
@@ -1989,6 +2070,7 @@ async function newShell(cwd = "") {
     if (live())
       writes = writes.then(() => live() ? io(id, "write", { text }) : undefined).catch(report);
   });
+  let emptyStartup = true;
   ch.onmessage = (data) => {
     if (s.removed || s.closed) return;
     if (!data) {
@@ -1997,6 +2079,7 @@ async function newShell(cwd = "") {
       term.writeln("\r\n[会话已结束]");
       return;
     }
+    emptyStartup = false;
     term.write(bytes(data));
   };
   try {
@@ -2007,6 +2090,7 @@ async function newShell(cwd = "") {
     });
     if (s.removed || s.closing) return io(id, "close");
     if (s.closed) return;
+    emptyStartup = false;
     shellStatus(s, "");
     if (mode === "shell" && shell === s) fit.fit();
     // The visible terminal can resize while the host is still registering it.
@@ -2016,6 +2100,8 @@ async function newShell(cwd = "") {
     term.onResize(resize);
     if (cols !== term.cols || rows !== term.rows) await resize(term);
   } catch (e) {
+    if (s.closed) return;
+    s.retryable = emptyStartup;
     s.closed = true;
     shellStatus(s, "连接失败");
     if (!s.removed) term.writeln(String(e));
@@ -2169,8 +2255,13 @@ async function action(a, v = "") {
       }
       return;
     }
-    w.visible.set(v, (w.visible.get(v) || directoryPage) + directoryPage);
-    return panel();
+    const start = w.visible.get(path) || directoryPage;
+    const first = w.dirs.get(path)?.[start];
+    if (!first) return;
+    const [name, dir] = first;
+    w.visible.set(path, start + directoryPage);
+    return panel({button: rowSelector(a, v), target: rowSelector(dir ? "dir" : "file", join(path, name))},
+      {path, append: start});
   }
   if (a === "retryDirectory") return v ? directory(v, true) : action("refresh");
   if (a === "cancel") return dialog.close();
@@ -2221,9 +2312,7 @@ async function action(a, v = "") {
   if (a === "result" || a === "previewResult") {
     const snapshot = $("results").snapshot;
     if (!snapshot || snapshot !== w.lastSearch) return;
-    snapshot.selected = Number(v);
-    const [path, line] = snapshot.response.items[v];
-    return openFile(path, { line, track: true, preview: a === "previewResult" });
+    return openResult(snapshot, Number(v), a === "previewResult");
   }
   if (a === "theme") {
     dark = !dark;
@@ -2442,18 +2531,18 @@ async function action(a, v = "") {
         } finally {
           s.closing = false;
         }
-        const index = sessions.indexOf(s);
+        const index = disposeShell(s);
         if (index < 0) return;
-        s.removed = true;
-        s.closed = true;
-        sessions.splice(index, 1);
-        // xterm 5.5 does not register its screen DPR monitor for disposal.
-        // Recheck this private compatibility hook when upgrading xterm.
-        s.term._core?._coreBrowserService?._screenDprMonitor?.dispose?.();
-        s.term.dispose();
-        s.el.remove();
         if (shell !== s) {
-          if (mode === "shell") bar();
+          // A late close must not replace the button the user is about to activate.
+          if (mode === "shell") {
+            $("bar").querySelector(rowSelector("session", index))?.remove();
+            $("bar").querySelectorAll('[data-action="session"]').forEach((tab, i) => {
+              tab.dataset.value = String(i);
+              tab.querySelector("span").textContent = shellLabel(sessions[i]);
+            });
+            revealSession();
+          }
           return;
         }
         shell = null;
@@ -2549,23 +2638,21 @@ document.addEventListener(
       send().catch(notify);
       return;
     }
-    if (e.target.closest(".xterm") && !e.shiftKey) return;
-    let a =
-      w && e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f" && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
-        ? "resumeSearch"
-        : w && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o" && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
-        ? "favorites"
-        : e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "e" && w?.file?.path && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
-        ? "reveal"
-        : e.altKey && e.key === "ArrowLeft"
-        ? "back"
-        : e.altKey && e.key === "ArrowRight"
-          ? "forward"
-        : e.ctrlKey
-          ? { s: "save", b: "toggle", o: "projects", p: "search" }[
-              e.key.toLowerCase()
-            ]
-          : "";
+    if (e.target.closest(".xterm") || e.metaKey || e.keyCode === 229) return;
+    const key = e.key.toLowerCase();
+    let a = "";
+    if (e.ctrlKey && !e.altKey) {
+      if (!e.shiftKey) {
+        a = { s: "save", b: "toggle", o: "projects", p: "search" }[key];
+      } else if (w && !e.target.closest("input, select, textarea:not(.inputarea)")) {
+        if (key === "f") a = "resumeSearch";
+        if (key === "o") a = "favorites";
+        if (key === "e" && w.file?.path) a = "reveal";
+      }
+    } else if (e.altKey && !e.shiftKey && !e.ctrlKey) {
+      if (e.key === "ArrowLeft") a = "back";
+      if (e.key === "ArrowRight") a = "forward";
+    }
     if (a) {
       e.preventDefault();
       e.stopPropagation();
