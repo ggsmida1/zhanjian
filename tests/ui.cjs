@@ -18,13 +18,14 @@ function installMock() {
     waiting = {};
   window.MonacoEnvironment = { globalAPI: true };
   window.mock = { calls, queue, waiting };
-  async function invoke(cmd, { q } = {}) {
+  async function invoke(cmd, { q, ch } = {}) {
     if (cmd === "connected") return 0;
     if (cmd === "quit") {
       window.mock.quit = true;
       return;
     }
     if (cmd === "connect") {
+      (mock.channels ??= []).push(ch);
       (mock.connections ??= []).push(q);
       const name = mock.connectByRoot ? 'connect'+q.root : 'connect';
       await new Promise((ok) => (waiting[name] = ok));
@@ -394,6 +395,39 @@ async function queuedTree(t) {
   ui.reads = () => p.evaluate(() => mock.calls.filter(q => q.op === "ls" && q.path).map(q => q.path));
   return ui;
 }
+test("SSH tree includes time spent waiting and ignores overdue opens after a UI stall", async t => {
+  const { p, click, get, reads, release } = await queuedTree(t);
+  await p.evaluate(() => {
+    const now = performance.now.bind(performance);
+    performance.now = () => now() + (mock.delay || 0);
+  });
+  await click("dir", "src");
+  await p.evaluate(() => mock.delay = 26000);
+  await click("dir", "board");
+  await p.evaluate(() => mock.delay += 2000);
+  await release("slow");
+  await get("file", "board/driver.c").waitFor();
+  assert.deepEqual(await reads(), ["slow", "board"]);
+  assert.ok(await p.evaluate(() => mock.calls.find(q => q.path === "board").queueWaitMs >= 2000));
+  await click("retryDirectory", "src");
+  await get("dir", "src/sub").waitFor();
+});
+test("SSH tree refresh shares pending opens even if they expire before their turn", async t => {
+  const { p, click, get, reads, release } = await queuedTree(t);
+  await p.evaluate(() => {
+    const now = performance.now.bind(performance);
+    performance.now = () => now() + (mock.delay || 0);
+  });
+  await click("dir", "src");
+  await click("refresh");
+  await p.evaluate(() => mock.delay = 26000);
+  await release("slow");
+  assert.deepEqual(await reads(), ["slow"]);
+  await get("retryDirectory", "src").waitFor();
+  await click("refresh");
+  await get("dir", "src/sub").waitFor();
+  assert.deepEqual(await reads(), ["slow", "src", "slow"]);
+});
 test("SSH tree skips collapsed requests and reuses a queued reopen", async t => {
   const { click, get, reads, release } = await queuedTree(t);
   await click("dir", "src");
@@ -1686,6 +1720,89 @@ for (const next of ["project", "edit", "search", "terminal"]) {
     if (next === "search") assert.equal(await p.isVisible("dialog [name=term]"), true);
   });
 }
+test('closing terminals releases window resize listeners and keeps live sessions responsive', async t => {
+  const {p, open, click, release} = await app(t);
+  await open();
+  const cdp = await p.context().newCDPSession(p);
+  const {result:{objectId}} = await cdp.send('Runtime.evaluate', {expression: 'window'});
+  const count = async () => (await cdp.send('DOMDebugger.getEventListeners', {objectId}))
+    .listeners.filter(l => l.type === 'resize').length;
+  const before = await count();
+  await click('shell');
+  await release('connect');
+  const first = await p.evaluate(() => mock.live);
+  const one = await count();
+  const end = async () => {
+    await click('endShell');
+    await p.locator('dialog [type=submit]').click();
+    await p.locator('dialog').waitFor({state:'hidden'});
+  };
+  for (let i = 0; i < 3; i++) {
+    await click('newShell');
+    await release('connect');
+    await end();
+  }
+  assert.equal(await count(), one);
+  await p.setViewportSize({width:860,height:560});
+  await p.waitForFunction(id => mock.operations?.some(q => q.id === id && q.op === 'resize'), first);
+  await end();
+  assert.equal(await count(), before);
+  assert.equal(await p.locator('#terms > div').count(), 0);
+  await cdp.detach();
+});
+
+test('terminal tab distinguishes opening and failed sessions before selection', async t => {
+  const {p, open, click, get, waiting, release} = await app(t);
+  await open('/a/board');
+  await click('shell');
+  await waiting('connect');
+  const tab = get('session','0');
+  assert.match(await tab.innerText(), /连接中/);
+  await p.keyboard.type('pending');
+  await p.evaluate(() => mock.failConnect = true);
+  await release('connect');
+  await p.evaluate(() => mock.failConnect = false);
+  await open('/b/board');
+  await click('shell');
+  await release('connect');
+  assert.match(await tab.innerText(), /连接失败.*其他工程/);
+  assert.match(await tab.getAttribute('aria-label'), /连接失败.*a\/board/);
+  assert.doesNotMatch(await get('session','1').innerText(), /连接中|连接失败|已结束/);
+  await p.keyboard.type('x');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), 'x']]);
+});
+
+test('terminal exit marks the original session without moving keyboard focus', async t => {
+  const {p, open, click, get, release} = await app(t);
+  await open();
+  await click('shell');
+  await release('connect');
+  await click('newShell');
+  await release('connect');
+  const current = get('session','1');
+  await current.focus();
+  await p.evaluate(() => mock.channels[0].onmessage(''));
+  assert.match(await get('session','0').innerText(), /已结束/);
+  assert.equal(await current.evaluate(el => document.activeElement === el), true);
+  await p.keyboard.press('Enter');
+  await p.keyboard.type('x');
+  await click('session','0');
+  await p.keyboard.type('never send');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), 'x']]);
+});
+
+test('terminal exit before registration stays visible and drops pending input', async t => {
+  const {p, open, click, get, release, waiting} = await app(t);
+  await open();
+  await click('shell');
+  await waiting('connect');
+  await p.keyboard.type('discard');
+  await p.evaluate(() => mock.channels[0].onmessage(''));
+  await release('connect');
+  assert.match(await get('session','0').innerText(), /已结束/);
+  assert.deepEqual(await p.evaluate(() => mock.keys ?? []), []);
+});
+
 test("terminal input waits for session registration", async (t) => {
   const { p, click, open, waiting, release } = await app(t);
   await open();
@@ -1851,6 +1968,85 @@ test("a delayed close cannot hide another project's active terminal", async (t) 
   assert.deepEqual(await p.evaluate(() => mock.keys), [[b, "x"]]);
 });
 
+async function slowPreviews(t) {
+  const ui = await app(t), {p, click, hold, waiting} = ui;
+  await click('remote'); await click('alias','lab-a');
+  await p.fill('#jumpPath','/boardA'); await p.press('#jumpPath','Enter'); await click('useFolder');
+  await searchFor(ui, Array.from({length:121},(_,i) => [i ? i+'.c' : 'a.c',2,'']));
+  await hold('slow',{op:'read',path:'1.c'});
+  await p.keyboard.press('F4'); await waiting('slow');
+  const reads = () => p.evaluate(() => mock.calls.filter(q=>q.op==='read').map(q=>q.path));
+  return { ...ui, reads };
+}
+test('SSH previews coalesce repeated stepping into one final read',async t => {
+  const {p,release,current,reads}=await slowPreviews(t);
+  for(let i=2;i<=120;i++) await p.keyboard.press('F4');
+  assert.deepEqual(await reads(),['a.c','1.c']);
+  await release('slow');assert.equal(await current(),'120.c');
+  assert.deepEqual(await reads(),['a.c','1.c','120.c']);
+  await p.keyboard.press('Alt+ArrowLeft');assert.equal(await current(),'a.c');
+});
+test('SSH previews reuse a pending path when reversing direction',async t=>{
+  const {p,release,current,reads}=await slowPreviews(t);
+  await p.keyboard.press('F4'); await p.keyboard.press('Shift+F4');
+  await release('slow');assert.equal(await current(),'1.c');
+  assert.deepEqual(await reads(),['a.c','1.c']);
+});
+for(const action of ['edit','open','project','dialog']) test('SSH previews discard obsolete queued reads on '+action,async t=>{
+  const {p,release,click,current,reads,open}=await slowPreviews(t);
+  await p.keyboard.press('F4');
+  if(action==='edit')await p.keyboard.type('draft');
+  if(action==='open')await click('file','b.c');
+  if(action==='project'){await open('/second');await click('file','c.c');}
+  if(action==='dialog')await p.keyboard.press('Control+p');
+  await release('slow');
+  assert.equal((await reads()).includes('2.c'),false);
+  assert.equal(await current(),action==='open'?'b.c':action==='project'?'c.c':'a.c');
+  if(action==='edit')await p.locator('.dirtyMark').waitFor();
+  if(action==='dialog')assert.ok(await p.locator('dialog [name=term]').isVisible());
+});
+
+for (const key of ['Shift+ArrowRight','Control+a','ArrowDown','Shift+End']) test('SSH previews respect editor selection and save target after '+key,async t=>{
+  const {p,release,current,reads}=await slowPreviews(t);
+  await p.keyboard.press('F4'); await p.keyboard.press(key);
+  await release('slow'); await p.keyboard.type('replace'); await p.keyboard.press('Control+s');
+  assert.deepEqual(await p.evaluate(()=>mock.calls.filter(q=>q.op==='save').map(q=>q.path)),['a.c']);
+  assert.equal(await current(),'a.c'); assert.deepEqual(await reads(),['a.c','1.c']);
+});
+test('SSH previews only charge time spent waiting for the newest selection',async t=>{
+  const {p,release,reads,current}=await slowPreviews(t);
+  await p.evaluate(()=>{const now=performance.now.bind(performance); mock.delay=0;performance.now=()=>now()+mock.delay;});
+  await p.keyboard.press('F4');await p.evaluate(()=>mock.delay=26000);
+  await p.keyboard.press('F4');await p.evaluate(()=>mock.delay+=2000);await release('slow');
+  assert.equal(await current(),'3.c'); assert.deepEqual(await reads(),['a.c','1.c','3.c']);
+  assert.ok(await p.evaluate(()=>mock.calls.find(q=>q.path==='3.c').queueWaitMs>=2000));
+});
+test('SSH previews reject expired waits and allow retry',async t=>{
+  const {p,release,reads,current}=await slowPreviews(t);
+  await p.keyboard.press('F4');
+  await p.evaluate(()=>{const now=performance.now.bind(performance);performance.now=()=>now()+26000;});
+  await release('slow');assert.deepEqual(await reads(),['a.c','1.c']);
+  assert.match(await p.innerText('#toast'),/文件读取超时/);
+  await p.keyboard.press('Shift+F4');await p.keyboard.press('F4');assert.equal(await current(),'2.c');
+});
+test('SSH previews isolate stale failures and recover from a failed final request',async t=>{
+  const {p,release,current}=await slowPreviews(t);
+  await p.keyboard.press('F4'); await p.evaluate(()=>mock.deleted='1.c');await release('slow');
+  assert.equal(await current(),'2.c');assert.doesNotMatch(await p.innerText('#toast'),/文件不存在/);
+  await p.keyboard.press('Shift+F4');assert.match(await p.innerText('#toast'),/文件不存在/);
+  await p.evaluate(()=>mock.deleted=null);await p.keyboard.press('F4');await p.keyboard.press('Shift+F4');assert.equal(await current(),'1.c');
+});
+for(const host of ['lab-a','lab-b'])test('SSH previews isolate identical paths across projects on '+host,async t=>{
+  const ui=await slowPreviews(t),{p,click,release,current,reads}=ui;
+  await p.keyboard.press('F4');await click('projects');await click('remote');await click('alias',host);
+  await p.fill('#jumpPath','/boardB');await p.press('#jumpPath','Enter');await click('useFolder');
+  await searchFor(ui,[['b.c',2,''],['1.c',2,'']]);await p.keyboard.press('F4');
+  assert.equal(await current(),host==='lab-b'?'1.c':'b.c');
+  await release('slow');assert.equal(await current(),'1.c');assert.deepEqual(await reads(),['a.c','1.c','b.c','1.c']);
+  await p.keyboard.type('draft');await p.keyboard.press('Control+s');
+  const write=await p.evaluate(()=>mock.calls.find(q=>q.op==='save'));
+  assert.equal(write.host,host);assert.equal(write.root,'/boardB');assert.match(write.text,/boardB/);
+});
 async function searchFor(ui, hits, pick = 0) {
   const { p, click } = ui;
   await p.evaluate((items) => mock.hits = items, hits);

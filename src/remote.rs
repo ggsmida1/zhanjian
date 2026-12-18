@@ -465,17 +465,33 @@ impl Queue {
     }
     fn push(&mut self, job: Job) -> Result<(), mpsc::TrySendError<Job>> {
         match self.wake.try_send(()) {
-            Ok(()) => {
-                if job.0["op"] == "read" {
-                    self.files.push_back(job);
-                } else {
-                    self.dirs.push_back(job);
-                }
-                Ok(())
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Disconnected(())) => {
+                return Err(mpsc::TrySendError::Disconnected(job));
             }
-            Err(mpsc::TrySendError::Full(())) => Err(mpsc::TrySendError::Full(job)),
-            Err(mpsc::TrySendError::Disconnected(())) => Err(mpsc::TrySendError::Disconnected(job)),
+            Err(mpsc::TrySendError::Full(())) => {
+                // Reuse the expired job's wake token. Never drop a live read.
+                let now = Instant::now();
+                let mut classes = [&mut self.dirs, &mut self.files];
+                let reclaimed = classes.iter_mut().any(|jobs| {
+                    if let Some(i) = jobs.iter().position(|queued| queued.2 <= now) {
+                        jobs.remove(i);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !reclaimed {
+                    return Err(mpsc::TrySendError::Full(job));
+                }
+            }
         }
+        if job.0["op"] == "read" {
+            self.files.push_back(job);
+        } else {
+            self.dirs.push_back(job);
+        }
+        Ok(())
     }
     fn next(&mut self) -> Job {
         let dir = !self.dirs.is_empty() && (self.prefer_dir || self.files.is_empty());
@@ -514,7 +530,23 @@ fn dispatch(
     if !matches!(q["op"].as_str(), Some("ls" | "read" | "terminalDir")) {
         return Err("SSH 目录连接仅支持只读操作".into());
     }
-    let deadline = Instant::now() + Duration::from_secs(25);
+    // Tree expansions and previews can already have waited in the UI queue.
+    let timeout = |q: &Value| if q["op"] == "read" {
+        "文件读取超时，请重试"
+    } else {
+        "目录查询超时，请重试"
+    };
+    let message = timeout(q);
+    let waited = if matches!(q["op"].as_str(), Some("ls" | "read")) {
+        q["queueWaitMs"].as_u64().unwrap_or(0)
+    } else {
+        0
+    };
+    let remaining = Duration::from_secs(25).saturating_sub(Duration::from_millis(waited));
+    if remaining.is_zero() {
+        return Err(message.into());
+    }
+    let deadline = Instant::now() + remaining;
     let (tx, rx) = mpsc::channel();
     let mut map = pool.lock().unwrap();
     let key = host.to_owned();
@@ -525,7 +557,7 @@ fn dispatch(
                 drop(map);
                 return rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(|_| "目录查询超时，请重试")?;
+                    .map_err(|_| message)?;
             }
             Err(mpsc::TrySendError::Full(_)) => return Err("目录请求过多，请稍后重试".into()),
             Err(mpsc::TrySendError::Disconnected(j)) => job = j,
@@ -556,7 +588,7 @@ fn dispatch(
                     }
                 }
             };
-            let mut result = Err("目录查询超时，请重试".into());
+            let mut result = Err(timeout(&q).into());
             let tries = if pipe.is_some() { 2 } else { 1 };
             for _ in 0..tries {
                 if Instant::now() >= deadline || CLOSING.load(Ordering::Acquire) {
@@ -594,7 +626,7 @@ fn dispatch(
         }
     });
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| "目录查询超时，请重试")?
+        .map_err(|_| message)?
 }
 #[cfg(test)]
 mod tests {
@@ -857,6 +889,9 @@ for line in sys.stdin:
 for line in sys.stdin:
     q=json.loads(line)
     n=q["n"]
+    if n=="delayed":
+        import time
+        time.sleep(1)
     if n=="garbled": print("WB:invalid")
     elif n=="missing": print("WB:{}")
     elif n=="null": print('WB:{"data":null}')
@@ -877,6 +912,42 @@ for line in sys.stdin:
             Duration::from_millis(500),
             mock_stream,
         )
+    }
+    #[test]
+    fn expired_preview_does_not_open_a_connection() {
+        let pool = Pool::default();
+        let expired = dispatch(
+            &pool,
+            "mock",
+            &json!({"op":"read", "n":"expired", "queueWaitMs":25000}),
+            Duration::from_millis(500),
+            mock_stream,
+        );
+        assert_eq!(expired.unwrap_err(), "文件读取超时，请重试");
+        assert!(pool.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn queued_directory_cannot_reset_its_deadline() {
+        let pool = Pool::default();
+        let expired = dispatch(
+            &pool,
+            "mock",
+            &json!({"op":"ls", "n":"expired", "queueWaitMs":25000}),
+            Duration::from_millis(500),
+            mock_stream,
+        );
+        assert_eq!(expired.unwrap_err(), "目录查询超时，请重试");
+        assert!(pool.lock().unwrap().is_empty());
+        // A one-second reply cannot fit in the remaining 200 ms.
+        let delayed = dispatch(
+            &pool,
+            "mock",
+            &json!({"op":"ls", "n":"delayed", "queueWaitMs":24800}),
+            Duration::from_millis(500),
+            mock_stream,
+        );
+        assert!(delayed.is_err());
+        assert_eq!(mock_call(&pool, "next").unwrap()[1], "next");
     }
     #[test]
     fn read_connection_recovers_without_replaying_application_failures() {
@@ -977,6 +1048,26 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn full_queue_reuses_expired_slots_without_dropping_live_reads() {
+        let (mut queue, rx) = Queue::new();
+        let live = Instant::now() + Duration::from_secs(25);
+        for n in 0..32 {
+            let deadline = if n == 5 { Instant::now() } else { live };
+            queue
+                .push((json!({"op":"ls","n":n}), mpsc::channel().0, deadline))
+                .unwrap();
+        }
+        queue
+            .push((json!({"op":"read","n":32}), mpsc::channel().0, live))
+            .unwrap();
+        for expected in std::iter::once(32).chain((0..32).filter(|n| *n != 5)) {
+            rx.try_recv().unwrap();
+            assert_eq!(queue.next().0["n"], expected);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn full_queue_fails_fast_and_replacement_worker_recovers() {
         let pool = Pool::default();
         let (mut queue, rx) = Queue::new();
@@ -985,7 +1076,7 @@ for line in sys.stdin:
                 .push((
                     json!({"op":if n%2==0 {"ls"} else {"read"}}),
                     mpsc::channel().0,
-                    Instant::now(),
+                    Instant::now() + Duration::from_secs(25),
                 ))
                 .unwrap();
         }

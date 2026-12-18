@@ -169,14 +169,16 @@ def input_closed():
     return bool(select.select([fd], [], [], 0)[0])
 
 
-def original_offset(line, position):
+def original_offset(line, position, offset=0):
     # A lowercase hit can even start inside the expansion of one code point.
     # Skip whole blocks first so a long line does not require a Python loop
     # over every character before the hit.
-    for start in range(0, len(line), 4096):
-        block = line[start:start+4096]
+    for start in range(offset, len(line), 4096):
+        block = line[start:start+min(position+1, 4096)]
         width = len(block.lower())
         if position < width:
+            if width == len(block):
+                return start + position
             for index, char in enumerate(block, start):
                 position -= len(char.lower())
                 if position < 0:
@@ -190,9 +192,8 @@ def content_lines(text, term):
     at = folded.find(term)
     if at < 0:
         return
-    # Lowercasing can expand a character (e.g. İ), invalidating offsets in
-    # the original text. Preserve the line-wise semantics for these cases.
-    if len(folded) != len(text) or '\n' in term or '\r' in term:
+    # Preserve the line-wise semantics for queries containing line breaks.
+    if '\n' in term or '\r' in term:
         del folded
         for i, line in enumerate(io.StringIO(text, newline=None), 1):
             lowered = line.lower()
@@ -210,15 +211,22 @@ def content_lines(text, term):
         text = text.replace('\r\n', '\n').replace('\r', '\n')
         folded = folded.replace('\r\n', '\n').replace('\r', '\n')
         at = folded.find(term)
-    offset, number = 0, 1
+    expanded = len(folded) != len(text)
+    offset, original, number = 0, 0, 1
     while at >= 0:
         number += folded.count('\n', offset, at)
-        start = max(offset, folded.rfind('\n', offset, at) + 1)
-        end = folded.find('\n', at)
+        # Lowercasing can expand a character (e.g. İ). Map only hits back
+        # to the source, resuming at the end of the previous matching line.
+        hit = original_offset(text, at - offset, original) if expanded else at
+        start = max(original, text.rfind('\n', original, hit) + 1)
+        end = text.find('\n', hit)
         if end < 0:
             end = len(text)
-        yield number, text[start:end], at - start
-        offset = end + 1
+        yield number, text[start:end], hit - start
+        if end == len(text):
+            break
+        original = end + 1
+        offset = folded.find('\n', at) + 1 if expanded else original
         number += 1
         at = folded.find(term, offset)
 
@@ -286,6 +294,9 @@ def search(root, q, cancelled=None):
         files = []
         try:
             with os.scandir(folder) as entries:
+                reason = stop_reason()
+                if reason:
+                    return finish(reason)
                 for entry in entries:
                     reason = stop_reason()
                     if reason:
@@ -305,8 +316,9 @@ def search(root, q, cancelled=None):
                     except OSError:
                         skipped += 1
         except OSError:
+            # Enumeration may fail partway through a directory. Keep the
+            # entries already collected and mark the search as incomplete.
             skipped += 1
-            continue
         reason = stop_reason()
         if reason:
             return finish(reason)
@@ -327,10 +339,19 @@ def search(root, q, cancelled=None):
                 size = entry.stat(follow_symlinks=False).st_size
                 if size > LIMIT:
                     continue
+                reason = stop_reason()
+                if reason:
+                    return finish(reason)
                 # Avoid a buffered reader for each small source file. Probe
                 # EOF explicitly to handle short reads and concurrent appends.
                 with open(entry.path, 'rb', buffering=0) as stream:
+                    reason = stop_reason()
+                    if reason:
+                        return finish(reason)
                     raw = stream.read(size)
+                    reason = stop_reason()
+                    if reason:
+                        return finish(reason)
                     chunk = stream.read(1)
                     if chunk:
                         raw = bytearray(raw)

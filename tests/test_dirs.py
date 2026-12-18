@@ -179,24 +179,84 @@ class Directory(unittest.TestCase):
         self.assertEqual(result, dict(items=[], partial=True, reason='cancelled', skipped=0))
         self.assertTrue(stream.closed)
 
+    def test_search_stops_before_next_io_after_blocking_call(self):
+        path = self.root / 'last.c'
+        path.write_bytes(b'needle')
+        for stage in ('open', 'read'):
+            for reason in ('cancelled', 'timeout'):
+                now = 0
+                calls = []
+
+                class SlowStream:
+                    def __enter__(self):
+                        nonlocal now
+                        if stage == 'open':
+                            now = 11
+                        return self
+
+                    def read(self, size):
+                        nonlocal now
+                        calls.append(size)
+                        now = 11
+                        return b'needle' if len(calls) == 1 else b''
+
+                    def __exit__(self, *args):
+                        calls.append('closed')
+
+                with self.subTest(stage=stage, reason=reason), \
+                        patch.object(host, 'open', return_value=SlowStream(), create=True), \
+                        patch.object(host.time, 'monotonic', side_effect=lambda: now):
+                    result = host.search(self.root, dict(term='needle', content=True),
+                                         cancelled=lambda: reason == 'cancelled' and now > 0)
+                    self.assertEqual(result['reason'], reason)
+                    self.assertEqual(result['items'], [])
+                    self.assertEqual(calls, ['closed'] if stage == 'open' else [6, 'closed'])
+
     def test_sparse_content_skips_unmatched_lines(self):
         # Count Python-level matching work, independent of disk and CPU speed.
-        (self.root / 's.c').write_bytes(b'x\n' * 50000 + b'Needle x needle\n' + b'y\n' * 50000)
-        calls = 0
-
         def count_lower(frame, event, func):
             nonlocal calls
             if event == 'c_call' and func.__name__ == 'lower':
                 calls += 1
 
-        previous = sys.getprofile()
-        try:
-            sys.setprofile(count_lower)
-            items = self.query('NEEDLE')['items']
-        finally:
-            sys.setprofile(previous)
-        self.assertEqual(items, [['s.c', 50001, 'Needle x needle']])
-        self.assertLess(calls, 1000)
+        for prefix in ('', 'İ'):
+            with self.subTest(prefix=prefix):
+                (self.root / 's.c').write_bytes(prefix.encode() + b'x\n' * 50000 +
+                                                b'Needle x needle\n' + b'y\n' * 50000)
+                calls = 0
+                previous = sys.getprofile()
+                try:
+                    sys.setprofile(count_lower)
+                    items = self.query('NEEDLE')['items']
+                finally:
+                    sys.setprofile(previous)
+                self.assertEqual(items, [['s.c', 50001, 'Needle x needle']])
+                self.assertLess(calls, 1000)
+
+    def test_search_stops_after_slow_size_check(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        now = 0
+
+        class Metadata:
+            st_file_attributes = 0
+
+            @property
+            def st_size(self):
+                nonlocal now
+                now = 11
+                return 0
+
+        entry = Mock()
+        entry.name = 'test.c'
+        entry.is_symlink.return_value = entry.is_dir.return_value = False
+        entry.is_file.return_value = True
+        entry.stat.return_value = Metadata()
+        with patch.object(host.os, 'scandir', return_value=nullcontext([entry])), \
+                patch.object(host.time, 'monotonic', side_effect=lambda: now), \
+                patch.object(host, 'open', create=True) as opened:
+            self.assertEqual(self.query('needle')['reason'], 'timeout')
+            opened.assert_not_called()
 
     def test_sparse_content_keeps_original_line_numbers_and_previews(self):
         path = self.root / 's.c'
@@ -232,6 +292,50 @@ class Directory(unittest.TestCase):
         self.assertTrue(result['partial'])
         self.assertEqual(result['reason'], 'io')
         self.assertEqual(result['skipped'], 1)
+
+    def test_partial_directory_keeps_known_files_and_subdirectories(self):
+        from contextlib import contextmanager
+        folder = self.root / 'src'
+        folder.mkdir()
+        for path in [folder/'needle.c', self.root/'needle.c', self.root/'A-needle.c']:
+            path.write_bytes(b'needle')
+        scan = host.os.scandir
+
+        @contextmanager
+        def interrupted(path):
+            with scan(path) as entries:
+                def partial():
+                    yield from entries
+                    raise PermissionError('next page unavailable')
+                yield partial() if Path(path) == self.root else entries
+
+        for content in (True, False):
+            expected = self.query('needle', content)
+            expected.update(partial=True, reason='io', skipped=1)
+            with self.subTest(content=content), patch.object(host.os, 'scandir', interrupted):
+                self.assertEqual(self.query('needle', content), expected)
+
+    def test_search_stops_between_directory_open_and_first_entry(self):
+        from contextlib import contextmanager
+        now = 0
+        calls = []
+
+        @contextmanager
+        def delayed(folder):
+            nonlocal now
+            now = 11
+            def entries():
+                calls.append('iterated')
+                yield from ()
+            try:
+                yield entries()
+            finally:
+                calls.append('closed')
+
+        with patch.object(host.os, 'scandir', delayed), \
+                patch.object(host.time, 'monotonic', side_effect=lambda: now):
+            self.assertEqual(self.query('needle')['reason'], 'timeout')
+        self.assertEqual(calls, ['closed'])
 
     def test_timeout_even_with_no_files(self):
         (self.root / 'empty').mkdir()

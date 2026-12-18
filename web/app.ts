@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.6") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.7") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -311,6 +311,9 @@ $("bottom").addEventListener("focusin", (event) => {
   if (event.target.closest("#terms, #send, #filter")) tabSeq++;
 });
 ed.onDidChangeModelContent(() => { tabSeq++; });
+// An explicit selection, even without edits, establishes the next typing target.
+ed.onDidChangeCursorSelection(e => { if (e.source === "keyboard") tabSeq++; });
+$("editor").addEventListener("compositionstart", () => { tabSeq++; }, true);
 // Clicking back into the editor supersedes any pending file or folder navigation.
 $("editor").addEventListener("pointerdown", () => { tabSeq++; }, true);
 function tabParent(file) {
@@ -403,7 +406,7 @@ function remember(stack = back, navigating = false) {
       side,
       big,
       active,
-      shell,
+      shellId: shell?.id,
       view: w.file?.view,
     });
     if (stack.length > 40) stack.shift();
@@ -660,6 +663,30 @@ function projects() {
         .join(""),
   );
 }
+// A host has one serial read channel. Keep only the latest unsent preview
+// there, leaving explicit opens, reloads, saves and history independent.
+const previewReads = new Map();
+function readPreview(x, path, seq, queuedAt = performance.now()) {
+  const active = previewReads.get(x.host);
+  if (active) {
+    active.next?.resolve(null);
+    active.next = null;
+    if (active.x === x && active.path === path) return active.promise;
+    return new Promise((resolve) => { active.next = { x, path, seq, queuedAt, resolve }; });
+  }
+  const queueWaitMs = Math.floor(performance.now() - queuedAt);
+  if (queueWaitMs >= 25000) return Promise.reject(new Error("文件读取超时，请重试"));
+  const job = { x, path, next: null };
+  job.promise = api(x, "read", path, {queueWaitMs}).finally(() => {
+    previewReads.delete(x.host);
+    const next = job.next;
+    if (!next) return;
+    next.resolve(next.x === w && next.seq === tabSeq
+      ? readPreview(next.x, next.path, next.seq, next.queuedAt) : null);
+  });
+  previewReads.set(x.host, job);
+  return job.promise;
+}
 async function openFile(path, {
   line = 0, column = 1, force = false, track = false, preview = false, loaded = null,
 } = {}) {
@@ -674,7 +701,8 @@ async function openFile(path, {
     let data = loaded;
     if (!data) {
       try {
-        data = await api(x, "read", path);
+        data = x.host && preview && !force
+          ? await readPreview(x, path, seq) : await api(x, "read", path);
       } catch (error) {
         if (x === w && seq === tabSeq) throw error;
         return;
@@ -1098,7 +1126,7 @@ function cacheDirectory(x, path, data) {
 // running read: a quick reopen can share its promise and cache the result.
 const treeQueues = new Map();
 function queueExpansion(x, path, read) {
-  const host = x.host;
+  const host = x.host, queuedAt = performance.now();
   let queue = treeQueues.get(host);
   if (!queue) treeQueues.set(host, queue = new Set());
   // Same limit as the worker: one active and 32 waiting.
@@ -1110,7 +1138,9 @@ function queueExpansion(x, path, read) {
         job.waiting = false;
         clearTimeout(timer);
         try {
-          resolve(await read());
+          const queueWaitMs = Math.floor(performance.now() - queuedAt);
+          if (queueWaitMs >= 25000) throw new Error("目录查询超时，请重试");
+          resolve(await read(queueWaitMs));
         } catch (e) {
           reject(e);
         } finally {
@@ -1166,7 +1196,7 @@ async function directory(path, force = false, x = w, options = {}, pager = null)
     return;
   }
   x.errors.delete(path);
-  const read = () => api(x, "ls", path, x.host ? {limit: directoryPage, ...options} : {});
+  const read = (queueWaitMs = 0) => api(x, "ls", path, x.host ? {limit: directoryPage, ...options, queueWaitMs} : {});
   const pending = (x.host && !force && !options.anchor ? queueExpansion(x, path, read) : read())
     .then((data) => {
       if (x.pending.get(path) !== pending) return;
@@ -1756,13 +1786,26 @@ function shellPath(path, peers, depth) {
   }
   return depth >= parts.length ? path : (depth === 1 ? "" : "…/") + parts.slice(-depth).join("/");
 }
+const shellPrefix = s => s.no + (s.status ? " · " + s.status : "") + " · ";
+const shellTitle = s => "终端 " + shellPrefix(s) + s.desc;
 function shellLabel(s) {
   const here = s.key === identity(w);
   const peers = sessions.filter(t => t.key === s.key);
   const dir = s.cwd && shellPath(s.cwd, peers.map(t => t.cwd), here ? 1 : 2);
   const root = here ? s.name : "其他工程 · " + s.host + " " +
     shellPath(s.root, sessions.filter(t => t.host === s.host).map(t => t.root), 2);
-  return s.no + " · " + root + (dir ? " · " + dir : "");
+  return shellPrefix(s) + root + (dir ? " · " + dir : "");
+}
+function shellStatus(s, status) {
+  s.status = status;
+  if (mode !== "shell" || s.removed) return;
+  // Keep the original button and its keyboard focus when a background session exits.
+  const tab = $("bar").querySelector('[data-action="session"][data-value="' + sessions.indexOf(s) + '"]');
+  if (!tab) return;
+  tab.title = shellTitle(s);
+  tab.setAttribute("aria-label", tab.title);
+  tab.querySelector("span").textContent = shellLabel(s);
+  revealSession();
 }
 function bar() {
   let b =
@@ -1774,7 +1817,7 @@ function bar() {
               shellLabel(s),
               "Terminal",
               s === shell ? "on" : "",
-              "终端 " + s.no + " · " + s.desc,
+              shellTitle(s),
               i,
             ),
           )
@@ -1930,6 +1973,7 @@ async function newShell(cwd = "") {
     key: identity(x),
     desc: cwd ? address(x) + " · 启动目录 " + cwd : address(x),
     no: ++shellCount,
+    status: "连接中",
   };
   sessions.push(s);
   shell = s;
@@ -1946,9 +1990,10 @@ async function newShell(cwd = "") {
       writes = writes.then(() => live() ? io(id, "write", { text }) : undefined).catch(report);
   });
   ch.onmessage = (data) => {
-    if (s.removed) return;
+    if (s.removed || s.closed) return;
     if (!data) {
       s.closed = true;
+      shellStatus(s, "已结束");
       term.writeln("\r\n[会话已结束]");
       return;
     }
@@ -1961,6 +2006,8 @@ async function newShell(cwd = "") {
       ch,
     });
     if (s.removed || s.closing) return io(id, "close");
+    if (s.closed) return;
+    shellStatus(s, "");
     if (mode === "shell" && shell === s) fit.fit();
     // The visible terminal can resize while the host is still registering it.
     const resize = ({ cols, rows }) => {
@@ -1970,6 +2017,7 @@ async function newShell(cwd = "") {
     if (cols !== term.cols || rows !== term.rows) await resize(term);
   } catch (e) {
     s.closed = true;
+    shellStatus(s, "连接失败");
     if (!s.removed) term.writeln(String(e));
   } finally {
     ready();
@@ -2218,9 +2266,7 @@ async function action(a, v = "") {
     switchTo(b.w, false);
     side = b.side;
     active = b.active;
-    shell = sessions.includes(b.shell) && b.shell.key === identity(w) && !b.shell.closing
-      ? b.shell
-      : null;
+    shell = sessions.find(s => s.id === b.shellId && s.key === identity(w) && !s.closing) ?? null;
     mode = b.mode === "shell" && !shell ? "" : b.mode;
     big = !!mode && b.big;
     if (b.previewPath) {
@@ -2332,12 +2378,15 @@ async function action(a, v = "") {
     const target = w;
     if (target.refreshing) return;
     target.refreshing = true;
+    // Reuse reads already requested at the start of this pass, even when a
+    // previous directory takes long enough for them to finish or time out.
+    const started = target.host ? new Map(target.pending) : null;
     try {
       for (const path of [...target.expanded].sort((a,b) => a.length - b.length)) {
         if ([...target.errors.keys()].some(parent => path.startsWith(parent + "/"))) continue;
         if (w !== target || side !== "tree") break;
         if (path && !$("list").querySelector('[data-action="dir"][aria-expanded="true"][data-value="' + CSS.escape(path) + '"]')) continue;
-        await directory(path, true, target);
+        await (started?.get(path) ?? directory(path, true, target));
         if (!path && target.errors.has("")) break;
       }
     } finally {
@@ -2398,6 +2447,9 @@ async function action(a, v = "") {
         s.removed = true;
         s.closed = true;
         sessions.splice(index, 1);
+        // xterm 5.5 does not register its screen DPR monitor for disposal.
+        // Recheck this private compatibility hook when upgrading xterm.
+        s.term._core?._coreBrowserService?._screenDprMonitor?.dispose?.();
         s.term.dispose();
         s.el.remove();
         if (shell !== s) {
