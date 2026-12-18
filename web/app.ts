@@ -369,7 +369,8 @@ function showFile(f, line = 0, column = 1) {
           ) +
           "</span>" +
           fill +
-          (f.path ? btn("reveal", "", "LocateFixed", "", "在文件树中定位 Ctrl+Shift+E") : "") +
+          (f.path ? btn("copyPath", "", "Copy", "", "复制文件路径") +
+            btn("reveal", "", "LocateFixed", "", "在文件树中定位 Ctrl+Shift+E") : "") +
           (f.ro ? "只读" : btn("reload", "", "RefreshCw", "", "重新读取文件"))
       : esc(address(w)),
   );
@@ -1023,6 +1024,42 @@ async function directory(path, force = false, x = w, options = {}, pager = null)
   x.pending.set(path, pending);
   redraw();
   return pending;
+}
+function copyPath({ host, root, file }) {
+  const relative = file.path;
+  const absolute = !host && /^(?:[a-z]:|[\\/]{2})/i.test(root)
+    ? join(root.replace(/[\\/]+$/, ""), relative).replaceAll("/", "\\")
+    : root.replace(/\/+$/, "") + "/" + relative;
+  const paths = [["工程相对路径", relative], ["绝对路径", absolute]];
+  form("复制文件路径", '<div class="line">' + (host ? ICONS.Server : ICONS.Laptop) +
+    '<span class="wrap">' + esc(host || "本机") + '</span></div>' +
+    paths.map(([label], i) =>
+      '<div class="copyChoice"><div class=line><label for="copyValue' + i + '">' +
+      label + '</label>' + fill + '<button type="button" aria-label="复制' + label +
+      '">' + ICONS.Copy + '复制</button></div><textarea readonly rows="2" id="copyValue' + i + '"></textarea></div>'
+    ).join(""));
+  const buttons = dialog.querySelectorAll(".copyChoice button");
+  buttons.forEach((button, i) => {
+    const [label, value] = paths[i], field = $("copyValue" + i);
+    field.value = value;
+    button.onclick = async () => {
+      buttons.forEach(b => b.disabled = true);
+      try {
+        await navigator.clipboard.writeText(value);
+        if (!dialog.open || !field.isConnected) return;
+        dialog.close();
+        notify("已复制" + label);
+      } catch {
+        if (!dialog.open || !field.isConnected) return;
+        field.focus();
+        field.select();
+        notify("无法写入剪贴板，已选中" + label + "，请按 Ctrl+C 复制");
+      } finally {
+        buttons.forEach(b => b.disabled = false);
+      }
+    };
+  });
+  buttons[0].focus();
 }
 async function revealPath(path, folder = false) {
   const x = w, request = ++tabSeq, token = ++historySeq;
@@ -2030,6 +2067,7 @@ async function action(a, v = "") {
     }
     return;
   }
+  if (a === "copyPath" && w.file?.path) return copyPath(w);
   if (a === "reveal" && w.file?.path) return revealPath(w.file.path);
   if (a === "dir") {
     historySeq++;

@@ -489,6 +489,12 @@ textarea {
   resize: vertical;
   font-family: Consolas, monospace;
 }
+.copyChoice textarea {
+  display: block;
+  field-sizing: content;
+  max-height: 18vh;
+  overflow-wrap: anywhere;
+}
 #results {
   max-height: min(42vh, max(100px, 83vh - 290px));
   overflow: auto;

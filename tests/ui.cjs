@@ -205,6 +205,88 @@ async function app(t) {
     p.locator("#tabs .tab.on [data-action=tab]").getAttribute("title");
   return { p, click, get, open, hold, release, waiting, current };
 }
+async function pathApp(t) {
+  const ui = await app(t);
+  await ui.p.evaluate(() => {
+    mock.writes = [];
+    Object.defineProperty(navigator, "clipboard", {value: {
+      async writeText(text) {
+        mock.writes.push(text);
+        if (mock.waitCopy) await new Promise(resolve => mock.waiting.copy = resolve);
+        if (mock.denyCopy) throw Error("denied");
+      },
+    }});
+  });
+  return ui;
+}
+for (const [host, root, absolute] of [
+  ["本机", "D:\\工程 A\\", "D:\\工程 A\\驱动 模块\\检测.c"],
+  ["本机", "D:\\", "D:\\驱动 模块\\检测.c"],
+  ["本机", "\\\\nas\\共享", "\\\\nas\\共享\\驱动 模块\\检测.c"],
+  ["lab-a", "/home/板子 & A", "/home/板子 & A/驱动 模块/检测.c"],
+  ["lab-a", "/", "/驱动 模块/检测.c"],
+]) test("copy paths from " + root, async t => {
+  const { p, click, open } = await pathApp(t);
+  if (host === "本机") await open(root);
+  else {
+    await click("remote");
+    await click("alias", host);
+    await p.fill("#jumpPath", root);
+    await p.press("#jumpPath", "Enter");
+    await click("useFolder");
+  }
+  assert.equal(await p.locator("#crumb [data-action=copyPath]").count(), 0);
+  const relative = "驱动 模块/检测.c";
+  await p.evaluate(name => mock.hits = [[name, 1, ""]], relative);
+  await click("search");
+  await p.fill("dialog [name=term]", "检测");
+  await p.press("dialog [name=term]", "Enter");
+  await click("result");
+  await p.locator("#crumb [data-action=copyPath]").waitFor();
+  const calls = await p.evaluate(() => mock.calls.length);
+  for (const name of ["工程相对路径", "绝对路径"]) {
+    await click("copyPath");
+    assert.ok((await p.innerText("dialog")).includes(host));
+    assert.equal(await p.getByLabel("工程相对路径", {exact:true}).inputValue(), relative);
+    assert.equal(await p.getByLabel("绝对路径", {exact:true}).inputValue(), absolute);
+    await p.getByRole("button", {name: "复制" + name}).click();
+    await p.locator("dialog").waitFor({state:"hidden"});
+  }
+  assert.deepEqual(await p.evaluate(() => mock.writes), [relative, absolute]);
+  assert.equal(await p.evaluate(() => mock.calls.length), calls);
+});
+test("copy paths selects the requested text on failure and ignores late errors", async t => {
+  const {p, open, click, waiting, release} = await pathApp(t);
+  await open("D:\\工程");
+  await click("file", "a.c");
+  await p.evaluate(() => mock.denyCopy = true);
+  await click("copyPath");
+  await p.getByRole("button", {name:"复制绝对路径"}).click();
+  assert.match(await p.innerText("#message"), /Ctrl\+C/);
+  assert.equal(await p.evaluate(() => {
+    const field = document.activeElement;
+    return field.value.slice(field.selectionStart, field.selectionEnd);
+  }), "D:\\工程\\a.c");
+  await p.evaluate(() => mock.waitCopy = true);
+  await p.getByRole("button", {name:"复制工程相对路径"}).click();
+  await waiting("copy");
+  assert.ok(await p.getByRole("button", {name:"复制绝对路径"}).isDisabled());
+  await p.keyboard.press("Escape");
+  await click("search");
+  await release("copy");
+  assert.equal(await p.innerText("#message"), "");
+  assert.ok(await p.locator("dialog [name=term]").isVisible());
+});
+test("copy paths is unavailable for virtual Git diffs", async t => {
+  const {p, open, click} = await pathApp(t);
+  await open();
+  await click("file", "a.c");
+  await click("git");
+  await click("work");
+  await p.locator("#crumb").getByText("只读", {exact:false}).first().waitFor();
+  assert.equal(await p.locator("#crumb [data-action=copyPath]").count(), 0);
+  assert.deepEqual(await p.evaluate(() => mock.writes), []);
+});
 test("closing a tab during reload preserves unrelated unsaved files", async (t) => {
   const { p, click, open, hold, waiting, release, current } = await app(t);
   await open();

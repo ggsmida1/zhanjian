@@ -3,7 +3,7 @@ import fs from "node:fs";
 import * as icons from "lucide";
 fs.mkdirSync("ui", { recursive: true });
 const dict = {};
-for (const name of "Layers ChevronRight ChevronDown ChevronUp Folder FolderOpen FileCode2 GitBranch Terminal Usb Hammer Search RefreshCw PanelRight PanelLeft Sun Moon X Plus Maximize2 Minimize2 History ArrowLeft ArrowRight Play Clock Save ArrowUpRight SquareTerminal Server Laptop CircleAlert Check Pause Send Unplug Download ListFilter Eye Pin LocateFixed RotateCcw".split(
+for (const name of "Layers ChevronRight ChevronDown ChevronUp Folder FolderOpen FileCode2 GitBranch Terminal Usb Hammer Search RefreshCw PanelRight PanelLeft Sun Moon X Plus Maximize2 Minimize2 History ArrowLeft ArrowRight Play Clock Save ArrowUpRight SquareTerminal Server Laptop CircleAlert Check Pause Send Unplug Download ListFilter Eye Pin LocateFixed RotateCcw Copy".split(
   " ",
 )) {
   dict[name] =
