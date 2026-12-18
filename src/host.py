@@ -169,6 +169,22 @@ def input_closed():
     return bool(select.select([fd], [], [], 0)[0])
 
 
+def original_offset(line, position):
+    # A lowercase hit can even start inside the expansion of one code point.
+    # Skip whole blocks first so a long line does not require a Python loop
+    # over every character before the hit.
+    for start in range(0, len(line), 4096):
+        block = line[start:start+4096]
+        width = len(block.lower())
+        if position < width:
+            for index, char in enumerate(block, start):
+                position -= len(char.lower())
+                if position < 0:
+                    return index
+        position -= width
+    return len(line)
+
+
 def content_lines(text, term):
     folded = text.lower()
     at = folded.find(term)
@@ -179,7 +195,10 @@ def content_lines(text, term):
     if len(folded) != len(text) or '\n' in term or '\r' in term:
         del folded
         for i, line in enumerate(io.StringIO(text, newline=None), 1):
-            position = line.lower().find(term)
+            lowered = line.lower()
+            position = lowered.find(term)
+            if position >= 0 and len(lowered) != len(line):
+                position = original_offset(line, position)
             # Negative positions let the caller check for cancellation too.
             if position >= 0 or i % 512 == 0:
                 yield i, line, position
@@ -308,12 +327,22 @@ def search(root, q, cancelled=None):
                 size = entry.stat(follow_symlinks=False).st_size
                 if size > LIMIT:
                     continue
-                with open(entry.path, 'rb') as stream:
-                    # Small source files dominate. Avoid allocating a 4 MiB
-                    # buffer per file while still bounding a concurrent append.
-                    raw = stream.read(size + 1)
-                    if len(raw) > size and len(raw) <= LIMIT:
-                        raw += stream.read(LIMIT + 1 - len(raw))
+                # Avoid a buffered reader for each small source file. Probe
+                # EOF explicitly to handle short reads and concurrent appends.
+                with open(entry.path, 'rb', buffering=0) as stream:
+                    raw = stream.read(size)
+                    chunk = stream.read(1)
+                    if chunk:
+                        raw = bytearray(raw)
+                        raw.extend(chunk)
+                        while len(raw) <= LIMIT:
+                            reason = stop_reason()
+                            if reason:
+                                return finish(reason)
+                            chunk = stream.read(min(65536, LIMIT + 1 - len(raw)))
+                            if not chunk:
+                                break
+                            raw.extend(chunk)
                 # A slow read can consume the rest of the budget, even if
                 # there are too few lines for the periodic check below.
                 reason = stop_reason()

@@ -16,6 +16,7 @@ function installMock() {
   const calls = [],
     queue = [],
     waiting = {};
+  window.MonacoEnvironment = { globalAPI: true };
   window.mock = { calls, queue, waiting };
   async function invoke(cmd, { q } = {}) {
     if (cmd === "connected") return 0;
@@ -110,6 +111,10 @@ function installMock() {
             ],
           };
 
+        if (mock.tree && q.host) {
+          if (!q.path) return {root:"/home", items:[["slow",true],["src",true],["board",true]]};
+          return {root:q.root, items:q.path === "src" ? [["sub",true]] : [["driver.c",false]]};
+        }
         if (q.root === "~" || q.root === "/home")
           return { root: "/home", items: [["board", true]] };
         if (!q.path)
@@ -149,6 +154,7 @@ function installMock() {
         return [{ state: "MM", name: "a.c", old: "" }];
       case "history":
         return ["a".repeat(40) + "\t2026-10-01\tTest\tCommit " + q.path];
+      case "show": return "commit delta";
       case "diff":
         return q.stage ? "staged delta" : "working delta";
       default:
@@ -374,6 +380,91 @@ test("folder collapse, pending requests and cache reuse", async (t) => {
     ),
     1,
   );
+});
+async function queuedTree(t) {
+  const ui = await app(t);
+  const { p, click, hold, waiting } = ui;
+  await p.evaluate(() => mock.tree = true);
+  await click("remote");
+  await click("alias", "lab-a");
+  await click("useFolder");
+  await hold("slow", { op: "ls", path: "slow" });
+  await click("dir", "slow");
+  await waiting("slow");
+  ui.reads = () => p.evaluate(() => mock.calls.filter(q => q.op === "ls" && q.path).map(q => q.path));
+  return ui;
+}
+test("SSH tree skips collapsed requests and reuses a queued reopen", async t => {
+  const { click, get, reads, release } = await queuedTree(t);
+  await click("dir", "src");
+  await click("dir", "src");
+  await click("dir", "board");
+  await click("dir", "board");
+  await click("dir", "board");
+  await release("slow");
+  await get("file", "board/driver.c").waitFor();
+  assert.deepEqual(await reads(), ["slow", "board"]);
+  assert.equal(await get("dir", "src").getAttribute("aria-busy"), "false");
+  await click("dir", "src");
+  await get("dir", "src/sub").waitFor();
+  assert.deepEqual(await reads(), ["slow", "board", "src"]);
+});
+test("SSH tree skips hidden descendants without leaving empty expanded rows", async t => {
+  const { click, get, hold, reads, waiting, release } = await queuedTree(t);
+  await click("dir", "src");
+  await release("slow");
+  await get("dir", "src/sub").waitFor();
+  await hold("busy", { op: "ls", path: "board" });
+  await click("dir", "board");
+  await waiting("busy");
+  await click("dir", "src/sub");
+  await click("dir", "src");
+  await release("busy");
+  assert.deepEqual(await reads(), ["slow", "src", "board"]);
+  await click("dir", "src");
+  assert.equal(await get("dir", "src/sub").getAttribute("aria-expanded"), "false");
+  await click("dir", "src/sub");
+  await get("file", "src/sub/driver.c").waitFor();
+});
+test("SSH tree drains after an error and shares in-flight reads across collapse", async t => {
+  const { p, click, get, reads, release } = await queuedTree(t);
+  await p.evaluate(() => { mock.failPath = "/home"; mock.failChild = "slow"; });
+  await click("dir", "slow");
+  await click("dir", "slow");
+  await click("dir", "src");
+  assert.deepEqual(await reads(), ["slow"]);
+  await release("slow");
+  await get("dir", "src/sub").waitFor();
+  await click("retryDirectory", "slow");
+  await get("file", "slow/driver.c").waitFor();
+  assert.deepEqual(await reads(), ["slow", "src", "slow"]);
+});
+test("SSH tree drops removed paths on refresh before sending queued reads", async t => {
+  const { p, click, get, reads, release } = await queuedTree(t);
+  await click("dir", "src");
+  await p.evaluate(() => mock.missing = true);
+  await click("refresh");
+  await get("dir", "src").waitFor({state: "hidden"});
+  await release("slow");
+  assert.deepEqual(await reads(), ["slow"]);
+  await p.evaluate(() => mock.missing = false);
+  await click("refresh");
+  await click("dir", "src");
+  await get("dir", "src/sub").waitFor();
+});
+test("SSH tree discards waiting opens when switching projects", async t => {
+  const { p, click, get, open, reads, release } = await queuedTree(t);
+  await click("dir", "src");
+  await open();
+  await click("dir", "src");
+  await get("file", "src/driver.c").waitFor();
+  await release("slow");
+  assert.deepEqual(await reads(), ["slow", "src"]);
+  await click("projects");
+  await p.locator('dialog [data-action=recent][data-value="1"]').click();
+  assert.equal(await get("dir", "src").getAttribute("aria-expanded"), "false");
+  await click("dir", "src");
+  await get("dir", "src/sub").waitFor();
 });
 test("content search navigates to the matched line and returns to previous file", async (t) => {
   const { p, open, click, current } = await app(t);
@@ -1932,6 +2023,32 @@ test("a slow search queues only the newest explicit query across reopen", async 
   await get('result').waitFor();
   assert.deepEqual(await calls(), ['one','four']);
 });
+test('tree distinguishes the active source from a hovered peer in both themes', async t => {
+  const { open, get, click, p } = await app(t);
+  await open(); await click('file','a.c');
+  for (const dark of [false,true]) {
+    if (dark) await click('theme');
+    await get('file','b.c').hover();
+    const colors = await p.locator('#list [data-action=file]').evaluateAll(nodes =>
+      nodes.map(n => [n.dataset.value, n.classList.contains('on'), getComputedStyle(n).backgroundColor]));
+    assert.deepEqual(colors.filter(row => row[1]).map(row => row[0]), ['a.c']);
+    assert.notEqual(colors[0][2], colors[1][2]);
+  }
+});
+
+test('content preview keeps short statements intact and highlights original Unicode text', async t => {
+  const { open, click, p, get } = await app(t);
+  await open();
+  const lines = ['static int main_probe(void) {', 'İİ中 probe();', '👩‍💻'.repeat(8)+'İ'.repeat(24)+'Probe();'];
+  await p.evaluate(lines => mock.hits = lines.map((s,i)=>['a.c',i+1,s]),lines);
+  await click('search'); await p.selectOption('dialog select','body');
+  await p.fill('dialog [name=term]','probe'); await p.keyboard.press('Enter'); await get('result','2').waitFor();
+  const snippets = await p.locator('#results code').allTextContents();
+  assert.equal(snippets[0],lines[0]); assert.equal(snippets[1],lines[1]);
+  assert.deepEqual(await p.locator('#results mark').allTextContents(),['probe','probe','Probe']);
+  assert.ok(snippets.every(s => s.isWellFormed()));
+});
+
 test("content preview shows a late literal match even in a short window", async t => {
   const { open, click, p, get } = await app(t);
   await open();
@@ -2235,6 +2352,104 @@ test('source preview supports keyboard search and returns after switching projec
   assert.equal(await current(),'b.c');
 });
 
+// Count the real editor models, including hidden projects. Enable the global API in the mock only.
+const modelCount = p => p.evaluate(() => monaco.editor.getModels().length);
+test('editor models release replaced previews, reloads and explicitly discarded drafts', async t => {
+  const ui = await app(t), {p, open, click} = ui;
+  await open();
+  for (const path of ['a.c','b.c','c.c','a.c']) {
+    await previewFile(ui, path);
+    await click('reload');
+    assert.equal(await modelCount(p), 1);
+  }
+  await p.keyboard.type('draft');
+  await previewFile(ui,'c.c');
+  await click('untab','0');
+  await p.keyboard.press('Escape');
+  assert.equal(await modelCount(p), 2);
+  await click('untab','0');
+  await p.getByRole('button',{name:'放弃修改'}).click();
+  await click('untab','0');
+  assert.equal(await modelCount(p), 0);
+});
+test('editor models reuse a Git preview independently from source previews and pinned snapshots', async t => {
+  const ui = await app(t), {p, open, click, current} = ui;
+  await open();
+  await previewFile(ui,'a.c');
+  await click('git');
+  await click('work','0,0');
+  await click('work','0,0');
+  await click('stage','0,0');
+  assert.equal(await modelCount(p), 2);
+  assert.match(await current(), /已暂存.*kernel\/a.c/);
+  await p.locator('.tab.on [data-action=pinTab]').click();
+  await click('work','1,0');
+  assert.match(await current(), /未暂存.*vendor\/a.c/);
+  await click('history','0');
+  await click('commit','0');
+  assert.equal(await modelCount(p), 3);
+  await click('tree');
+  await previewFile(ui,'b.c');
+  assert.equal(await modelCount(p), 3);
+  await click('tab','1');
+  assert.match(await current(), /已暂存.*kernel\/a.c/);
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getValue()), 'staged delta');
+  for (let i=0;i<3;i++) await click('untab','0');
+  assert.equal(await modelCount(p), 0);
+});
+async function browseProjects(p, count) {
+  // Use the same controls without animation delays when exercising the whole navigation history.
+  await p.evaluate(async count => {
+    const click = a => document.querySelector('[data-action='+a+']').click();
+    for (let i=1;i<=count;i++) {
+      click('projects');
+      document.querySelector('dialog [data-action=local]').click();
+      document.querySelector('dialog [name=root]').value = '/visit'+i;
+      document.querySelector('dialog form').requestSubmit();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      click('previewFile');
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (!document.querySelector('.tab.on.preview') || document.querySelector('#top [data-action=projects]').innerText !== 'visit'+i)
+        throw Error('Failed to open preview in visit'+i);
+    }
+  }, count);
+}
+test('editor models keep older drafts accessible outside recents with undo and save intact', async t => {
+  const {p, open, click, current} = await app(t);
+  await open();
+  await click('file','a.c');
+  await p.keyboard.type('draft');
+  await browseProjects(p, 13);
+  await click('projects');
+  const entry = p.locator('dialog .row').filter({hasText:'boardA'});
+  assert.equal(await entry.count(), 1);
+  assert.match(await entry.innerText(), /未保存/);
+  assert.equal(await p.evaluate(() => JSON.parse(localStorage.recent).length),12);
+  await entry.click();
+  assert.equal(await current(), 'a.c');
+  await p.keyboard.press('Control+z');
+  assert.equal(await p.locator('.dirtyMark').count(),0);
+  await p.keyboard.press('Control+y');
+  await click('save');
+  const write = await p.evaluate(() => mock.calls.find(q => q.op==='save'));
+  assert.equal(write.root,'/boardA');
+  assert.match(write.text,/^draft/);
+});
+test('editor models release inactive projects outside history but protect pending saves', async t => {
+  const {p, release, writes, type} = await draft(t);
+  await type('keep');
+  await browseProjects(p, 46);
+  assert.equal(await modelCount(p), 42); // 40 history entries, active preview, pending draft
+  await release('first');
+  await p.evaluate(() => window.requestExit());
+  assert.match(await p.innerText('dialog'), /boardA.*a.c/);
+  await p.keyboard.press('Escape');
+  await p.keyboard.press('Control+o');
+  await p.locator('dialog .row').filter({hasText:'boardA'}).click();
+  await p.keyboard.press('Control+s');
+  assert.match((await writes()).at(-1).text, /v1keep$/);
+});
+
 async function previewHistory(t) {
   const ui = await app(t);
   await ui.open();
@@ -2501,4 +2716,49 @@ test('search distinguishes a hovered row from the keyboard selection in both the
     assert.notEqual(selected[0],hovered[0]);assert.notEqual(selected[1],hovered[1]);
     await p.keyboard.press('Enter');assert.equal(await current(),'a.c');
   }
+});
+
+test('result stepping opens previews without rescanning, retains edits and uses selection across return', async t => {
+  const ui = await app(t), {p,open,current,get,click} = ui;
+  await open(); await searchFor(ui, [['a.c',1,''],['a.c',3,''],['b.c',2,''],['c.c',1,'']]);
+  await p.keyboard.type('draft'); await p.locator('.dirtyMark').waitFor();
+  await p.keyboard.press('F4'); assert.match(await p.innerText('#status'),/行 3，列 1/);
+  assert.equal(await get('pinTab').count(),0);
+  await p.keyboard.press('F4'); assert.equal(await current(),'b.c');
+  assert.match(await p.innerText('#status'),/行 2，列 1/); await get('pinTab').waitFor();
+  await p.keyboard.press('F4'); assert.equal(await current(),'c.c');
+  assert.equal(await p.locator('#tabs .tab').count(),2);
+  await p.keyboard.press('F4'); assert.equal(await current(),'c.c');
+  assert.match(await p.innerText('#toast'),/最后/);
+  await p.keyboard.press('Shift+F4'); assert.equal(await current(),'b.c');
+  await p.keyboard.press('Control+Shift+f'); assert.equal(await get('result','2').getAttribute('aria-selected'),'true');
+  await p.keyboard.press('Escape'); await p.keyboard.press('Alt+ArrowLeft'); assert.equal(await current(),'c.c');
+  await click('tab','0'); await p.keyboard.press('Control+s');
+  assert.ok(await p.evaluate(()=>mock.calls.some(q=>q.op==='save'&&q.path==='a.c'&&q.text.includes('draft'))));
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').length),1);
+});
+test('result stepping skips a missing hit on the next keystroke and ignores stale reads', async t => {
+  const ui=await app(t),{p,open,current,hold,waiting,release}=ui; await open();
+  await searchFor(ui,[['a.c',1,''],['lost.c',1,''],['b.c',1,''],['c.c',2,'']]);
+  await p.evaluate(()=>mock.deleted='lost.c'); await p.keyboard.press('F4');
+  assert.equal(await current(),'a.c'); assert.match(await p.innerText('#toast'),/文件不存在/);
+  await hold('late',{op:'read',path:'b.c'}); await p.keyboard.press('F4'); await waiting('late');
+  await p.keyboard.press('F4'); assert.equal(await current(),'c.c'); await release('late');
+  assert.equal(await current(),'c.c'); assert.equal(await p.locator('#tabs .tab').count(),2);
+  await open('/boardB'); await p.keyboard.press('F4'); assert.equal(await p.locator('#tabs .tab').count(),0);
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='read'&&q.root==='/boardB').length),0);
+});
+test('result stepping leaves the terminal, serial fields, dialogs and IME alone',async t=>{
+  const ui=await app(t),{p,click,release,current}=ui;await startSerial(ui);await release('connect');
+  await searchFor(ui,[['a.c',1,''],['b.c',1,'']]);
+  for(const field of ['#line','#filter','#eol']){
+    await p.focus(field); await p.keyboard.press('F4'); await p.keyboard.press('Shift+F4');
+    assert.equal(await current(),'a.c');assert.ok(await p.locator(field).evaluate(e=>document.activeElement===e));
+  }
+  await click('shell');await release('connect');await p.locator('.xterm-helper-textarea').focus();
+  await p.keyboard.press('F4');await p.keyboard.press('Shift+F4');assert.equal(await current(),'a.c');
+  await click('search');await p.keyboard.press('F4');assert.equal(await current(),'a.c');await p.keyboard.press('Escape');
+  await click('tab','0');await p.evaluate(()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'F4',isComposing:true,bubbles:true})));
+  await p.keyboard.press('Control+F4');assert.equal(await current(),'a.c');
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='read'&&q.path==='b.c').length),0);
 });

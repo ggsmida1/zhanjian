@@ -140,6 +140,45 @@ class Directory(unittest.TestCase):
         self.assertIn('needle', items[0][2])
         self.assertLessEqual(len(items[0][2]), 160)
 
+    def test_search_unbuffered_short_read_and_append(self):
+        import io
+        path = self.root / 's.c'
+        data = b'abc Needle'
+        path.write_bytes(data)
+
+        class Reader(io.BytesIO):
+            def read(self, size):
+                reads.append(size)
+                return super().read(min(size, chunk))
+
+        for content, chunk, found in [(data, 100, True), (data, 3, True),
+                                      (data[:3], 100, False), (b'x'*12+data, 3, True),
+                                      (b'x'*12+data, len(data), True),
+                                      (b'x'*12+data+b'\xff', 3, False),
+                                      (data+b'x'*22, 3, True), (data+b'x'*23, 3, False)]:
+            reads = []
+            stream = Reader(content)
+            with self.subTest(content=content, chunk=chunk), patch.object(host, 'LIMIT', 32), \
+                    patch.object(host, 'open', return_value=stream, create=True) as opened:
+                results = self.query('needle')
+                self.assertFalse(results['partial'])
+                self.assertEqual(bool(results['items']), found)
+                self.assertTrue(stream.closed)
+                opened.assert_called_once_with(str(path), 'rb', buffering=0)
+                if content == data and chunk == 100:
+                    self.assertEqual(reads, [len(data), 1])
+
+    def test_search_cancels_during_append(self):
+        import io
+        (self.root / 's.c').write_bytes(b'needle')
+        stream = io.BytesIO(b'needle' + b'x' * 200000)
+        with patch.object(host, 'open', return_value=stream, create=True), \
+                patch.object(host.time, 'monotonic', side_effect=lambda: stream.tell() / 1000):
+            result = host.search(self.root, dict(term='needle', content=True),
+                                 cancelled=lambda: stream.tell() > 100)
+        self.assertEqual(result, dict(items=[], partial=True, reason='cancelled', skipped=0))
+        self.assertTrue(stream.closed)
+
     def test_sparse_content_skips_unmatched_lines(self):
         # Count Python-level matching work, independent of disk and CPU speed.
         (self.root / 's.c').write_bytes(b'x\n' * 50000 + b'Needle x needle\n' + b'y\n' * 50000)
@@ -171,6 +210,16 @@ class Directory(unittest.TestCase):
         self.assertEqual([hit[1] for hit in self.query('needle')['items']], [1, 2, 3, 4])
         self.assertEqual(self.query('needle\nneedle')['items'], [])
 
+    def test_preview_keeps_hit_after_expanding_lowercase(self):
+        for prefix in ['İ' * 180, 'aİ中' * 180, 'i\u0307İ' * 180, 'abc' * 90,
+                       'İ' * 4096, 'a' * 4095 + 'İ' * 180]:
+            with self.subTest(prefix=prefix[:3]):
+                line = prefix + 'Needle' + 'z' * 200 + 'İ'
+                (self.root / 's.c').write_bytes(('x\r\n' + line).encode())
+                items = self.query('needle')['items']
+                start = len(prefix) - 56
+                self.assertEqual(items, [['s.c', 2, line[start:start + 160]]])
+
     def test_ignore_binary_and_invalid_utf8(self):
         (self.root / 'binary').write_bytes(b'find\x00me')
         (self.root / 'invalid').write_bytes(b'find\n' + b'x'*16000 + b'\xff')
@@ -196,13 +245,13 @@ class Directory(unittest.TestCase):
         last = self.root / 'b.c'
         params = dict(term='needle', content=True)
 
-        def slow_open(path, mode):
+        def slow_open(path, mode, **kwargs):
             nonlocal now
             if Path(path) == last:
                 now = 11.0
                 if data is None:
                     raise PermissionError('unreadable')
-            return open(path, mode)
+            return open(path, mode, **kwargs)
 
         with patch.object(host.time, 'monotonic', side_effect=lambda: now), \
                 patch.object(host, 'open', slow_open, create=True):

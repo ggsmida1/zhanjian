@@ -510,10 +510,12 @@ textarea {
   color: var(--sub);
   font-size: 12px;
 }
+.folderRow .row:not(.on):hover,
 #results [aria-selected=false]:hover {
   color: var(--ink);
   background: var(--soft);
 }
+.folderRow .row.on,
 #results [aria-selected=true] {
   box-shadow: inset 3px 0 var(--accent);
 }

@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.5") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.6") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -268,7 +268,7 @@ function head() {
           )
         : "") +
       btn("tasks", "", "ListFilter", "", "任务记录") +
-      btn("search", "", "Search", "", "搜索 Ctrl+P · 上次结果 Ctrl+Shift+F") +
+      btn("search", "", "Search", "", "搜索 Ctrl+P · 上次结果 Ctrl+Shift+F · 下一条 F4 · 上一条 Shift+F4") +
       btn("theme", "", dark ? "Sun" : "Moon", "", "主题") +
       btn(
         "toggle",
@@ -342,7 +342,7 @@ function tabs() {
           (w.file === f ? "on" : "") + (f.preview ? " preview" : "") +
           '">' +
           tabButton(f, j) +
-          (f.preview ? btn("pinTab", "", "Pin", "", "固定预览标签 · 编辑后自动固定", j) : "") +
+          (f.preview ? btn("pinTab", "", "Pin", "", f.ro ? "固定只读预览标签" : "固定预览标签 · 编辑后自动固定", j) : "") +
           btn("untab", "", "X", "", "关闭", j) +
           "</div>",
       )
@@ -410,11 +410,27 @@ function remember(stack = back, navigating = false) {
     head();
   }
 }
+function hasOpenFiles(x) {
+  return x.tabs.some(f => !f.preview || f.dirty || f.busy);
+}
+function releaseIdleProjects() {
+  const keep = new Set([...back, ...forward].map(entry => entry.w));
+  for (const target of recent) keep.add(workspaces.get(identity(target)));
+  for (const [key, x] of workspaces) {
+    if (x === w || keep.has(x) || hasOpenFiles(x)) continue;
+    // A preview-only project has no remaining route back to its models.
+    x.git = null;
+    for (const f of x.tabs) f.m.dispose();
+    workspaces.delete(key);
+  }
+}
 function switchTo(x, save = true) {
   historySeq++;
   opening++;
+  if (w && w !== x) cancelExpansions(w);
   if (w && save && x !== w) remember();
   w = x;
+  releaseIdleProjects();
   side = w.side ?? "tree";
   mode = "";
   big = false;
@@ -622,14 +638,25 @@ async function browseHost(path, mode = "browse", offset = 0) {
   }
 }
 function projects() {
+  const known = new Set(recent.map(identity));
+  const older = [...workspaces].filter(([key, x]) => !known.has(key) && hasOpenFiles(x));
+  function label(x) {
+    const tabs = workspaces.get(identity(x))?.tabs || [];
+    const dirty = tabs.filter(f => f.dirty).length;
+    return project(x) + (dirty ? " · " + dirty + " 个未保存" : "") +
+      (tabs.some(f => f.busy) ? " · 保存中" : "");
+  }
   form(
     "切换工程",
     "<div class=line>" +
       btn("local", "本地目录", "Laptop") +
       btn("remote", "SSH 工程", "Server") +
       "</div>" +
+      (older.length ? cap("其他已打开的工程") +
+        older.map(([key, x]) => item("resumeProject", label(x), address(x), "Folder", key)).join("") +
+        cap("最近的工程") : "") +
       recent
-        .map((x, i) => item("recent", project(x), address(x), "Folder", i))
+        .map((x, i) => item("recent", label(x), address(x), "Folder", i))
         .join(""),
   );
 }
@@ -702,7 +729,7 @@ async function openFile(path, {
   }
   if (track && (x.file || !preview) && (x.file !== f || line)) remember();
   if (!previous) {
-    const replace = preview && x.tabs.find(t => t.preview && !t.dirty && !t.busy);
+    const replace = preview && x.tabs.find(t => t.path && t.preview && !t.dirty && !t.busy);
     if (replace) {
       x.tabs.splice(x.tabs.indexOf(replace), 1, f);
       // Keep only a path and editor position. Re-read on history navigation.
@@ -788,8 +815,7 @@ function closeTab(i, discard = false) {
           closeTab(owner.tabs.indexOf(f), true);
       },
     );
-  back = back.filter((entry) => entry.file !== f);
-  forward = forward.filter((entry) => entry.file !== f);
+  forgetFile(f);
   w.tabs.splice(i, 1);
   if (w.file === f) {
     showFile(w.tabs[i] || w.tabs.at(-1));
@@ -799,14 +825,26 @@ function closeTab(i, discard = false) {
   tabs();
   head();
 }
+function forgetFile(f) {
+  back = back.filter((entry) => entry.file !== f);
+  forward = forward.filter((entry) => entry.file !== f);
+}
 function preview(x, title, text, seq, g) {
   if (x !== w || seq !== tabSeq || x.git !== g) return;
   const f = {
     title,
     ro: true,
+    preview: true,
     m: monaco.editor.createModel(text || "没有可显示的文本差异", "plaintext"),
   };
-  x.tabs.push(f);
+  // Git snapshots cannot be recreated by reading a source file.
+  const index = x.tabs.findIndex(t => t.preview && !t.path);
+  if (index >= 0) {
+    const [previous] = x.tabs.splice(index, 1, f);
+    forgetFile(previous);
+    previous.m.dispose();
+    head();
+  } else x.tabs.push(f);
   showFile(f);
 }
 const directoryPage = 250;
@@ -1047,14 +1085,65 @@ function cacheDirectory(x, path, data) {
     for (const key of store.keys()) {
       if (!key || !key.startsWith(prefix)) continue;
       const child = key.slice(prefix.length).split("/", 1)[0];
-      if (!children.has(child)) store.delete(key);
+      if (!children.has(child)) {
+        if (store === x.pending) cancelExpansions(x, key);
+        store.delete(key);
+      }
     }
   }
   x.dirs.set(path, items);
 }
+// The SSH worker reads one directory at a time per host. Keep waiting opens
+// here so a collapse can withdraw them before crossing IPC. Never abort a
+// running read: a quick reopen can share its promise and cache the result.
+const treeQueues = new Map();
+function queueExpansion(x, path, read) {
+  const host = x.host;
+  let queue = treeQueues.get(host);
+  if (!queue) treeQueues.set(host, queue = new Set());
+  // Same limit as the worker: one active and 32 waiting.
+  if (queue.size >= 33) return Promise.reject("目录请求过多，请稍后重试");
+  return new Promise((resolve, reject) => {
+    const job = {
+      x, path, waiting: true,
+      async start() {
+        job.waiting = false;
+        clearTimeout(timer);
+        try {
+          resolve(await read());
+        } catch (e) {
+          reject(e);
+        } finally {
+          queue.delete(job);
+          if (queue.size) queue.values().next().value.start();
+          else treeQueues.delete(host);
+        }
+      },
+      cancel(error = null) {
+        clearTimeout(timer);
+        queue.delete(job);
+        if (error) reject(error);
+        else resolve(null);
+      },
+    };
+    const timer = setTimeout(() => job.cancel("目录查询超时，请重试"), 25000);
+    queue.add(job);
+    if (queue.size === 1) job.start();
+  });
+}
+function cancelExpansions(x, path) {
+  for (const job of treeQueues.get(x.host) || []) {
+    if (job.waiting && job.x === x && (!path || job.path === path || job.path.startsWith(path + "/"))) {
+      x.expanded.delete(job.path);
+      x.pending.delete(job.path);
+      job.cancel();
+    }
+  }
+}
 async function directory(path, force = false, x = w, options = {}, pager = null) {
   if (!force && x.expanded.has(path)) {
     x.expanded.delete(path);
+    cancelExpansions(x, path);
     panel();
     return;
   }
@@ -1077,7 +1166,8 @@ async function directory(path, force = false, x = w, options = {}, pager = null)
     return;
   }
   x.errors.delete(path);
-  const pending = api(x, "ls", path, x.host ? {limit: directoryPage, ...options} : {})
+  const read = () => api(x, "ls", path, x.host ? {limit: directoryPage, ...options} : {});
+  const pending = (x.host && !force && !options.anchor ? queueExpansion(x, path, read) : read())
     .then((data) => {
       if (x.pending.get(path) !== pending) return;
       cacheDirectory(x, path, data);
@@ -1191,11 +1281,40 @@ dialog.addEventListener("close", () => {
   if (!dialog.open) cancelActiveSearch();
 });
 function previewMatch(text, term) {
-  const at = text.toLowerCase().indexOf(term.toLowerCase());
+  const folded = text.toLowerCase(), query = term.toLowerCase();
+  const at = folded.indexOf(query);
   if (at < 0) return esc(text);
-  const start = Math.max(0, at - 12);
-  return (start ? "…" : "") + esc(text.slice(start, at)) + "<mark>" +
-    esc(text.slice(at, at + term.length)) + "</mark>" + esc(text.slice(at + term.length));
+  let left = at, right = at + query.length;
+  // Map both edges back to the original snippet when folding expands a letter.
+  if (folded.length !== text.length) {
+    let offset = 0, index = 0;
+    for (const c of text) {
+      const next = offset + c.toLowerCase().length;
+      if (offset <= at && at < next) left = index;
+      index += c.length;
+      if (next >= at + query.length) { right = index; break; }
+      offset = next;
+    }
+  }
+  const prefix = Array.from(text.slice(0, left));
+  const before = prefix.length <= 24 ? prefix.join("") : "…" + prefix.slice(-12).join("");
+  return esc(before) + "<mark>" + esc(text.slice(left, right)) + "</mark>" + esc(text.slice(right));
+}
+async function stepResult(delta) {
+  const snapshot = w?.lastSearch;
+  const items = snapshot?.response.items;
+  if (!items?.length) return;
+  const index = snapshot.selected + delta;
+  if (index < 0 || index >= items.length) {
+    notify(index < 0 ? "已到首个搜索结果" : "已到最后一个搜索结果");
+    return;
+  }
+  // Advance before I/O so a missing file can be passed with one more keystroke.
+  snapshot.selected = index;
+  const [path, line] = items[index];
+  const opened = await openFile(path, { line, track: true, preview: true });
+  if (opened && snapshot === w?.lastSearch && index === snapshot.selected)
+    notify("上次搜索 · " + (index + 1) + " / " + items.length);
 }
 function search(scope = "", resume = false) {
   const x = w;
@@ -1265,7 +1384,7 @@ function search(scope = "", resume = false) {
     const count = r.items.length ? r.items.length + " 个结果" : r.partial ? "已查范围内暂无匹配" : "未找到匹配项";
     if (restored) notes.unshift("上次结果 · 文件可能已变化");
     state.textContent = [...notes, count].join(" · ") +
-      (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览" : "");
+      (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览　打开后 F4 下一条，Shift+F4 上一条" : "");
     box.innerHTML = r.items.map(([path, line, snippet], i) =>
       '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
       '" data-action=result data-value="' + i + '" title="' + esc(path) + '">' + ICONS.FileCode2 +
@@ -2017,6 +2136,14 @@ async function action(a, v = "") {
     dialog.close();
   if (a === "projects") return projects();
   if (a === "local" || a === "remote") return openForm(a === "remote");
+  if (a === "resumeProject") {
+    const x = workspaces.get(v);
+    if (x) {
+      dialog.close();
+      switchTo(x);
+    }
+    return;
+  }
   if (a === "recent") {
     const target = recent[+v];
     const known = workspaces.get(identity(target));
@@ -2318,7 +2445,7 @@ async function action(a, v = "") {
     const seq = ++tabSeq;
     preview(
       x,
-      id.slice(0, 8),
+      id.slice(0, 8) + " · " + h.repo,
       await api(x, "show", h.repo, { commit: id }),
       seq,
       g,
@@ -2337,7 +2464,7 @@ async function action(a, v = "") {
       stage = a === "stage" || (a === "changed" && a1.state === "D ");
     preview(
       x,
-      (stage ? "已暂存 · " : "未暂存 · ") + base(a1.name),
+      (stage ? "已暂存 · " : "未暂存 · ") + join(r.path, a1.name),
       await api(x, "diff", r.path, {
         stage,
         name: a1.name,
@@ -2357,6 +2484,14 @@ document.addEventListener(
   "keydown",
   (e) => {
     if (dialog.open || e.isComposing) return;
+    if (e.key === "F4" && !e.altKey && !e.ctrlKey && !e.metaKey && e.keyCode !== 229 &&
+        w?.lastSearch?.response.items.length && !e.target.closest(
+          "#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) stepResult(e.shiftKey ? -1 : 1).catch(notify);
+      return;
+    }
     if (e.key === "Enter" && e.target.id === "line") {
       e.preventDefault();
       send().catch(notify);
