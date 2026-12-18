@@ -755,7 +755,7 @@ function tree(folder = "", depth = 0) {
             (w.errors.has(path)
               ? btn(
                   "retryDirectory",
-                  "读取失败 · 重试",
+                  w.dirs.has(path) ? "读取失败，显示缓存 · 重试" : "读取失败 · 重试",
                   "RefreshCw",
                   "bad row",
                   w.errors.get(path),
@@ -1611,7 +1611,8 @@ async function action(a, v = "") {
     if (target.refreshing) return;
     target.refreshing = true;
     try {
-      for (const path of [...target.expanded]) {
+      for (const path of [...target.expanded].sort((a,b) => a.length - b.length)) {
+        if ([...target.errors.keys()].some(parent => path.startsWith(parent + "/"))) continue;
         if (w !== target || side !== "tree") break;
         if (path && !$("list").querySelector('[data-action="dir"][aria-expanded="true"][data-value="' + CSS.escape(path) + '"]')) continue;
         await directory(path, true, target);

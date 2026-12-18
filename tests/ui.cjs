@@ -47,7 +47,7 @@ function installMock() {
       case "aliases":
         return ["lab-a", "lab-b"];
       case "ls":
-        if (window.mock.failPath === q.root) {
+        if (window.mock.failPath === q.root && (!mock.failChild || mock.failChild === q.path)) {
           window.mock.failPath = null;
           throw Error("模拟目录失败");
         }
@@ -791,4 +791,14 @@ test("failed root refresh marks stale cache and stops descendant requests", asyn
   await click("retryDirectory");
   assert.equal(await get("retryDirectory").count(),0);
   assert.equal(await get("moreFiles").count(),1);
+});
+
+test("failed branch suppresses reads below cached children", async (t) => {
+  const {p,click,get} = await largeTree(t);
+  await click("dir","src/sub");
+  await get("file","src/sub/driver.c").waitFor();
+  await p.evaluate(()=>{mock.failPath="/boardA";mock.failChild="src";mock.calls.length=0});
+  await click("refresh");
+  await get("retryDirectory").waitFor();
+  assert.deepEqual(await p.evaluate(()=>mock.calls.filter(q=>q.op==="ls").map(q=>q.path||"")),["","src"]);
 });
