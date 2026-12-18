@@ -1,3 +1,4 @@
+import { diagnostic as diag } from "./diagnostic.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 import "monaco-editor/esm/vs/basic-languages/cpp/cpp.contribution.js";
 import "monaco-editor/esm/vs/basic-languages/python/python.contribution.js";
@@ -198,7 +199,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.4") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.5") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -324,7 +325,7 @@ function tabs() {
     .querySelector(".tab.on")
     ?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
-function showFile(f, line = 0) {
+function showFile(f, line = 0, column = 1) {
   tabSeq++;
   if (w.file && ed.getModel() === w.file.m) w.file.view = ed.saveViewState();
   w.file = f;
@@ -354,7 +355,7 @@ function showFile(f, line = 0) {
   ed.layout();
   if (f.view) ed.restoreViewState(f.view);
   if (line) {
-    ed.setPosition({ lineNumber: line, column: 1 });
+    ed.setPosition({ lineNumber: line, column });
     ed.revealLineInCenter(line);
   }
   ed.focus();
@@ -575,7 +576,7 @@ function projects() {
         .join(""),
   );
 }
-async function openFile(path, line = 0, force = false) {
+async function openFile(path, line = 0, force = false, column = 1) {
   const x = w,
     seq = ++tabSeq;
   let f = x.tabs.find((a) => a.path === path);
@@ -631,7 +632,7 @@ async function openFile(path, line = 0, force = false) {
     big = false;
     displayTool();
   }
-  showFile(f, line);
+  showFile(f, line, column);
   if (side === "tree") panel();
   return true;
 }
@@ -1047,8 +1048,6 @@ function build() {
     },
   );
 }
-const diag = (line) =>
-  line.match(/(?:^|\s)((?:[A-Za-z]:)?[^\s:]+\.[\w+]+):(\d+)(?::\d+)?:/);
 function append(t, text, flush = false) {
   let a = (t.carry + text).split(/\r?\n/);
   t.carry = a.pop() || "";
@@ -1058,7 +1057,7 @@ function append(t, text, flush = false) {
   }
   for (let l of a) {
     l = l.replace(/\x1b\[[\d;]*m/g, "");
-    if (!t.serial && !t.first && diag(l) && /error|错误/i.test(l)) t.first = l;
+    if (!t.serial && !t.first && diag(l)?.error) t.first = l;
     t.lines.push(
       t.serial ? "[" + new Date().toLocaleTimeString() + "] " + l : l,
     );
@@ -1114,7 +1113,7 @@ async function jump(line) {
   let m = diag(line);
   if (!m) return;
   const t = active;
-  let path = m[1].replaceAll("\\", "/"),
+  let path = m.path.replaceAll("\\", "/"),
     root = t.root.replaceAll("\\", "/").replace(/\/$/, "");
   if (path.startsWith(root + "/")) path = path.slice(root.length + 1);
   let x = workspaces.get(identity(t));
@@ -1122,11 +1121,11 @@ async function jump(line) {
     if (x) switchTo(x);
     else if (!(await enter(t))) return;
   } else remember();
-  if (!(await openFile(path, +m[2]))) return;
+  if (!(await openFile(path, m.line, false, m.column))) return;
   mode = "";
   displayTool();
   head();
-  notify("显示当前工作树 · " + path + " 第 " + m[2] + " 行");
+  notify("显示当前工作树 · " + path + " 第 " + m.line + " 行");
 }
 function tool(next) {
   mode = next;

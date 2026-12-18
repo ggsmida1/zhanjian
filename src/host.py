@@ -220,7 +220,7 @@ with open(folder/'output','ab',buffering=0) as log:
     try:
         cmd=sys.stdin.buffer.read().decode()
         args=['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',
-              '[Console]::OutputEncoding=[Text.Encoding]::UTF8; '+cmd+'\nif (!$?) {exit 1}'] if os.name=='nt' else ['bash','-lc',cmd]
+              '[Console]::OutputEncoding=[Text.Encoding]::UTF8; '+cmd+'\nif (!$?) {if ($LASTEXITCODE) {exit $LASTEXITCODE}; exit 1}'] if os.name=='nt' else ['bash','-lc',cmd]
         code=subprocess.call(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     except Exception as e:
         log.write(str(e).encode())
@@ -236,6 +236,7 @@ def task(q, root):
     folder = Path.home()/'.cache'/'bsp-workbench'/ident
     if q['op'] == 'start':
         folder.mkdir(mode=0o700, parents=True)
+        (folder/'project').write_text(str(root), encoding='utf8')
         (folder/'output').touch()
         proc = sp.Popen([sys.executable, '-I', '-c', RUN, str(folder)], cwd=root,
                         stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
@@ -243,12 +244,21 @@ def task(q, root):
         proc.stdin.write(q['command'].encode())
         proc.stdin.close()
         return ident
+    # Older builds did not store a project path.
+    project = folder/'project'
+    if project.exists() and Path(project.read_text(encoding='utf8')) != root:
+        raise ValueError('构建日志不属于当前工程')
     offset = int(q['offset'])
     done = folder/'exit'
     pulse = folder/'pulse'
     code = int(done.read_text()) if done.exists() else None
-    active = pulse.exists() and time.time()-float(pulse.read_text()) < 12
+    active = False
+    if code is None and pulse.exists():
+        last = float(pulse.read_text())
+        active = 0 <= time.time() - last < 12
     with open(folder/'output', 'rb') as f:
+        if not 0 <= offset <= os.fstat(f.fileno()).st_size:
+            raise ValueError('构建日志位置无效，请从头读取')
         f.seek(offset)
         data = f.read(262144)
         return dict(chunk=base64.b64encode(data).decode(), offset=f.tell(),
@@ -258,6 +268,8 @@ def task(q, root):
 def handle(q):
     op = q['op']
     root = Path(q['root']).expanduser()
+    if op == 'poll' and root.is_absolute():
+        return task(q, root.resolve())
     if not root.is_absolute() or not root.is_dir():
         raise ValueError('请输入存在的工程绝对路径')
     root = root.resolve()
@@ -300,7 +312,7 @@ def handle(q):
             options.append('--find-renames' if layer == 'R' else '--find-copies')
         return git(p, '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
                    *options, '--', *paths)
-    if op in ('start','poll'):
+    if op == 'start':
         return task(q,root)
     raise ValueError('不支持的操作')
 
