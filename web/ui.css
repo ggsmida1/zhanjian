@@ -236,7 +236,7 @@ aside {
 .tab [data-action=pinTab] { padding: 4px; color: var(--accent); }
 .tabParent {
   flex: none;
-  max-width: 45%;
+  max-width: 90px;
   color: var(--sub);
 }
 .dirtyMark {

@@ -1,6 +1,6 @@
 {
   "name": "bsp-workbench",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "private": true,
   "scripts": {
     "ui": "node build.mjs",

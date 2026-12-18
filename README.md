@@ -1,4 +1,4 @@
-# Workbench 0.2.14 · Windows x64 试用版
+# Workbench 0.2.15 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
@@ -54,6 +54,13 @@
 ## 开发
 
 Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。早期讨论和当前产品规划分开保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.2.15 更新
+
+- 预览还在读取时按 Ctrl+F，后续输入留在文件内查找框。使用 Ctrl+P 预览后继续在原查找框输入，也会取消这次跳转。
+- 用 Alt+左、Alt+右返回同一批搜索结果后，Ctrl+Shift+F 和 F4 会跟到恢复的位置。重读内容没变的文件后也能继续。
+- SSH 恢复旧预览遇到短暂超时，可按提示再后退或前进一次。再次失败会跳过这一条并留在当前文件。
+- 同名文件标签优先显示长目录名中有区别的部分，悬停可看完整相对路径。继续阅读时，及时释放已离开历史和最近列表的旧工程预览。
 
 ## 0.2.14 更新
 

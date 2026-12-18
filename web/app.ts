@@ -66,7 +66,7 @@ const $ = (id) => document.getElementById(id),
     invoke("api", { q: { host: w.host, root: w.root, op, path, ...more } }),
   io = (id, op, opts = {}) => invoke("io", { q: { id, op, ...opts } }),
   bytes = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
-let toastTimer, formHandler;
+let toastTimer, resultToast, formHandler;
 const dialog = $("dialog");
 function notify(e, background = false) {
   let t = String(e?.message || e).slice(0, 500);
@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.14") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.15") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -353,6 +353,13 @@ for (const type of ["keydown", "input", "paste", "compositionstart", "pointerdow
 ed.onDidChangeModelContent(nextTabRequest);
 // An explicit selection, even without edits, establishes the next typing target.
 ed.onDidChangeCursorSelection(e => { if (e.source === "keyboard") nextTabRequest(); });
+// Ctrl+F can take focus during a read. A dialog may also restore find focus
+// before a preview starts, so protect subsequent typing in that field too.
+for (const type of ["focusin", "input"]) {
+  $("editor").addEventListener(type, e => {
+    if (e.target.closest(".find-widget")) nextTabRequest();
+  }, true);
+}
 $("editor").addEventListener("compositionstart", nextTabRequest, true);
 // Clicking back into the editor supersedes any pending file or folder navigation.
 $("editor").addEventListener("pointerdown", nextTabRequest, true);
@@ -364,7 +371,26 @@ function tabParent(file) {
   let depth = 1;
   while (depth < parent.length && peers.some(f => f.path.endsWith("/" + parent.slice(-depth).join("/") + "/" + file.title) ||
     f.path === parent.slice(-depth).join("/") + "/" + file.title)) depth++;
-  return " · " + (parent.slice(-depth).join("/") || ".");
+  const suffix = parent.slice(-depth);
+  const label = suffix.join("/") || ".";
+  if (!suffix.length || (label.length <= 14 && suffix[0].length <= 9)) return " · " + label;
+  // The outermost component of this shortest suffix distinguishes the tabs.
+  const part = Array.from(suffix[0]);
+  if (part.length <= 9) return " · " + suffix[0] + (depth > 1 ? "/…" : "");
+  // Find the nearest namesake even when a third directory diverges much earlier.
+  let start = 0;
+  const tail = suffix.slice(1).join("/");
+  for (const peer of peers) {
+    const dirs = peer.path.split("/").slice(0, -1);
+    if (dirs.length < depth || dirs.slice(dirs.length - depth + 1).join("/") !== tail) continue;
+    const sibling = Array.from(dirs.at(-depth));
+    let i = 0;
+    while (i < part.length && part[i] === sibling[i]) i++;
+    start = Math.max(start, i);
+  }
+  const offset = Math.min(Math.max(0, start - 1), part.length - 7);
+  return " · " + (offset ? "…" : "") + part.slice(offset, offset + 7).join("") +
+    (offset + 7 < part.length ? "…" : "");
 }
 function tabButton(f, j) {
   const parent = tabParent(f), title = esc(f.path || f.title);
@@ -404,6 +430,8 @@ function clearStaleSelection() {
 }
 function showFile(f, line = 0, column = 1, result = null) {
   nextTabRequest();
+  if (resultToast && toastTimer === resultToast) $("toast").textContent = "";
+  resultToast = null;
   if (w.file && ed.getModel() === w.file.m) w.file.view = ed.saveViewState();
   w.file = f;
   syncTreeSelection();
@@ -453,7 +481,11 @@ function showFile(f, line = 0, column = 1, result = null) {
       ed.revealLineInCenter(ed.getPosition().lineNumber);
     }
     if (result?.term && !hit) notify("该行已找不到关键词，请重新搜索");
-    else if (result?.notice) notify(result.notice);
+    else if (result?.notice) {
+      notify(result.notice);
+      resultToast = toastTimer;
+    }
+    f.searchPosition = result?.position;
   }
   ed.focus();
   footer();
@@ -461,6 +493,7 @@ function showFile(f, line = 0, column = 1, result = null) {
 function remember(stack = back, navigating = false) {
   if (w) {
     if (w.file) w.file.view = ed.saveViewState();
+    const droppedProjects = !navigating && forward.some(entry => entry.w !== w);
     if (!navigating) forward.length = 0;
     stack.push({
       w,
@@ -472,13 +505,19 @@ function remember(stack = back, navigating = false) {
       shellId: shell?.id,
       view: w.file?.view,
       wrapSearch: w.file?.wrapSearch,
+      searchPosition: w.file?.searchPosition,
       modelId: w.file?.m.id,
       version: w.file?.m.getAlternativeVersionId(),
       hash: w.file?.dirty ? undefined : w.file?.hash,
     });
-    if (stack.length > 40) stack.shift();
+    const removed = stack.length > 40 ? stack.shift() : null;
     head();
+    return droppedProjects || (removed && removed.w !== w);
   }
+}
+function rememberFile() {
+  // Project switches collect after activating the target. In-place jumps have no such step.
+  if (remember()) releaseIdleProjects();
 }
 function hasOpenFiles(x) {
   return x.tabs.some(f => !f.preview || f.dirty || f.busy);
@@ -937,7 +976,10 @@ async function openFile(path, {
       preview: previous ? previous.preview : preview,
     };
     if (previous) {
-      if (previous.hash === f.hash) f.wrapSearch = previous.wrapSearch;
+      if (previous.hash === f.hash) {
+        f.wrapSearch = previous.wrapSearch;
+        f.searchPosition = previous.searchPosition;
+      }
       f.view = ed.getModel() === previous.m ? ed.saveViewState() : previous.view;
       x.tabs.splice(x.tabs.indexOf(previous), 1, f);
       for (const entry of [...back, ...forward]) if (entry.file === previous) entry.file = f;
@@ -954,7 +996,7 @@ async function openFile(path, {
       }
     });
   }
-  if (track && (x.file || !preview) && (x.file !== f || line)) remember();
+  if (track && (x.file || !preview) && (x.file !== f || line)) rememberFile();
   if (!previous) {
     const replace = preview && x.tabs.find(t => t.path && t.preview && !t.dirty && !t.busy);
     if (replace) {
@@ -1606,7 +1648,8 @@ function openResult(snapshot, index, preview, notice = "") {
   // Advance before I/O so a missing file can be passed with one more keystroke.
   snapshot.selected = index;
   const [path, line] = snapshot.response.items[index];
-  const result = { term: snapshot.content ? snapshot.term : "", notice };
+  const result = { term: snapshot.content ? snapshot.term : "", notice,
+    position: { id: snapshot.id, index } };
   return openFile(path, { line, track: true, preview, result });
 }
 async function stepResult(delta) {
@@ -1616,6 +1659,7 @@ async function stepResult(delta) {
   const index = snapshot.selected + delta;
   if (index < 0 || index >= items.length) {
     notify(index < 0 ? "已到首个搜索结果" : "已到最后一个搜索结果");
+    resultToast = toastTimer;
     return;
   }
   return openResult(snapshot, index, true, "上次搜索 · " + (index + 1) + " / " + items.length);
@@ -1677,7 +1721,7 @@ function search(scope = "", resume = false) {
           state.textContent = "搜索已取消";
           return false;
         }
-        x.lastSearch = { term: d.term, content, scope, response: r, selected: 0 };
+        x.lastSearch = { id: Symbol(), term: d.term, content, scope, response: r, selected: 0 };
         render(x.lastSearch, false);
       } catch (e) {
         if (current()) {
@@ -2026,7 +2070,7 @@ async function jump(line) {
   if (!x || x !== w) {
     if (x) switchTo(x);
     else if (!(await enter(t))) return;
-  } else remember();
+  } else rememberFile();
   if (!(await openFile(path, { line: m.line, column: m.column }))) return;
   mode = "";
   displayTool();
@@ -2596,6 +2640,7 @@ async function action(a, v = "") {
     const source = backwards ? back : forward;
     const b = source.at(-1);
     if (!b) return;
+    if (b.retryToast && b.retryToast === toastTimer) $("toast").textContent = "";
     let data;
     if (b.previewPath) {
       const seq = nextTabRequest(), navigation = historySeq;
@@ -2605,9 +2650,25 @@ async function action(a, v = "") {
         data = await api(b.w, "read", b.previewPath);
       } catch (e) {
         if (!stale()) {
+          const reason = String(e?.message || e);
+          const compact = s => {
+            const chars = Array.from(s);
+            return chars.length > 90 ? chars.slice(0, 24).join("") + "…" + chars.slice(-56).join("") : s;
+          };
+          const target = compact(address(b.w)) + " / " + compact(b.previewPath);
+          // Keep one manual retry for transient SSH failures without blocking older entries.
+          const summary = reason.replace(/，请(?:稍后)?重试$/, "");
+          if (b.w.host && !b.retryToast && ["文件读取超时，请重试", "只读请求中断或超时，请重试",
+            "目录请求过多，请稍后重试", "只读请求响应格式不正确，请重试"].includes(reason)) {
+            notify("无法恢复预览 · " + target + " · " + summary +
+              (backwards ? "，可再次后退重试" : "，可再次前进重试"));
+            b.retryToast = toastTimer;
+            return;
+          }
           source.pop();
           head();
-          notify("无法恢复预览 · " + b.previewPath + " · " + String(e));
+          notify("无法恢复预览 · " + target + " · " +
+            (b.retryToast ? summary + "，已跳过此记录" : reason));
         }
         return;
       } finally {
@@ -2639,6 +2700,11 @@ async function action(a, v = "") {
       }
       ed.restoreViewState(b.view);
       if (!unchanged) clearStaleSelection();
+      // Only a successfully restored view from this exact search can reposition F4.
+      f.searchPosition = b.searchPosition;
+      if (b.searchPosition && b.searchPosition.id === w.lastSearch?.id) {
+        w.lastSearch.selected = b.searchPosition.index;
+      }
     }
     // Reading history must leave typing in the restored editor, even with a terminal below it.
     displayTool(big || !w.file);

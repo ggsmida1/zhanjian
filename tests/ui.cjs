@@ -2973,6 +2973,36 @@ async function searchFor(ui, hits, pick = 0) {
   await p.keyboard.press("Enter");
   await click("result", String(pick));
 }
+for (const entry of ['F4', 'Ctrl+P', 'idle']) test('slow preview with editor find / ' + entry, async t => {
+  const ui = await app(t), { p, open, hold, waiting, release, current } = ui;
+  await open();
+  await searchFor(ui, [['a.c', 1, ''], ['b.c', 1, '']]);
+  await hold('preview', {op:'read', path:'b.c'});
+  if (entry === 'F4') {
+    await p.keyboard.press('F4');
+    await waiting('preview');
+  }
+  await p.keyboard.press('Control+f');
+  const query = p.locator('.find-widget :focus');
+  await query.waitFor();
+  if (entry !== 'F4') {
+    await p.keyboard.press('Control+p');
+    await p.fill('dialog [name=term]', 'c');
+    await p.keyboard.press('Enter');
+    await ui.get('result', '1').waitFor();
+    await p.keyboard.press('ArrowDown');
+    await p.keyboard.press('Control+Enter');
+    await waiting('preview');
+    await query.waitFor();
+  }
+  if (entry === 'Ctrl+P') await p.keyboard.type('ab');
+  await release('preview');
+  if (entry === 'idle') return assert.equal(await current(), 'b.c');
+  await p.keyboard.type('cd');
+  assert.equal(await p.locator('.dirtyMark').count(), 0);
+  assert.equal(await current(), 'a.c');
+  assert.equal(await query.inputValue(), entry === 'F4' ? 'cd' : 'abcd');
+});
 test("reveal current file expands only its ancestors, including paged entries", async (t) => {
   const ui = await app(t), { p, click, open, get } = ui;
   await open();
@@ -3438,6 +3468,22 @@ for (const reason of ['escape','close','keyword','type','scope']) {
   });
 }
 
+test('same-name tabs expose board identifiers beyond a shared long directory prefix', async t => {
+  const ui = await app(t), {p, open, get} = ui;
+  await p.setViewportSize({width:860,height:640}); await open();
+  const ids = ['rk3576','sg368z'];
+  const paths = ids.map(id=>'vendor/android_platform_for_'+id+'/drivers/media/i2c/sensor.c');
+  paths.push('vendor/other/drivers/media/i2c/sensor.c');
+  for (const path of paths) await searchFor(ui,[[path,1,'']]);
+  await p.keyboard.type('draft');
+  for (const [i,id] of ids.entries()) {
+    const tab = get('tab', String(i)), parent = tab.locator('.tabParent');
+    assert.equal(await tab.getAttribute('title'),paths[i]);
+    assert.ok((await parent.textContent()).includes(id));
+    assert.ok(await parent.evaluate(el=>el.scrollWidth <= el.clientWidth));
+  }
+  assert.ok(await p.locator('.tab.on .dirtyMark').isVisible());
+});
 test('long duplicate tab labels keep their distinguishing folder and draft visible', async t=>{
   const ui=await app(t), {p,open}=ui;
   await p.setViewportSize({width:810,height:580});
@@ -3646,6 +3692,43 @@ test('editor models release inactive projects outside history but protect pendin
   await p.locator('dialog .row').filter({hasText:'boardA'}).click();
   await p.keyboard.press('Control+s');
   assert.match((await writes()).at(-1).text, /v1keep$/);
+});
+
+test('editor models release previews when branching from an older project', async t => {
+  const ui = await app(t), {p, get, click, current} = ui;
+  await browseProjects(p, 16);
+  await p.evaluate(() => {
+    for (let i=0; i<15; i++) document.querySelector('[data-action=back]').click();
+  });
+  assert.equal(await get('projects').innerText(), 'visit1');
+  assert.equal(await modelCount(p), 16);
+  await previewFile(ui, 'c.c');
+  assert.equal(await get('forward').count(), 0);
+  assert.equal(await modelCount(p), 13); // active project and 12 recent ones
+  const files = await p.evaluate(() => monaco.editor.getModels().map(m => m.getLineContent(1)));
+  assert.deepEqual(files.sort(), ['// /visit1 c.c', ...Array.from({length:12}, (_, i) => '// /visit'+(i+5)+' a.c')].sort());
+  await click('back');
+  assert.equal(await current(), 'a.c');
+  await click('forward');
+  assert.equal(await current(), 'c.c');
+});
+test('editor models release old projects when in-project previews fill history', async t => {
+  const {p, click, current} = await app(t);
+  await browseProjects(p, 14);
+  const counts = await p.evaluate(async () => {
+    const counts = [];
+    // 13 project switches + 27 file jumps fill the 40-entry history.
+    for (let i=1; i<=29; i++) {
+      const file = i%2 ? 'b.c' : 'a.c';
+      document.querySelector('[data-action=previewFile][data-value="'+file+'"]').click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (i>=27) counts.push(monaco.editor.getModels().length);
+    }
+    return counts;
+  });
+  assert.deepEqual(counts, [14,13,12]); // projects 1 and 2 leave history in sequence
+  await click('back');
+  assert.equal(await current(), 'a.c');
 });
 
 async function previewHistory(t) {
@@ -4111,6 +4194,48 @@ test('a delayed content hit cannot change the newer selected match or notice', a
   }), 'probe');
 });
 
+test('result cursor follows back and forward in the same search, even on the same line number in another file', async t => {
+  const ui = await app(t), {p, open, current, get} = ui;
+  await open(); await searchFor(ui, [['a.c',1,''], ['a.c',2,''], ['b.c',2,''], ['c.c',3,'']]);
+  const press = key => p.keyboard.press(key);
+  const check = async (file,line,index) => {
+    assert.equal(await current(),file);
+    assert.ok((await p.innerText('#status')).includes('行 ' + line + '，'));
+    await press('Control+Shift+f');
+    assert.equal(await get('result',String(index)).getAttribute('aria-selected'),'true');
+    await press('Escape');
+  };
+  await press('F4'); await press('F4'); await press('F4');
+  await press('Alt+ArrowLeft'); await check('b.c',2,2);
+  await press('Alt+ArrowLeft'); await check('a.c',2,1);
+  await press('Alt+ArrowLeft'); await check('a.c',1,0);
+  await press('Alt+ArrowRight'); await check('a.c',2,1);
+  await press('F4'); await check('b.c',2,2);
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').length),1);
+});
+test('result cursor survives reloading an unchanged match and navigating away', async t => {
+  const ui = await app(t), {p, open, click, get} = ui;
+  await open(); await searchFor(ui, [['a.c',1,''], ['b.c',2,''], ['c.c',3,'']]);
+  await p.keyboard.press('F4'); await click('reload'); await p.keyboard.press('F4');
+  await p.keyboard.press('Alt+ArrowLeft'); await p.keyboard.press('Control+Shift+f');
+  assert.equal(await get('result','1').getAttribute('aria-selected'),'true');
+});
+test('result cursor dismisses obsolete end notices on return', async t => {
+  const ui = await app(t), {p,open,current} = ui;
+  await open(); await searchFor(ui, [['a.c',1,''], ['b.c',2,'']]);
+  await p.keyboard.press('F4'); await p.keyboard.press('F4');
+  assert.match(await p.textContent('#toast'), /最后/);
+  await p.keyboard.press('Alt+ArrowLeft'); assert.equal(await current(),'a.c');
+  assert.equal(await p.textContent('#toast'),'');
+});
+test('result cursor never restores the old index over a newer search with identical hits', async t => {
+  const ui = await app(t), {p, open, get} = ui;
+  await open();
+  const hits = [['a.c',1,''],['b.c',2,''],['c.c',3,'']];
+  await searchFor(ui, hits, 2); await searchFor(ui, hits, 0);
+  await p.keyboard.press('Alt+ArrowLeft'); await p.keyboard.press('Control+Shift+f');
+  assert.equal(await get('result','0').getAttribute('aria-selected'),'true');
+});
 test('result stepping opens previews without rescanning, retains edits and uses selection across return', async t => {
   const ui = await app(t), {p,open,current,get,click} = ui;
   await open(); await searchFor(ui, [['a.c',1,''],['a.c',3,''],['b.c',2,''],['c.c',1,'']]);
@@ -4316,4 +4441,82 @@ test('picker Tab back returns to the last row selected with arrows', async t => 
   await p.keyboard.press('Shift+Tab');
   assert.ok(await selected.evaluate(el => el === document.activeElement));
   assert.equal(await p.locator('#folders button[tabindex="0"]').count(), 1);
+});
+
+// Intercept just the next mock file read, after any held response is released.
+async function failHistoryRead(p, reason = '文件读取超时，请重试') {
+  await p.evaluate(message => {
+    Object.defineProperty(mock, 'deleted', {
+      configurable: true, get() { delete mock.deleted; throw Error(message); },
+    });
+  }, reason);
+}
+async function remoteHistory(t) {
+  const ui = await remoteFileTree(t, ['/boardB','/boardA']);
+  const {p, click} = ui;
+  await previewFile(ui, 'a.c'); await p.keyboard.press('Control+End');
+  await click('projects'); await p.locator('dialog [data-action=recent][data-value="1"]').click();
+  await previewFile(ui, 'a.c'); await p.keyboard.press('ArrowDown');
+  await previewFile(ui, 'b.c');
+  return ui;
+}
+
+test('SSH history retries a timed out preview before returning to a namesake in another project', async t => {
+  const {p, current} = await remoteHistory(t);
+  await failHistoryRead(p);
+  await p.keyboard.press('Alt+ArrowLeft');
+  assert.equal(await current(),'b.c');
+  assert.match(await p.textContent('#toast'), /boardB.*a\.c.*文件读取超时.*后退/);
+  await p.keyboard.press('Alt+ArrowLeft');
+  assert.doesNotMatch(await p.textContent('#toast'), /后退重试/);
+  assert.equal(await current(),'a.c');
+  assert.match(await p.textContent('#crumb'), /boardB/);
+  assert.match(await p.textContent('#status'), /行 2/);
+  await p.keyboard.press('Alt+ArrowLeft');
+  assert.match(await p.textContent('#crumb'), /boardA/);
+  assert.match(await p.textContent('#status'), /行 4/);
+  await p.keyboard.press('Alt+ArrowRight');
+  await failHistoryRead(p, '目录请求过多，请稍后重试');
+  await p.keyboard.press('Alt+ArrowRight');
+  assert.equal(await current(),'a.c');
+  assert.match(await p.textContent('#toast'), /boardB.*b\.c.*前进/);
+  await p.keyboard.press('Alt+ArrowRight');
+  assert.equal(await current(),'b.c');
+});
+
+test('SSH history keeps the retry action visible for a deeply nested project', async t => {
+  const ui = await remoteFileTree(t, ['/vendor'.repeat(80)+'/boardA']);
+  const {p} = ui;
+  await previewFile(ui, 'a.c'); await previewFile(ui,'b.c');
+  await failHistoryRead(p); await p.keyboard.press('Alt+ArrowLeft');
+  assert.match(await p.textContent('#toast'), /lab-a.*boardA.*a\.c.*超时.*后退重试/);
+});
+test('SSH history skips a second failure without switching projects automatically', async t => {
+  const {p, current} = await remoteHistory(t);
+  for (let i = 0; i < 2; i++) {
+    await failHistoryRead(p, '只读请求中断或超时，请重试');
+    await p.keyboard.press('Alt+ArrowLeft');
+    assert.equal(await current(), 'b.c');
+    assert.match(await p.innerText('#crumb'), /boardB/);
+  }
+  assert.match(await p.textContent('#toast'), /已跳过/);
+  await p.keyboard.press('Alt+ArrowLeft');
+  assert.match(await p.innerText('#crumb'), /boardA/);
+});
+
+test('SSH history ignores a cancelled retry failure without consuming the pending entry', async t => {
+  const {p, current, hold, waiting, release} = await remoteHistory(t);
+  await failHistoryRead(p);
+  await p.keyboard.press('Alt+ArrowLeft');
+  await hold('retry', {op:'read', root:'/boardB', path:'a.c'});
+  await p.keyboard.press('Alt+ArrowLeft'); await waiting('retry');
+  await p.keyboard.type('keep');
+  await failHistoryRead(p); await release('retry');
+  assert.equal(await current(), 'b.c');
+  assert.doesNotMatch(await p.textContent('#toast'), /已跳过/);
+  await p.keyboard.press('Alt+ArrowLeft');
+  assert.equal(await current(), 'a.c');
+  assert.match(await p.innerText('#crumb'), /boardB/);
+  await p.keyboard.press('Alt+ArrowRight');
+  assert.match(await p.evaluate(() => monaco.editor.getEditors()[0].getValue()), /^keep/);
 });
