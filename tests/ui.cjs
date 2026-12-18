@@ -3734,6 +3734,97 @@ test('source preview supports keyboard search and returns after switching projec
 
 // Count the real editor models, including hidden projects. Enable the global API in the mock only.
 const modelCount = p => p.evaluate(() => monaco.editor.getModels().length);
+for (const route of ['active', 'background', 'clean', 'clean background', 'cancel', 'button']) test('tab close preserves next keystroke / ' + route, async t => {
+  const ui = await app(t), {p, click, open, current} = ui;
+  await open();
+  await previewFile(ui, 'a.c');
+  await click('pinTab');
+  await p.keyboard.press('Control+End');
+  await previewFile(ui, 'b.c');
+  const dirty = !route.startsWith('clean');
+  if (dirty) await p.keyboard.type('draft');
+  if (route.endsWith('background')) await click('tab','0');
+  await click('untab','1');
+  if (route === 'cancel') await p.keyboard.press('Escape');
+  else if (route === 'button') await p.getByRole('button',{name:'取消'}).click();
+  else if (dirty) await p.getByRole('button',{name:'放弃修改'}).click();
+  const keep = route === 'cancel' || route === 'button';
+  assert.equal(await current(), keep ? 'b.c' : 'a.c');
+  assert.equal(await modelCount(p), keep ? 2 : 1);
+  await p.keyboard.type('tail');
+  await p.keyboard.press('Control+s');
+  const writes = await p.evaluate(() => mock.calls.filter(q => q.op === 'save'));
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].path, keep ? 'b.c' : 'a.c');
+  assert.match(writes[0].text, keep ? /^drafttail/ : /tail$/);
+});
+for (const [route, target] of [['clean','shell'], ['discard','shell'], ['clean','search'], ['cancel','search']]) {
+  test('tab close respects focus moved immediately to ' + target + ' / ' + route, async t => {
+    const {p, click, open, release, current} = await app(t);
+    await open();
+    await click('file','a.c');
+    await click('file','b.c');
+    const clean = route === 'clean';
+    if (!clean) {
+      await p.keyboard.type('draft');
+      await click('untab','1');
+    }
+    // Move focus before any pending dialog close events or animation frames.
+    await p.evaluate(([route, target]) => {
+      const selector = route === 'clean' ? '[data-action=untab][data-value="1"]'
+        : route === 'cancel' ? 'dialog [data-action=cancel]' : 'dialog [type=submit]';
+      document.querySelector(selector).click();
+      document.querySelector('[data-action='+target+']').click();
+    }, [route, target]);
+    if (target === 'shell') await release('connect');
+    else await p.evaluate(() => new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+    await p.keyboard.type('x');
+    if (target === 'shell') assert.deepEqual(await p.evaluate(()=>mock.keys), [[await p.evaluate(()=>mock.connections[0].id),'x']]);
+    else assert.equal(await p.inputValue('dialog [name=term]'),'x');
+    assert.equal(await current(), route === 'cancel' ? 'b.c' : 'a.c');
+    assert.match(await p.evaluate(()=>monaco.editor.getEditors()[0].getValue()), route === 'cancel' ? /^draft\/\// : /^\/\//);
+  });
+}
+test('two project preview churn keeps drafts and frees closed tabs', async t => {
+  const {p, click, open, current} = await app(t);
+  await p.evaluate(()=>mock.large=true);
+  for (const [index,root] of ['/boardA', '/boardB'].entries()) {
+    await open(root);
+    await click('dir','src');
+    const sizes = await p.evaluate(async () => {
+      const click = (action, value) => document.querySelector('[data-action="'+action+'"][data-value="'+value+'"]').click();
+      let counts=[];
+      for (let i=0;i<24;i++) {
+        click('previewFile','src/'+i+'.c');
+        await new Promise(resolve=>setTimeout(resolve,0));
+        if (i%6===0) click('pinTab',i/6);
+        counts.push(monaco.editor.getModels().length);
+      }
+      return counts;
+    });
+    assert.deepEqual(sizes,Array.from({length:24},(_,i)=>index+1+Math.ceil(i/6)));
+    await p.keyboard.press('Control+End');
+    await p.keyboard.type(root);
+    for (let i=0;i<4;i++) await click('untab','0');
+    assert.equal(await current(),'src/23.c');
+    assert.equal(await modelCount(p), index+1);
+  }
+  await click('projects');
+  await p.locator('dialog .row').filter({hasText:'boardA'}).click();
+  await p.keyboard.type('resume');
+  await p.keyboard.press('Control+s');
+  const saves=()=>p.evaluate(()=>mock.calls.filter(q=>q.op==='save').map(q=>[q.root,q.path,q.text.split('\n').at(-1)]));
+  assert.deepEqual(await saves(), [['/boardA','src/23.c','/boardAresume']]);
+  await click('back');
+  await p.keyboard.type('again');
+  await p.keyboard.press('Control+s');
+  assert.deepEqual((await saves()).at(-1), ['/boardB','src/23.c','/boardBagain']);
+  await click('untab','0');
+  await click('projects');
+  await p.locator('dialog .row').filter({hasText:'boardA'}).click();
+  await click('untab','0');
+  assert.equal(await modelCount(p),0);
+});
 test('editor models release replaced previews, reloads and explicitly discarded drafts', async t => {
   const ui = await app(t), {p, open, click} = ui;
   await open();
@@ -4330,6 +4421,98 @@ test('a delayed content hit cannot change the newer selected match or notice', a
   }), 'probe');
 });
 
+test('SSH direct path sends only the newest edited choice across reopened dialogs', async t => {
+  const {p,hold,waiting,release,current} = await remoteFileTree(t);
+  const input = p.locator('dialog [name=term]');
+  const paths = () => p.evaluate(() => mock.calls.filter(q => q.op === 'read').map(q => q.path));
+  await hold('first',{op:'read',path:'0.c'});
+  for (let i=0; i<=12; i++) {
+    if (i%4 === 0) {
+      if (i) await input.press('Escape');
+      await p.keyboard.press('Control+p');
+    }
+    if (i) await hold('stale'+i,{op:'read',path:i+'.c'});
+    await input.fill(i+'.c'); await input.press('Alt+Enter');
+    if (!i) await waiting('first');
+  }
+  assert.deepEqual(await paths(),['0.c']);
+  await input.fill('src/driver.c:3:5'); await input.press('Alt+Enter');
+  await p.evaluate(() => mock.deleted='0.c');
+  await release('first');
+  assert.deepEqual(await paths(),['0.c','src/driver.c']);
+  assert.equal(await current(),'src/driver.c');
+  assert.match(await p.innerText('#status'), /行 3，列 5/);
+  assert.doesNotMatch(await p.innerText('#toast'),/不存在/);
+});
+test('SSH direct path drops dismissed choices without blocking normal opens or previews', async t => {
+  const ui = await remoteFileTree(t), {p,click,hold,waiting,release,current} = ui;
+  await hold('first',{op:'read',path:'0.c'});
+  await hold('obsolete',{op:'read',path:'1.c'});
+  const input = p.locator('dialog [name=term]');
+  await p.keyboard.press('Control+p');
+  await input.fill('0.c'); await input.press('Alt+Enter'); await waiting('first');
+  await input.fill('1.c'); await input.press('Alt+Enter'); await input.press('Escape');
+  await click('dir','src'); await click('file','a.c'); await previewFile(ui,'b.c');
+  await release('first');
+  assert.equal(await current(),'b.c');
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.path).map(q => [q.path,!!q.exactPath])),
+    [['0.c',true],['src',false],['a.c',false],['b.c',false]]);
+});
+test('SSH direct path never reuses a less restricted read for the same path', async t => {
+  const {p,get,click,hold,waiting,release,current} = await remoteFileTree(t);
+  await hold('first',{op:'read',path:'src/driver.c',scope:''});
+  const input = p.locator('dialog [name=term]');
+  await p.keyboard.press('Control+p');
+  await input.fill('src/driver.c'); await input.press('Alt+Enter'); await waiting('first');
+  await input.press('Escape'); await get('dir','src').hover(); await click('findIn','src');
+  await input.fill('driver.c:2'); await input.press('Alt+Enter');
+  const reads = () => p.evaluate(() => mock.calls.filter(q => q.op==='read').map(q => [q.scope,q.path,q.exactPath]));
+  assert.equal((await reads()).length,1);
+  await release('first');
+  assert.deepEqual(await reads(),[['','src/driver.c',true],['src','src/driver.c',true]]);
+  assert.equal(await current(),'src/driver.c');
+});
+test('SSH direct path keeps the newest location when returning to an active path', async t => {
+  const {p,hold,waiting,release,current} = await remoteFileTree(t);
+  const input = p.locator('dialog [name=term]');
+  await hold('first',{op:'read',path:'a.c'});
+  await p.keyboard.press('Control+p');
+  await input.fill('a.c:1'); await input.press('Alt+Enter'); await waiting('first');
+  await input.fill('b.c'); await input.press('Alt+Enter');
+  await input.fill('a.c:3:5'); await input.press('Alt+Enter'); await release('first');
+  assert.equal(await current(),'a.c');
+  assert.match(await p.innerText('#status'),/行 3，列 5/);
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op==='read').map(q => q.path)),['a.c']);
+});
+test('SSH direct path skips expired requests and allows a retry', async t => {
+  const {p,hold,waiting,release,current} = await remoteFileTree(t);
+  const input = p.locator('dialog [name=term]');
+  await hold('first',{op:'read',path:'a.c'});
+  await p.keyboard.press('Control+p');
+  await input.fill('a.c'); await input.press('Alt+Enter'); await waiting('first');
+  await input.fill('b.c'); await input.press('Alt+Enter');
+  await p.evaluate(() => { const now = performance.now.bind(performance); performance.now = () => now()+26000; });
+  await release('first');
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op==='read').map(q => q.path)),['a.c']);
+  assert.match(await p.innerText('#message'),/文件读取超时/);
+  await input.press('Alt+Enter'); assert.equal(await current(),'b.c');
+});
+test('SSH direct path never reuses pre-save content after reopening the dialog', async t => {
+  const {p,hold,waiting,release,current,click} = await remoteFileTree(t);
+  const input = p.locator('dialog [name=term]');
+  await hold('old',{op:'read',path:'a.c',exactPath:true});
+  await p.keyboard.press('Control+p');
+  await input.fill('a.c'); await input.press('Alt+Enter'); await waiting('old');
+  await input.press('Escape'); await click('file','a.c');
+  await p.keyboard.type('saved'); await p.keyboard.press('Control+s');
+  await p.locator('.dirtyMark').waitFor({state:'hidden'}); await click('untab','0');
+  await p.keyboard.press('Control+p'); await input.fill('a.c'); await input.press('Alt+Enter');
+  await hold('fresh',{op:'read',path:'a.c',exactPath:true});
+  await release('old'); await waiting('fresh');
+  await p.evaluate(() => mock.longFile = mock.calls.find(q => q.op==='save').text);
+  await release('fresh'); assert.equal(await current(),'a.c');
+  assert.match(await p.evaluate(() => monaco.editor.getEditors()[0].getValue()), /^saved/);
+});
 test('direct path opens a location with one SSH read and keeps search and draft', async t => {
   const {p, click, get, current} = await remoteFileTree(t);
   const term=p.locator('dialog [name=term]');

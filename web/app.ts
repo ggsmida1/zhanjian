@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.17") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.18") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -952,24 +952,26 @@ function projects() {
 }
 // Keep only the latest unsent choice per host. Explicit opens stay independent
 // of previews, so rapid stepping cannot delay a pinned choice in the UI.
-const previewReads = new Map(), fileReads = new Map();
-function readChoice(reads, x, path, seq, queuedAt = performance.now()) {
+const previewReads = new Map(), fileReads = new Map(), directReads = new Map();
+function readChoice(reads, x, path, current, scope = undefined, queuedAt = performance.now()) {
   const active = reads.get(x.host);
   if (active) {
     active.next?.resolve(null);
     active.next = null;
-    if (active.x === x && active.path === path && !active.stale) return active.promise;
-    return new Promise((resolve) => { active.next = { x, path, seq, queuedAt, resolve }; });
+    if (active.x === x && active.path === path && active.scope === scope && !active.stale) return active.promise;
+    return new Promise((resolve) => { active.next = { x, path, current, scope, queuedAt, resolve }; });
   }
   const queueWaitMs = Math.floor(performance.now() - queuedAt);
   if (queueWaitMs >= 25000) return Promise.reject(new Error("文件读取超时，请重试"));
-  const job = { x, path, next: null };
-  job.promise = api(x, "read", path, {queueWaitMs}).finally(() => {
+  const job = { x, path, scope, next: null };
+  // An empty scope still requires the direct-path checks at the project root.
+  const options = reads === directReads ? {queueWaitMs, exactPath: true, scope} : {queueWaitMs};
+  job.promise = api(x, "read", path, options).finally(() => {
     reads.delete(x.host);
     const next = job.next;
     if (!next) return;
-    next.resolve(next.x === w && next.seq === tabSeq
-      ? readChoice(reads, next.x, next.path, next.seq, next.queuedAt) : null);
+    next.resolve(next.x === w && next.current()
+      ? readChoice(reads, next.x, next.path, next.current, next.scope, next.queuedAt) : null);
   });
   reads.set(x.host, job);
   return job.promise;
@@ -990,7 +992,7 @@ async function openFile(path, {
       watchRead(seq, x, path);
       try {
         data = x.host && !force
-          ? await readChoice(preview ? previewReads : fileReads, x, path, seq) : await api(x, "read", path);
+          ? await readChoice(preview ? previewReads : fileReads, x, path, () => seq === tabSeq) : await api(x, "read", path);
       } catch (error) {
         if (x === w && seq === tabSeq) throw error;
         return;
@@ -1099,7 +1101,7 @@ async function save() {
       f.writing = next.version;
       if (next.version === f.saved) continue;
       f.hash = await api(x, "save", f.path, { hash: f.hash, text: next.text });
-      for (const reads of [previewReads, fileReads]) {
+      for (const reads of [previewReads, fileReads, directReads]) {
         const active = reads.get(x.host);
         if (active?.x === x && active.path === f.path) active.stale = true;
       }
@@ -1131,21 +1133,26 @@ function closeTab(i, discard = false) {
   nextTabRequest();
   if (!f) return;
   if (f.busy) return notify("正在保存，请稍后关闭文件");
-  if (f.dirty && !discard)
+  if (f.dirty && !discard) {
+    // Escape and Cancel should return typing to the editor, not the close button.
+    ed.focus();
     return form(
       "放弃未保存的修改？",
       "<p>" + esc(f.path) + "</p>",
       "放弃修改",
       () => {
+        // Release the modal before showFile focuses the next editor model.
+        dialog.close();
         if (w === owner && owner.tabs.includes(f))
           closeTab(owner.tabs.indexOf(f), true);
       },
     );
+  }
   forgetFile(f);
   w.tabs.splice(i, 1);
   if (w.file === f) {
     showFile(w.tabs[i] || w.tabs.at(-1));
-  }
+  } else ed.focus();
   f.m.dispose();
   tabs();
   head();
@@ -1815,8 +1822,10 @@ function search(scope = "", resume = false) {
     try {
       // Preserve an existing draft. A new read only commits while this exact
       // dialog and query are current, even if Esc is followed by another Ctrl+P.
-      loaded = x.tabs.some(f => f.path === path) ? null :
-        await api(x, "read", path, { exactPath: true, scope });
+      if (!x.tabs.some(f => f.path === path)) {
+        loaded = x.host ? await readChoice(directReads, x, path, current, scope)
+          : await api(x, "read", path, { exactPath: true, scope });
+      }
     } catch (error) {
       if (current()) {
         state.textContent = "";

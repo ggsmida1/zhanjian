@@ -730,26 +730,26 @@ class Directory(unittest.TestCase):
             with self.subTest(content=content), patch.object(host.os, 'scandir', interrupted):
                 self.assertEqual(self.query('needle', content), expected)
 
+    class SearchEntry:
+        st_file_attributes = 0
+
+        def __init__(self, name):
+            self.name = name
+
+        def stat(self, **kw):
+            return self
+
+        def is_symlink(self):
+            return False
+
+        def is_dir(self, **kw):
+            return False
+
+        def is_file(self, **kw):
+            return True
+
     def test_filename_timeout_keeps_only_verified_entries_in_rank_order(self):
         from contextlib import nullcontext
-
-        class Entry:
-            st_file_attributes = 0
-
-            def __init__(self, name):
-                self.name = name
-
-            def stat(self, **kw):
-                return self
-
-            def is_symlink(self):
-                return False
-
-            def is_dir(self, **kw):
-                return False
-
-            def is_file(self, **kw):
-                return True
 
         names = [f'a{i:03}_sensor.c' for i in range(200)]
         expected = [[name, 1, ''] for name in ['Sensor.c'] + names[:199]]
@@ -759,14 +759,14 @@ class Directory(unittest.TestCase):
             def rows():
                 nonlocal now
                 for name in reversed(names):
-                    yield Entry(name)
-                yield Entry('Sensor.c')
+                    yield self.SearchEntry(name)
+                yield self.SearchEntry('Sensor.c')
                 now = 0.04 if stage == 'cancelled' else 11
                 if stage == 'end':
                     return
                 if stage == 'error':
                     raise OSError('read failed')
-                yield Entry('000_sensor.c')
+                yield self.SearchEntry('000_sensor.c')
                 self.fail('read another entry after the budget was exhausted')
 
             with self.subTest(stage=stage), patch.object(host.os, 'scandir', return_value=nullcontext(rows())), \
@@ -779,6 +779,33 @@ class Directory(unittest.TestCase):
                 self.assertTrue(reply['partial'])
                 self.assertEqual(reply['skipped'], int(stage == 'error'))
                 self.assertEqual(reply['items'], [] if stage in ('cancelled', 'content') else expected)
+
+    def test_dense_name_search_releases_overflow_and_keeps_late_exact_hits(self):
+        from contextlib import nullcontext
+        from weakref import WeakSet
+
+        scope = '板卡'
+        (self.root / scope).mkdir()
+        for term in ['sensor.c', './板卡/sensor.c']:
+            live = WeakSet()
+            peak = 0
+
+            def rows():
+                nonlocal peak
+                for i in reversed(range(8192)):
+                    entry = self.SearchEntry(f'sensor.c.{i:04}驱动')
+                    live.add(entry)
+                    peak = max(peak, len(live))
+                    yield entry
+                yield self.SearchEntry('sensor.C')
+                yield self.SearchEntry('sensor.c')
+
+            with self.subTest(term=term), patch.object(os, 'scandir', return_value=nullcontext(rows())):
+                reply = host.search(self.root, dict(term=term, scope=scope))
+                expected = ['sensor.c', 'sensor.C'] + [f'sensor.c.{i:04}驱动' for i in range(198)]
+                self.assertEqual(reply['items'], [[scope + '/' + name, 1, ''] for name in expected])
+                self.assertEqual(reply['reason'], 'limit')
+                self.assertLessEqual(peak, 2048)
 
     def test_path_timeout_keeps_verified_hit_and_stops_before_next_directory(self):
         from contextlib import contextmanager

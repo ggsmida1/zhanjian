@@ -1,4 +1,4 @@
-# Workbench 0.2.17 · Windows x64 试用版
+# Workbench 0.2.18 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
@@ -57,6 +57,12 @@
 ## 开发
 
 Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。早期讨论和当前产品规划分开保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.2.18 更新
+
+- 修复关闭标签后继续打字，第一段输入可能丢失的问题。取消放弃草稿后可继续编辑原文件，确认放弃后可接着编辑当前显示的文件。
+- 在 SSH 工程用 Alt+回车连续打开不同路径时，跳过还没发出的中间选择。关闭查找框会撤掉待发的选择，已经发出的读取可能仍需等待。
+- 文件名或路径在同一目录命中数千项时，减少搜索占用的临时内存。继续检查后面的精确匹配，最多显示 200 项。
 
 ## 0.2.17 更新
 

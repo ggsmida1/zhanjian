@@ -432,6 +432,12 @@ def search(root, q, cancelled=None):
                             name = prefix + entry.name if by_path else entry.name
                             if (content or term in name.lower()) and entry.is_file(follow_symlinks=False):
                                 files.append(entry)
+                                # Only the first 201 names of a directory can ever
+                                # contribute to the final ranking or overflow flag.
+                                # Trim in batches, still checking every later entry.
+                                if not content and len(files) == 2048:
+                                    files.sort(key=file_order)
+                                    del files[201:]
                     except OSError:
                         skipped += 1
         except OSError:
