@@ -129,7 +129,22 @@ def changes(p):
     return out
 
 
-def search(root, q):
+def input_closed():
+    # One search per pipe. No further bytes follow the JSON line. Closing
+    # the writer signals cancellation, including before Python starts.
+    fd = sys.stdin.fileno()
+    if os.name == 'nt':
+        import _winapi
+        import msvcrt
+        try:
+            return bool(_winapi.PeekNamedPipe(msvcrt.get_osfhandle(fd), 0)[0])
+        except BrokenPipeError:
+            return True
+    import select
+    return bool(select.select([fd], [], [], 0)[0])
+
+
+def search(root, q, cancelled=None):
     term = q['term'].lower()
     if not term:
         raise ValueError('请输入搜索内容')
@@ -143,7 +158,21 @@ def search(root, q):
     skipped = 0
     deadline = time.monotonic() + 10
 
+    next_check = 0
+
+    def stop_reason():
+        nonlocal next_check
+        now = time.monotonic()
+        if cancelled is not None and now >= next_check:
+            if cancelled():
+                return 'cancelled'
+            next_check = now + 0.025
+        if now > deadline:
+            return 'timeout'
+
     def finish(reason=''):
+        if reason == 'cancelled':
+            result.clear()
         if skipped and not reason:
             reason = 'io'
         return dict(items=result, partial=bool(reason), reason=reason, skipped=skipped)
@@ -170,16 +199,18 @@ def search(root, q):
         child(root, scope)
     pending = [(str(folder), scope + '/' if scope else '')]
     while pending:
-        if time.monotonic() > deadline:
-            return finish('timeout')
+        reason = stop_reason()
+        if reason:
+            return finish(reason)
         folder, prefix = pending.pop()
         dirs = []
         files = []
         try:
             with os.scandir(folder) as entries:
                 for entry in entries:
-                    if time.monotonic() > deadline:
-                        return finish('timeout')
+                    reason = stop_reason()
+                    if reason:
+                        return finish(reason)
                     try:
                         if entry.is_symlink():
                             continue
@@ -197,12 +228,16 @@ def search(root, q):
         except OSError:
             skipped += 1
             continue
+        reason = stop_reason()
+        if reason:
+            return finish(reason)
         dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
         pending.extend((d.path, prefix+d.name+'/') for d in dirs)
         files.sort(key=lambda e: (e.name.lower(), e.name))
         for entry in files:
-            if time.monotonic() > deadline:
-                return finish('timeout')
+            reason = stop_reason()
+            if reason:
+                return finish(reason)
             rel = prefix + entry.name
             if not content:
                 if len(result) == 200:
@@ -231,8 +266,10 @@ def search(root, q):
                 continue
             # Match editor line numbers even when files contain form feeds.
             for i, line in enumerate(io.StringIO(text, newline=None), 1):
-                if i % 512 == 0 and time.monotonic() > deadline:
-                    return finish('timeout')
+                if i % 512 == 0:
+                    reason = stop_reason()
+                    if reason:
+                        return finish(reason)
                 at = line.lower().find(term)
                 if at >= 0:
                     if len(result) == 200:
@@ -369,7 +406,7 @@ def slice_page(root, items, current, anchor, offset, limit):
                 offset=offset, revision=current)
 
 
-def handle(q, cache=None):
+def handle(q, cache=None, cancelled=None):
     op = q['op']
     root = Path(q['root']).expanduser()
     if op == 'poll' and root.is_absolute():
@@ -388,7 +425,7 @@ def handle(q, cache=None):
     if op == 'save':
         return save(p,q)
     if op == 'search':
-        return search(root,q)
+        return search(root, q, cancelled)
     if op == 'repos':
         return discover(root)
     if op == 'status':
@@ -418,12 +455,14 @@ def handle(q, cache=None):
     raise ValueError('不支持的操作')
 
 
-def respond(raw, stream=False, cache=None):
+def respond(raw, stream=False, cache=None, cancelled=None):
     try:
         q = json.loads(raw)
         if stream and q['op'] not in ('ls','read'):
             raise ValueError('只读目录通道')
-        return json.dumps({'data':handle(q, cache if stream else None)})
+        if cancelled is not None and q['op'] != 'search':
+            raise ValueError('只读搜索通道')
+        return json.dumps({'data':handle(q, cache if stream else None, cancelled)})
     except Exception as exc:
         return json.dumps({'error':str(exc)})
 
@@ -433,5 +472,7 @@ if __name__ == '__main__':
         cache = {}
         for raw in sys.stdin.buffer:
             print('WB:' + respond(raw, True, cache), flush=True)
+    elif sys.argv[1:] == ['search']:
+        print(respond(sys.stdin.buffer.readline(), cancelled=input_closed), flush=True)
     else:
         print(respond(sys.stdin.buffer.read()))

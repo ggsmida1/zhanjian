@@ -1,10 +1,10 @@
 use super::{error, valid};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, OnceLock,
@@ -112,7 +112,133 @@ fn diagnostics(mut input: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
     });
     tail
 }
-pub fn run(mut cmd: Command, data: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, String> {
+// A cancel IPC can overtake its search, or arrive just after the response.
+// Keep only a short bounded history. Live entries always have a guard.
+#[derive(Default)]
+struct Searches {
+    live: HashMap<String, Arc<AtomicBool>>,
+    recent: VecDeque<(String, Instant, bool)>, // true for early cancellation
+}
+impl Searches {
+    fn expire(&mut self) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|(_, at, _)| at.elapsed() >= Duration::from_secs(90))
+        {
+            self.recent.pop_front();
+        }
+    }
+    fn remember(&mut self, id: &str, early: bool) {
+        if self.recent.len() >= 128 {
+            self.recent.pop_front();
+        }
+        self.recent
+            .push_back((id.to_owned(), Instant::now(), early));
+    }
+    fn cancel(&mut self, id: &str) {
+        self.expire();
+        if let Some(flag) = self.live.get(id) {
+            flag.store(true, Ordering::Release);
+        } else if !self.recent.iter().any(|(k, _, _)| k == id) {
+            self.remember(id, true);
+        }
+    }
+    fn begin(&mut self, id: &str) -> Result<Arc<AtomicBool>, String> {
+        self.expire();
+        if self.live.contains_key(id) {
+            return Err("重复的搜索编号".into());
+        }
+        if self.live.len() >= 16 {
+            return Err("搜索请求过多，请稍后重试".into());
+        }
+        let early = self
+            .recent
+            .iter()
+            .position(|(k, _, _)| k == id)
+            .and_then(|i| self.recent.remove(i))
+            .is_some_and(|(_, _, early)| early);
+        let flag = Arc::new(AtomicBool::new(early));
+        self.live.insert(id.to_owned(), flag.clone());
+        Ok(flag)
+    }
+}
+fn searches() -> &'static Mutex<Searches> {
+    static SEARCHES: OnceLock<Mutex<Searches>> = OnceLock::new();
+    SEARCHES.get_or_init(Default::default)
+}
+fn search_id(q: &Value) -> Option<&str> {
+    q["searchId"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+}
+pub fn cancel_search(q: &Value) {
+    if let Some(id) = search_id(q) {
+        searches().lock().unwrap().cancel(id);
+    }
+}
+pub struct Search {
+    id: String,
+    flag: Arc<AtomicBool>,
+}
+impl Drop for Search {
+    fn drop(&mut self) {
+        let mut registry = searches().lock().unwrap();
+        registry.live.remove(&self.id);
+        registry.remember(&self.id, false);
+    }
+}
+impl Search {
+    pub fn register(q: &Value) -> Result<Self, String> {
+        let id = search_id(q).ok_or("搜索编号无效")?;
+        let flag = searches().lock().unwrap().begin(id)?;
+        Ok(Self {
+            id: id.to_owned(),
+            flag,
+        })
+    }
+    fn cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+    pub fn execute(self, q: &Value) -> Result<Value, String> {
+        let result = self.run(q);
+        // Linearize completion and late cancellation under the same lock.
+        let flag = self.flag.clone();
+        drop(self);
+        if flag.load(Ordering::Acquire) {
+            return Ok(json!({"items":[],"partial":true,"reason":"cancelled","skipped":0}));
+        }
+        result
+    }
+    fn run(&self, q: &Value) -> Result<Value, String> {
+        if self.cancelled() {
+            return Ok(Value::Null);
+        }
+        let host = q["host"].as_str().unwrap_or("");
+        valid(host)?;
+        if q["op"] != "search" || search_id(q) != Some(&self.id) {
+            return Err("搜索参数无效".into());
+        }
+        let mut data = HELPER.to_vec();
+        serde_json::to_writer(&mut data, q).map_err(error)?;
+        data.push(b'\n');
+        let cmd = command_for(host, HELPER.len(), "search");
+        super::unpack(run_inner(cmd, data, Duration::from_secs(75), Some(self))?)
+    }
+}
+
+pub fn run(cmd: Command, data: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, String> {
+    run_inner(cmd, data, timeout, None)
+}
+fn run_inner(
+    mut cmd: Command,
+    data: Vec<u8>,
+    timeout: Duration,
+    search: Option<&Search>,
+) -> Result<Vec<u8>, String> {
+    if search.is_some_and(Search::cancelled) {
+        return Ok(Vec::new());
+    }
     let mut c = cmd
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
@@ -126,17 +252,50 @@ pub fn run(mut cmd: Command, data: Vec<u8>, timeout: Duration) -> Result<Vec<u8>
     let child = Tracked::add(c)?;
     let errors = diagnostics(err);
     let (tx, rx) = mpsc::channel();
+    // Move the writer to a mailbox after the request line is complete. Dropping
+    // the receiver sends EOF even when cancellation raced the handoff.
+    let (keep, mut held) = if search.is_some() {
+        let (send, recv) = mpsc::channel::<ChildStdin>();
+        (Some(send), Some(recv))
+    } else {
+        (None, None)
+    };
     thread::spawn(move || {
-        let _ = input.write_all(&data);
+        if input.write_all(&data).is_ok() {
+            if let Some(keep) = keep {
+                let _ = keep.send(input);
+            }
+        }
     });
     thread::spawn(move || {
         let mut buf = Vec::new();
         let result = out.read_to_end(&mut buf).map(|_| buf).map_err(error);
         let _ = tx.send(result);
     });
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
     let msg = "请求超时，请检查连接。若有写入或编译，请先核实状态再操作。";
-    let bytes = rx.recv_timeout(timeout).map_err(|_| msg)??;
+    let mut remaining = || {
+        if held.is_some() && search.is_some_and(Search::cancelled) {
+            drop(held.take());
+            // A stalled SSH handshake can also block the writer itself. Give
+            // Python a chance to see EOF, then reap only this tracked helper.
+            deadline = deadline.min(Instant::now() + Duration::from_millis(450));
+        }
+        deadline.checked_duration_since(Instant::now()).ok_or(msg)
+    };
+    let bytes = loop {
+        let wait = remaining()?;
+        let poll = if search.is_some() {
+            wait.min(Duration::from_millis(25))
+        } else {
+            wait
+        };
+        match rx.recv_timeout(poll) {
+            Ok(result) => break result?,
+            Err(mpsc::RecvTimeoutError::Timeout) if search.is_some() => continue,
+            Err(_) => return Err(msg.into()),
+        }
+    };
     loop {
         if let Some(status) = child.check()? {
             if status.success() {
@@ -151,9 +310,7 @@ pub fn run(mut cmd: Command, data: Vec<u8>, timeout: Duration) -> Result<Vec<u8>
                 detail
             });
         }
-        if Instant::now() >= deadline {
-            return Err(msg.into());
-        }
+        remaining()?;
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -163,19 +320,25 @@ const HELPER: &[u8] = include_bytes!("host.py");
 // Keep helper size out of Windows' command line limit. The exact byte count
 // leaves the next JSON request untouched in the same buffered input stream.
 fn helper_command(host: &str, len: usize, stream: bool) -> Command {
+    command_for(host, len, if stream { "stream" } else { "" })
+}
+fn command_for(host: &str, len: usize, mode: &str) -> Command {
     let bootstrap = format!(
         "import sys;src=sys.stdin.buffer.read({len});exec(src) if len(src)=={len} else sys.exit('incomplete helper')"
     );
     if host.is_empty() {
         let mut cmd = Command::new("python.exe");
         cmd.args(["-I", "-u", "-c", &bootstrap]);
-        if stream {
-            cmd.arg("stream");
+        if !mode.is_empty() {
+            cmd.arg(mode);
         }
         return cmd;
     }
-    let suffix = if stream { " stream" } else { "" };
-    let script = format!("python3 -I -u -c \"{bootstrap}\"{suffix}");
+    let mut script = format!("python3 -I -u -c \"{bootstrap}\"");
+    if !mode.is_empty() {
+        script.push(' ');
+        script.push_str(mode);
+    }
     let mut cmd = Command::new("ssh.exe");
     cmd.args([
         "-T",
@@ -386,6 +549,86 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_registry_bounds_and_expires_entries_without_evicting_live_requests() {
+        let mut registry = Searches::default();
+        for i in 0..16 {
+            registry.begin(&i.to_string()).unwrap();
+        }
+        assert!(registry.begin("overflow").is_err());
+        for i in 0..512 {
+            registry.cancel(&format!("cancel-{i}"));
+        }
+        assert_eq!(registry.recent.len(), 128);
+        registry.cancel("0");
+        assert!(registry.live["0"].load(Ordering::Acquire));
+        assert!(!registry.live["1"].load(Ordering::Acquire));
+        registry.live.remove("0");
+        for (_, at, _) in &mut registry.recent {
+            *at -= Duration::from_secs(91);
+        }
+        assert!(!registry
+            .begin("cancel-511")
+            .unwrap()
+            .load(Ordering::Acquire));
+        assert!(registry.recent.is_empty());
+    }
+
+    #[test]
+    fn search_queued_and_late_cancel_do_not_touch_other_ids() {
+        let a = json!({"op":"search", "searchId":"queued"});
+        let b = json!({"op":"search", "searchId":"another"});
+        let first = Search::register(&a).unwrap();
+        assert!(Search::register(&a).is_err());
+        let second = Search::register(&b).unwrap();
+        cancel_search(&a);
+        cancel_search(&a);
+        assert_eq!(first.execute(&a).unwrap()["reason"], "cancelled");
+        cancel_search(&a);
+        assert!(!Search::register(&a).unwrap().cancelled());
+        assert!(!second.cancelled());
+        assert!(Search::register(&json!({"searchId":"a".repeat(65)})).is_err());
+        assert!(Search::register(&json!({"searchId":""})).is_err());
+    }
+
+    #[test]
+    fn search_cancel_closes_stdin_and_bounds_stalled_writes() {
+        for blocked in [false, true] {
+            let q = json!({"op":"search", "searchId":format!("writer-{blocked}")});
+            let guard = Search::register(&q).unwrap();
+            let mark =
+                std::env::temp_dir().join(format!("wb-ready-{}-{blocked}", std::process::id()));
+            let mut cmd = local(if blocked {
+                "import sys,time; open(sys.argv[1],'x').close(); time.sleep(30)"
+            } else {
+                "import sys; assert sys.stdin.buffer.readline()==b'query\\n'; open(sys.argv[1],'x').close(); assert sys.stdin.buffer.read()==b''; print('eof')"
+            });
+            cmd.arg(&mark);
+            let data = if blocked {
+                vec![0; 1024 * 1024]
+            } else {
+                b"query\n".to_vec()
+            };
+            let worker =
+                thread::spawn(move || run_inner(cmd, data, Duration::from_secs(8), Some(&guard)));
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !mark.exists() && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let started = Instant::now();
+            cancel_search(&q);
+            let result = worker.join().unwrap();
+            std::fs::remove_file(&mark).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(3));
+            if blocked {
+                assert!(result.unwrap_err().contains("超时"));
+            } else {
+                assert_eq!(String::from_utf8(result.unwrap()).unwrap().trim(), "eof");
+            }
+        }
+    }
+
     fn local(code: &str) -> Command {
         let mut command = Command::new("python.exe");
         command.args(["-I", "-u", "-c", code]);

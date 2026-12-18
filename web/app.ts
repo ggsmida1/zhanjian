@@ -80,6 +80,7 @@ function notify(e, background = false) {
 }
 window.addEventListener("unhandledrejection", (e) => notify(e.reason));
 function form(title, body, ok = "", fn = null) {
+  cancelActiveSearch();
   picker = null;
   formHandler = fn;
   html(
@@ -201,7 +202,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.1") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.2") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -303,16 +304,24 @@ ed.onDidChangeCursorPosition(footer);
 // A new input target wins over pending reads, previews and navigation.
 $("terms").addEventListener("focusin", () => { tabSeq++; });
 ed.onDidChangeModelContent(() => { tabSeq++; });
-function tabLabel(file) {
-  const title = file.title + (file.dirty ? " •" : "");
-  if (!file.path) return title;
+function tabParent(file) {
+  if (!file.path) return "";
   const peers = w.tabs.filter(f => f !== file && f.path && f.title === file.title);
-  if (!peers.length) return title;
+  if (!peers.length) return "";
   const parent = file.path.split("/").slice(0, -1);
   let depth = 1;
   while (depth < parent.length && peers.some(f => f.path.endsWith("/" + parent.slice(-depth).join("/") + "/" + file.title) ||
     f.path === parent.slice(-depth).join("/") + "/" + file.title)) depth++;
-  return title + " · " + (parent.slice(-depth).join("/") || ".");
+  return " · " + (parent.slice(-depth).join("/") || ".");
+}
+function tabButton(f, j) {
+  const parent = tabParent(f), title = esc(f.path || f.title);
+  return '<button type="button" data-action="tab" data-value="' + j +
+    '" title="' + title + '" aria-label="' + title + (f.dirty ? "，未保存" : "") + '">' +
+    ICONS.FileCode2 + '<span class="ellipsis">' + esc(f.title) + '</span>' +
+    (f.dirty ? '<span class="dirtyMark"> •</span>' : '') +
+    (parent ? '<span class="tabParent ellipsis">' + esc(parent) + '</span>' : '') +
+    '</button>';
 }
 function tabs() {
   html(
@@ -323,14 +332,7 @@ function tabs() {
           '<div class="tab ' +
           (w.file === f ? "on" : "") +
           '">' +
-          btn(
-            "tab",
-            tabLabel(f),
-            "FileCode2",
-            "",
-            f.path || f.title,
-            j,
-          ) +
+          tabButton(f, j) +
           btn("untab", "", "X", "", "关闭", j) +
           "</div>",
       )
@@ -644,7 +646,9 @@ async function openFile(path, line = 0, force = false, column = 1, track = false
       previous.m.dispose();
     } else x.tabs.push(f);
     m.onDidChangeContent(() => {
-      f.dirty = m.getAlternativeVersionId() !== f.saved;
+      const dirty = m.getAlternativeVersionId() !== f.saved;
+      if (dirty === !!f.dirty) return;
+      f.dirty = dirty;
       if (w === x) {
         tabs();
         footer();
@@ -947,6 +951,19 @@ async function revealPath(path, folder = false) {
 }
 // Only one host scan at a time. Re-check intent after any earlier scan finishes.
 let activeSearch = null;
+function cancelActiveSearch() {
+  const job = activeSearch;
+  if (!job || job.cancelled) return;
+  job.cancelled = true;
+  // The scan still owns its slot until its worker returns, even if cancellation fails.
+  invoke("api", { q: { op: "cancelSearch", searchId: job.id } }).catch(() => {
+    if (activeSearch === job && job.state.isConnected && dialog.open)
+      job.state.textContent = "取消请求未送达，等待上次搜索结束…";
+  });
+}
+dialog.addEventListener("close", () => {
+  if (!dialog.open) cancelActiveSearch();
+});
 function previewMatch(text, term) {
   const at = text.toLowerCase().indexOf(term.toLowerCase());
   if (at < 0) return esc(text);
@@ -975,13 +992,15 @@ function search(scope = "") {
       try {
         if (activeSearch) {
           state.textContent = "等待上一次搜索结束…";
-          await activeSearch;
+          await activeSearch.done;
           if (!current()) return false;
         }
         state.textContent = "正在搜索…";
         const content = d.type === "body";
-        const request = api(x, "search", "", { term: d.term, content, scope });
-        activeSearch = request.then(() => { activeSearch = null; }, () => { activeSearch = null; });
+        const id = uid();
+        const request = api(x, "search", "", { searchId: id, term: d.term, content, scope });
+        const finished = () => { if (activeSearch?.id === id) activeSearch = null; };
+        activeSearch = { id, state, done: request.then(finished, finished), cancelled: false };
         const r = await request;
         if (!current()) return false;
         const reason = { limit: "达到结果上限", timeout: "搜索超时", io: "部分路径不可读" }[r.reason];
@@ -1008,6 +1027,7 @@ function search(scope = "") {
   );
   const box = $("results"), state = $("searchState"), input = dialog.querySelector("[name=term]");
   function reset() {
+    cancelActiveSearch();
     generation++;
     selected = -1;
     box.hits = [];
@@ -1338,16 +1358,6 @@ function displayTool(focusTerminal = true) {
   hide("log", term);
   hide("send", mode !== "serial" || !serial);
   for (let s of sessions) s.el.hidden = s !== shell;
-  if (mode === "serial" && serial)
-    html(
-      "send",
-      "<small>" +
-        esc(serial.port) +
-        " · " +
-        esc(serial.name) +
-        '</small><input class=grow id=line placeholder="输入串口文本"><select id=eol style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
-        btn("send", "发送", "Send"),
-    );
   logTarget = mode === "serial" ? serial : mode === "build" ? active : null;
   if (mode) {
     bar();
@@ -1623,6 +1633,16 @@ async function ports() {
         return false;
       }
       serial = s;
+      // Keep the draft, selection and line ending for this connection only.
+      html(
+        "send",
+        "<small>" +
+          esc(serial.port) +
+          " · " +
+          esc(serial.name) +
+          '</small><input class=grow id=line placeholder="输入串口文本"><select id=eol style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
+          btn("send", "发送", "Send"),
+      );
       tool("serial");
       head();
     },
@@ -1769,7 +1789,7 @@ async function action(a, v = "") {
     if (!s || s.closing) return;
     return form(
       "断开串口？",
-      "<p>尚未导出的串口缓冲会被清除。</p>",
+      "<p>未发送的草稿和未导出的串口缓冲会被清除。</p>",
       "断开",
       async () => {
         if (serial !== s || s.closing) return;
@@ -1781,6 +1801,7 @@ async function action(a, v = "") {
         }
         if (serial !== s) return;
         serial = null;
+        html("send", "");
         if (mode === "serial") tool("");
         head();
       },

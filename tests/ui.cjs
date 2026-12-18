@@ -117,6 +117,7 @@ function installMock() {
           throw Error("外部修改");
         }
         return "saved";
+      case "cancelSearch": return true;
       case "search":
         if (mock.hits) return { items: mock.hits, partial: false };
         return { items: [["src/driver.c", 3, "int line3;"]], partial: false };
@@ -987,6 +988,75 @@ async function startSerial(ui) {
   await waiting("connect");
 }
 
+test("serial draft keeps Chinese text and line ending across zoom, hide and terminal selection", async t => {
+  const ui = await app(t), { p, click, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.fill("#line", "查询温度 <主板> & '测试'");
+  await p.selectOption("#eol", "LF");
+  await click("zoom");
+  await click("hide");
+  await click("shell");
+  await release("connect");
+  await click("serial");
+  assert.equal(await p.inputValue("#line"), "查询温度 <主板> & '测试'");
+  assert.equal(await p.inputValue("#eol"), "LF");
+  await p.locator("#line").dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+});
+
+test("serial draft follows its connection across projects and still requires confirmation", async t => {
+  const ui = await app(t), { p, click, open, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.fill("#line", "设备状态");
+  await p.selectOption("#eol", "无");
+  await open("/other");
+  await click("serial");
+  assert.equal(await p.inputValue("#line"), "设备状态");
+  assert.equal(await p.inputValue("#eol"), "无");
+  await click("send");
+  assert.match(await p.innerText("dialog"), /boardA.*TEST-1/);
+  await p.keyboard.press("Escape");
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  assert.equal(await p.inputValue("#line"), "设备状态");
+});
+
+test("serial draft survives a delayed write across panel changes", async t => {
+  const ui = await app(t), { p, click, waiting, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.evaluate(() => mock.holdWrite = true);
+  await p.fill("#line", "发送");
+  await p.selectOption("#eol", "CR");
+  await click("send");
+  await waiting("write");
+  await p.fill("#line", "下一条");
+  await click("hide");
+  await release("write");
+  await click("serial");
+  assert.equal(await p.inputValue("#line"), "下一条");
+  assert.equal(await p.inputValue("#eol"), "CR");
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "发送\r"]]);
+});
+
+test("serial draft and line ending reset even when reconnecting the same port", async t => {
+  const ui = await app(t), { p, click, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.fill("#line", "旧连接");
+  await p.selectOption("#eol", "无");
+  await click("unplug");
+  await p.locator("dialog button[type=submit]").click();
+  assert.equal(await p.locator("#line").count(), 0);
+  await click("serial");
+  await p.locator("dialog button[type=submit]").click();
+  await release("connect");
+  assert.equal(await p.inputValue("#line"), "");
+  assert.equal(await p.inputValue("#eol"), "CRLF");
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+});
+
 test("cancelled serial startup releases the late connection without replacing another panel", async t => {
   const ui = await app(t), { p, click, open, release } = ui;
   await startSerial(ui);
@@ -1525,4 +1595,49 @@ test('SSH page reveal preserves first page and fills only the requested gap', as
   assert.equal(await p.locator('#list [data-action=file]').count(),520);
   assert.equal(await get('file','board/a-500.c').count(),0);
   assert.deepEqual((await pages())[2], [250,250,'','a']);
+});
+
+for (const reason of ['escape','close','keyword','type','scope']) {
+  test('search cancels the previous scan once on '+reason, async t=>{
+    const { open, click, hold, waiting, release, p, get } = await app(t);
+    await open();
+    await hold('running',{op:'search'});
+    await get('dir','src').hover();
+    await click('findIn','src');
+    const term = p.locator('dialog [name=term]');
+    await term.fill('first');await term.press('Enter');await waiting('running');
+    if(reason==='keyword'){await term.fill('second');await term.fill('third');}
+    if(reason==='type')await p.selectOption('dialog [name=type]','body');
+    if(reason==='scope')await click('clearScope');
+    if(reason==='close')await click('cancel');
+    if(reason==='escape')await p.keyboard.press('Escape');
+    await p.evaluate(()=>new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok))));
+    const ids = await p.evaluate(()=>mock.calls.filter(q=>['search','cancelSearch'].includes(q.op)).map(q=>[q.op,q.searchId]));
+    assert.equal(ids.length,2);assert.ok(ids[0][1]);assert.deepEqual(ids[1],['cancelSearch',ids[0][1]]);
+    await release('running');
+    assert.equal(await get('result').count(),0);
+    if(reason==='escape'||reason==='close')await click('search');
+    await term.fill('another');await term.press('Enter');await get('result').waitFor();
+    await p.keyboard.press('Escape');
+    assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='cancelSearch').length),1);
+    assert.notEqual(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').at(-1).searchId),ids[0][1]);
+  });
+}
+
+test('long duplicate tab labels keep their distinguishing folder and draft visible', async t=>{
+  const ui=await app(t), {p,open}=ui;
+  await p.setViewportSize({width:810,height:580});
+  await open();
+  const name='rk_camera_sensor_register_configuration_with_a_long_name.c';
+  for(const dir of ['kernel','vendor']) await searchFor(ui,[[dir+'/'+name,1,'']]);
+  await p.keyboard.type('a');
+  const parents = p.locator('#tabs .tabParent');
+  assert.deepEqual(await parents.allTextContents(),[' · kernel',' · vendor']);
+  assert.ok(await parents.evaluateAll(els=>els.every(el=>el.offsetWidth>0 && el.scrollWidth<=el.clientWidth)));
+  assert.ok(await p.locator('#tabs .tab.on .dirtyMark').isVisible());
+  const tab = await p.locator('#tabs .tab.on').elementHandle();
+  await p.keyboard.type('bcdef');
+  assert.equal(await tab.evaluate(el=>el.isConnected),true);
+  await p.keyboard.press('Control+s');
+  await p.locator('#tabs .dirtyMark').waitFor({state:'detached'});
 });

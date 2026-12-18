@@ -232,6 +232,15 @@ aside {
   max-width: 200px;
   padding-left: 13px;
 }
+.tabParent {
+  flex: none;
+  max-width: 45%;
+  color: var(--sub);
+}
+.dirtyMark {
+  flex: none;
+  color: var(--accent);
+}
 .tab button:last-child {
   padding: 4px;
 }

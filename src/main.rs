@@ -49,7 +49,9 @@ fn request(q: Value) -> Result<Value, String> {
             .trim_start_matches('\u{feff}')
             .trim()));
     }
-    let out = remote::run_helper(host, &q)?;
+    unpack(remote::run_helper(host, &q)?)
+}
+fn unpack(out: Vec<u8>) -> Result<Value, String> {
     let data: Value = serde_json::from_slice(&out)
         .map_err(|_| "主机没有返回有效结果，请检查 Python 3 和 SSH 配置".to_string())?;
     if let Some(e) = data["error"].as_str() {
@@ -59,6 +61,17 @@ fn request(q: Value) -> Result<Value, String> {
 }
 #[tauri::command]
 async fn api(q: Value) -> Result<Value, String> {
+    // Do not queue cancellation behind the work it needs to stop.
+    if q["op"] == "cancelSearch" {
+        remote::cancel_search(&q);
+        return Ok(Value::Null);
+    }
+    if q["op"] == "search" && !q["searchId"].is_null() {
+        let search = remote::Search::register(&q)?;
+        return tauri::async_runtime::spawn_blocking(move || search.execute(&q))
+            .await
+            .map_err(error)?;
+    }
     tauri::async_runtime::spawn_blocking(move || request(q))
         .await
         .map_err(error)?
@@ -274,6 +287,30 @@ fn main() {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn search_ipc_handles_early_cancel_and_legacy_calls() {
+        tauri::async_runtime::block_on(async {
+            let q = json!({"op":"search","root":env!("CARGO_MANIFEST_DIR"),"scope":"src","term":"host.py"});
+            let legacy = api(q.clone()).await.unwrap();
+            assert_eq!(legacy["items"][0][0], "src/host.py");
+            let mut q = q;
+            q["searchId"] = json!("early-ipc");
+            let cancel = json!({"op":"cancelSearch","searchId":"early-ipc"});
+            assert!(api(cancel.clone()).await.unwrap().is_null());
+            assert!(api(cancel.clone()).await.unwrap().is_null());
+            let stopped = api(q.clone()).await.unwrap();
+            assert_eq!(
+                stopped,
+                json!({"items":[],"partial":true,"reason":"cancelled","skipped":0})
+            );
+            assert!(api(cancel).await.unwrap().is_null());
+            q["searchId"] = json!("new-ipc");
+            assert_eq!(api(q.clone()).await.unwrap(), legacy);
+            q["op"] = json!("ls");
+            assert!(api(q).await.unwrap()["items"].is_array());
+        });
+    }
 
     #[test]
     fn closing_one_shell_preserves_others_and_stops_readers() {

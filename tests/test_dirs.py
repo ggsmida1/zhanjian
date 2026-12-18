@@ -142,3 +142,45 @@ class Directory(unittest.TestCase):
                 host.handle(dict(params, scope='OUT'))
         else:
             self.assertEqual(host.handle(dict(params, scope='OUT'))['items'][0][0], 'OUT/needle.c')
+
+    def test_search_mode_only_accepts_search_and_exits_with_open_writer(self):
+        (self.root / '测试.c').write_bytes(b'needle')
+        query = dict(op='search', root=str(self.root), term='needle', content=True)
+        for q in [query, dict(query, op='ls')]:
+            with subprocess.Popen([sys.executable, '-I', '-u', host.__file__, 'search'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as proc:
+                proc.stdin.write(json.dumps(q).encode() + b'\n')
+                proc.stdin.flush()
+                try:
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                    reply = json.loads(proc.stdout.read())
+                    self.assertEqual(proc.stderr.read(), b'')
+                finally:
+                    proc.stdin.close()
+                    if proc.poll() is None:
+                        proc.kill()
+                if q == query:
+                    self.assertEqual(reply['data'], host.handle(q))
+                else:
+                    self.assertIn('error', reply)
+
+    def test_search_mode_eof_and_legacy_one_shot(self):
+        (self.root / 'needle.c').touch()
+        raw = json.dumps(dict(op='search', root=str(self.root), term='needle')).encode()
+        def run(*mode):
+            p = subprocess.run([sys.executable, '-I', '-u', host.__file__, *mode],
+                               input=raw, capture_output=True, check=True, timeout=5)
+            return json.loads(p.stdout)['data']
+        self.assertEqual(run()['items'], [['needle.c', 1, '']])
+        self.assertEqual(run('search'), dict(items=[], partial=True, reason='cancelled', skipped=0))
+
+    def test_search_cancel_during_file_scan_discards_partial_results(self):
+        (self.root / 'a.c').write_bytes(b'needle')
+        (self.root / 'b.c').write_bytes(b'x\n' * 800 + b'needle')
+        ticks = iter([0, 0, 0, 0, 0, 0, 0, .030])
+        with patch.object(host.time, 'monotonic', side_effect=lambda: next(ticks, .030)), \
+                patch.object(host, 'input_closed', side_effect=[False, True]) as closed:
+            data = host.search(self.root, dict(term='needle', content=True), closed)
+        self.assertEqual(closed.call_count, 2)
+        self.assertEqual(data, dict(items=[], partial=True, reason='cancelled', skipped=0))
