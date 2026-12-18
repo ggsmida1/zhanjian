@@ -169,6 +169,41 @@ def input_closed():
     return bool(select.select([fd], [], [], 0)[0])
 
 
+def content_lines(text, term):
+    folded = text.lower()
+    at = folded.find(term)
+    if at < 0:
+        return
+    # Lowercasing can expand a character (e.g. İ), invalidating offsets in
+    # the original text. Preserve the line-wise semantics for these cases.
+    if len(folded) != len(text) or '\n' in term or '\r' in term:
+        del folded
+        for i, line in enumerate(io.StringIO(text, newline=None), 1):
+            position = line.lower().find(term)
+            # Negative positions let the caller check for cancellation too.
+            if position >= 0 or i % 512 == 0:
+                yield i, line, position
+        return
+
+    # Count only editor line endings. Skip directly to each matching line,
+    # and never return a second hit from the same line.
+    if '\r' in text:
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
+        folded = folded.replace('\r\n', '\n').replace('\r', '\n')
+        at = folded.find(term)
+    offset, number = 0, 1
+    while at >= 0:
+        number += folded.count('\n', offset, at)
+        start = max(offset, folded.rfind('\n', offset, at) + 1)
+        end = folded.find('\n', at)
+        if end < 0:
+            end = len(text)
+        yield number, text[start:end], at - start
+        offset = end + 1
+        number += 1
+        at = folded.find(term, offset)
+
+
 def search(root, q, cancelled=None):
     term = q['term'].lower()
     if not term:
@@ -292,15 +327,10 @@ def search(root, q, cancelled=None):
             except OSError:
                 skipped += 1
                 continue
-            if term not in text.lower():
-                continue
-            # Match editor line numbers even when files contain form feeds.
-            for i, line in enumerate(io.StringIO(text, newline=None), 1):
-                if i % 512 == 0:
-                    reason = stop_reason()
-                    if reason:
-                        return finish(reason)
-                at = line.lower().find(term)
+            for i, line, at in content_lines(text, term):
+                reason = stop_reason()
+                if reason:
+                    return finish(reason)
                 if at >= 0:
                     if len(result) == 200:
                         return finish('limit')
@@ -382,7 +412,7 @@ def dir_stamp(p):
     return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns
 
 
-def directory(root, p, q, cache=None):
+def directory(root, p, q, cache=None, retry=True):
     dirs_only = q.get('dirsOnly', False)
     if type(dirs_only) is not bool:
         raise ValueError('无效的目录筛选参数')
@@ -399,7 +429,8 @@ def directory(root, p, q, cache=None):
             and cache['path'] == str(p) and cache['stamp'] == stamp
             and time.monotonic() < cache['expires']):
         return slice_page(root, cache['items'], revision, anchor, offset, limit)
-    if cache is not None:
+    # Expanding a small child should not evict its paginated parent.
+    if cache and (cache['path'] == str(p) or time.monotonic() >= cache['expires']):
         cache.clear()
     items = []
     cacheable = stamp is not None
@@ -427,7 +458,13 @@ def directory(root, p, q, cache=None):
     current = digest.hexdigest()
     if revision is not None and revision != current:
         raise ValueError('目录已变化，请刷新后重试')
-    if cacheable and limit < len(items) <= 10000 and stamp == dir_stamp(p):
+    if stamp is not None and stamp != dir_stamp(p):
+        # Recheck once. A file-only change may not affect a directory picker.
+        if retry:
+            items.clear()
+            return directory(root, child(root, p), q, cache, retry=False)
+        raise ValueError('目录已变化，请刷新后重试')
+    if cacheable and limit < len(items) <= 10000:
         cache.update(path=str(p), items=items, revision=current, dirs_only=dirs_only,
                      expires=time.monotonic()+5, stamp=stamp)
     return slice_page(root, items, current, anchor, offset, limit)

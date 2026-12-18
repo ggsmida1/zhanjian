@@ -142,3 +142,59 @@ class Pages(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '变化'):
                 host.handle(dict(q, revision=first['revision'], offset=1), cache)
             self.assertEqual(host.handle(q, cache)['items'], [['a', False]])
+
+    def test_stream_keeps_large_parent_while_opening_small_children(self):
+        cache = {}
+        q = dict(op='ls', root=str(self.root), limit=2)
+        with patch.object(host.os, 'scandir', wraps=host.os.scandir) as scan:
+            first = host.handle(q, cache)
+            self.assertEqual(host.handle(dict(q, path='空'), cache)['items'], [])
+            page = dict(q, revision=first['revision'], offset=2)
+            self.assertEqual(host.handle(page, cache)['items'], [['A.c', False], ['b.c', False]])
+            self.assertEqual(scan.call_count, 2)
+            (self.root / 'b.c').rename(self.root / 'new.c')
+            with self.assertRaisesRegex(ValueError, '变化'):
+                host.handle(page, cache)
+
+    def test_stream_refuses_stale_page_if_directory_changes_during_scan(self):
+        from contextlib import contextmanager
+        q = dict(op='ls', root=str(self.root), limit=2)
+        page = dict(q, offset=2, revision=self.ls(limit=2)['revision'])
+        scan = host.os.scandir
+        changed = False
+
+        @contextmanager
+        def rename_after_listing(path):
+            nonlocal changed
+            with scan(path) as entries:
+                yield entries
+            if not changed:
+                (self.root / 'b.c').rename(self.root / 'new.c')
+                changed = True
+
+        # A reopened connection has no snapshot yet. Change the directory
+        # after enumeration but before the helper verifies its timestamp.
+        cache = {}
+        with patch.object(host.os, 'scandir', rename_after_listing), \
+                patch.object(host, 'dir_stamp', side_effect=lambda _: int(changed)):
+            with self.assertRaisesRegex(ValueError, '变化'):
+                host.handle(page, cache)
+        self.assertFalse(cache)
+        self.assertEqual(host.handle(q, cache)['revision'], self.ls(limit=2)['revision'])
+
+    def test_stream_picker_rechecks_once_and_limits_continuous_churn(self):
+        q = dict(op='ls', root=str(self.root), limit=1, dirsOnly=True)
+        first = host.handle(q)
+        page = dict(q, revision=first['revision'], offset=1)
+        for stamps, stable in [([1, 2, 2, 2], True), ([1, 2, 3, 4], False)]:
+            cache = {}
+            with self.subTest(stable=stable), \
+                    patch.object(host, 'dir_stamp', side_effect=stamps), \
+                    patch.object(host.os, 'scandir', wraps=host.os.scandir) as scan:
+                if stable:
+                    self.assertEqual(host.handle(page, cache)['items'], [['空', True]])
+                else:
+                    with self.assertRaisesRegex(ValueError, '变化'):
+                        host.handle(page, cache)
+                    self.assertFalse(cache)
+                self.assertEqual(scan.call_count, 2)

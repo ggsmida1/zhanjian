@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.4") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.5") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -268,7 +268,7 @@ function head() {
           )
         : "") +
       btn("tasks", "", "ListFilter", "", "任务记录") +
-      btn("search", "", "Search", "", "搜索 Ctrl+P") +
+      btn("search", "", "Search", "", "搜索 Ctrl+P · 上次结果 Ctrl+Shift+F") +
       btn("theme", "", dark ? "Sun" : "Moon", "", "主题") +
       btn(
         "toggle",
@@ -986,13 +986,11 @@ function panel(pageFocus = null) {
   let focused;
   if (previous && list.clientHeight) {
     previous.top = list.scrollTop;
-    if (previous.paging) {
-      previous.anchor = pageAnchor(list, previous);
-      if (list.contains(document.activeElement)) {
-        const { action, value } = document.activeElement.dataset;
-        focused = rowSelector(action, value);
-        if (pageFocus?.button === focused) focused = pageFocus.target;
-      }
+    if (previous.paging) previous.anchor = pageAnchor(list, previous);
+    if (side === "tree" && list.contains(document.activeElement)) {
+      const { action, value } = document.activeElement.dataset;
+      if (action) focused = rowSelector(action, value);
+      if (focused && pageFocus?.button === focused) focused = pageFocus.target;
     }
   }
   displayedPanel = null;
@@ -1199,13 +1197,16 @@ function previewMatch(text, term) {
   return (start ? "…" : "") + esc(text.slice(start, at)) + "<mark>" +
     esc(text.slice(at, at + term.length)) + "</mark>" + esc(text.slice(at + term.length));
 }
-function search(scope = "") {
+function search(scope = "", resume = false) {
   const x = w;
   if (!x) return projects();
+  const previous = resume && x.lastSearch;
+  if (previous) scope = previous.scope;
   let generation = 0, selected = -1;
   form(
     "查找 · " + project(x),
-    '<div class=line><small class=ellipsis title="' + esc(address(x)) + '">' + esc(address(x)) + '</small></div>' +
+    '<div class=line><small class=ellipsis title="' + esc(address(x)) + '">' + esc(address(x)) + '</small>' + fill +
+      btn("resumeSearch", "上次结果", "History", "", "恢复本工程上次搜索结果 Ctrl+Shift+F") + '</div>' +
       (scope ? '<div class=line id=scope><span class=ellipsis title="' + esc(scope) + '">仅搜索　' + esc(scope) + '</span>' + fill +
         btn("clearScope", "整个工程", "X", "", "取消目录限制，搜索整个工程") + '</div>' : '') +
       '<div class=line><select name=type aria-label="搜索类型" style="width:145px"><option value=name>文件名或路径</option><option value=body>内容</option></select>' +
@@ -1231,25 +1232,12 @@ function search(scope = "") {
         activeSearch = { id, state, done: request.then(finished, finished), cancelled: false };
         const r = await request;
         if (!current()) return false;
-        const notes = [];
-        if (r.partial) {
-          if (r.reason === "timeout") notes.push("搜索超时，请缩小范围重试");
-          if (r.reason === "limit") notes.push("达到结果上限");
-          if (r.skipped) notes.push(r.skipped + " 个路径不可读");
-          if (!notes.length) notes.push("搜索未完成");
+        if (r.reason === "cancelled") {
+          state.textContent = "搜索已取消";
+          return false;
         }
-        const count = r.items.length ? r.items.length + " 个结果" : r.partial ? "已查范围内暂无匹配" : "未找到匹配项";
-        state.textContent = [...notes, count].join(" · ") +
-          (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览" : "");
-        box.innerHTML = r.items.map(([path, line, snippet], i) =>
-          '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
-          '" data-action=result data-value="' + i + '" title="' + esc(path) + '">' + ICONS.FileCode2 +
-          '<span class=double><strong>' + esc(base(path)) + (content ? " · " + line : "") + '</strong>' +
-          (content ? '<code>' + previewMatch(snippet, d.term) + '</code>' : '') + '<small>' + esc(path) + '</small></span></button>'
-        ).join("");
-        box.scrollTop = 0;
-        box.hits = r.items;
-        if (r.items.length) select(0);
+        x.lastSearch = { term: d.term, content, scope, response: r, selected: 0 };
+        render(x.lastSearch, false);
       } catch (e) {
         if (current()) {
           state.textContent = "";
@@ -1260,11 +1248,41 @@ function search(scope = "") {
     },
   );
   const box = $("results"), state = $("searchState"), input = dialog.querySelector("[name=term]");
+  const resumeButton = dialog.querySelector("[data-action=resumeSearch]");
+  const submit = dialog.querySelector("[type=submit]");
+  resumeButton.hidden = !x.lastSearch;
+  function render(snapshot, restored) {
+    const {term, content, response: r} = snapshot;
+    resumeButton.hidden = true;
+    submit.textContent = "重新搜索";
+    const notes = [];
+    if (r.partial) {
+      if (r.reason === "timeout") notes.push("搜索超时，请缩小范围重试");
+      if (r.reason === "limit") notes.push("达到结果上限");
+      if (r.skipped) notes.push(r.skipped + " 个路径不可读");
+      if (!notes.length) notes.push("搜索未完成");
+    }
+    const count = r.items.length ? r.items.length + " 个结果" : r.partial ? "已查范围内暂无匹配" : "未找到匹配项";
+    if (restored) notes.unshift("上次结果 · 文件可能已变化");
+    state.textContent = [...notes, count].join(" · ") +
+      (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览" : "");
+    box.innerHTML = r.items.map(([path, line, snippet], i) =>
+      '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
+      '" data-action=result data-value="' + i + '" title="' + esc(path) + '">' + ICONS.FileCode2 +
+      '<span class=double><strong>' + esc(base(path)) + (content ? " · " + line : "") + '</strong>' +
+      (content ? '<code>' + previewMatch(snippet, term) + '</code>' : '') + '<small>' + esc(path) + '</small></span></button>'
+    ).join("");
+    box.scrollTop = 0;
+    box.snapshot = snapshot;
+    if (r.items.length) select(snapshot.selected);
+  }
   function reset() {
     cancelActiveSearch();
     generation++;
     selected = -1;
-    box.hits = [];
+    box.snapshot = null;
+    resumeButton.hidden = !x.lastSearch;
+    submit.textContent = "搜索";
     box.replaceChildren();
     state.textContent = "";
     $("message").textContent = "";
@@ -1276,6 +1294,7 @@ function search(scope = "") {
     previous?.classList.remove("on");
     previous?.setAttribute("aria-selected", "false");
     selected = index;
+    box.snapshot.selected = index;
     const row = box.children[index];
     row.classList.add("on");
     row.setAttribute("aria-selected", "true");
@@ -1306,6 +1325,11 @@ function search(scope = "") {
       else box.children[selected].click();
     }
   };
+  if (previous) {
+    input.value = previous.term;
+    dialog.querySelector("[name=type]").value = previous.content ? "body" : "name";
+    render(previous, true);
+  } else if (resume) dialog.querySelector("[name=type]").value = "body";
   input.focus();
 }
 function gitView() {
@@ -1603,6 +1627,24 @@ function displayTool(focusTerminal = true) {
     } else relog();
   }
 }
+// Keep a distinguishing parent when multiple shells share a directory name.
+function shellPath(path, peers, depth) {
+  const parts = path.split("/");
+  while (depth < parts.length) {
+    const suffix = parts.slice(-depth).join("/");
+    if (!peers.some(p => p !== path && (p === suffix || p.endsWith("/" + suffix)))) break;
+    depth++;
+  }
+  return depth >= parts.length ? path : (depth === 1 ? "" : "…/") + parts.slice(-depth).join("/");
+}
+function shellLabel(s) {
+  const here = s.key === identity(w);
+  const peers = sessions.filter(t => t.key === s.key);
+  const dir = s.cwd && shellPath(s.cwd, peers.map(t => t.cwd), here ? 1 : 2);
+  const root = here ? s.name : "其他工程 · " + s.host + " " +
+    shellPath(s.root, sessions.filter(t => t.host === s.host).map(t => t.root), 2);
+  return s.no + " · " + root + (dir ? " · " + dir : "");
+}
 function bar() {
   let b =
     mode === "shell"
@@ -1610,12 +1652,10 @@ function bar() {
           .map((s, i) =>
             btn(
               "session",
-              s.key === identity(w)
-                ? s.name + " " + s.no
-                : "其他工程 · " + s.desc + " · " + s.no,
+              shellLabel(s),
               "Terminal",
               s === shell ? "on" : "",
-              s.desc,
+              "终端 " + s.no + " · " + s.desc,
               i,
             ),
           )
@@ -1764,7 +1804,10 @@ async function newShell(cwd = "") {
     el,
     fit,
     ch,
-    name: cwd ? project(x) + " · " + base(cwd) : project(x),
+    name: project(x),
+    cwd,
+    host: x.host || "本机",
+    root: x.host ? x.root : x.root.replaceAll("\\", "/"),
     key: identity(x),
     desc: cwd ? address(x) + " · 启动目录 " + cwd : address(x),
     no: ++shellCount,
@@ -1921,7 +1964,9 @@ async function send() {
   await act();
 }
 function revealSession() {
-  $("bar").querySelector('[data-action="session"].on')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const bar = $("bar");
+  const target = bar.contains(document.activeElement) ? document.activeElement : bar.querySelector('[data-action="session"].on');
+  target?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 new ResizeObserver(() => {
   if (mode === "shell" && shell) {
@@ -1997,8 +2042,12 @@ async function action(a, v = "") {
   if ((a === "findIn" || a === "shellIn") && dialog.open) dialog.close();
   if (a === "findIn") return search(v);
   if (a === "search") return search();
+  if (a === "resumeSearch") return search("", true);
   if (a === "result" || a === "previewResult") {
-    const [path, line] = $("results").hits[v];
+    const snapshot = $("results").snapshot;
+    if (!snapshot || snapshot !== w.lastSearch) return;
+    snapshot.selected = Number(v);
+    const [path, line] = snapshot.response.items[v];
     return openFile(path, { line, track: true, preview: a === "previewResult" });
   }
   if (a === "theme") {
@@ -2315,7 +2364,9 @@ document.addEventListener(
     }
     if (e.target.closest(".xterm") && !e.shiftKey) return;
     let a =
-      w && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o" && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
+      w && e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f" && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
+        ? "resumeSearch"
+        : w && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o" && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
         ? "favorites"
         : e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "e" && w?.file?.path && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
         ? "reveal"

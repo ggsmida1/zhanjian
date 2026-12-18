@@ -140,6 +140,37 @@ class Directory(unittest.TestCase):
         self.assertIn('needle', items[0][2])
         self.assertLessEqual(len(items[0][2]), 160)
 
+    def test_sparse_content_skips_unmatched_lines(self):
+        # Count Python-level matching work, independent of disk and CPU speed.
+        (self.root / 's.c').write_bytes(b'x\n' * 50000 + b'Needle x needle\n' + b'y\n' * 50000)
+        calls = 0
+
+        def count_lower(frame, event, func):
+            nonlocal calls
+            if event == 'c_call' and func.__name__ == 'lower':
+                calls += 1
+
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(count_lower)
+            items = self.query('NEEDLE')['items']
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(items, [['s.c', 50001, 'Needle x needle']])
+        self.assertLess(calls, 1000)
+
+    def test_sparse_content_keeps_original_line_numbers_and_previews(self):
+        path = self.root / 's.c'
+        prefix = '中文\r\nX\rY\n' * 5000
+        for first in ['中文', 'İ']:
+            line = first + '\fNeedle NEEdle'
+            path.write_bytes((first + '\n' + prefix + line + '\r\n\r\n末尾needle').encode())
+            self.assertEqual(self.query('Needle')['items'], [
+                ['s.c', 15002, line], ['s.c', 15004, '末尾needle']])
+        path.write_bytes(b'needle\r\nneedle\rneedle\nneedle\n')
+        self.assertEqual([hit[1] for hit in self.query('needle')['items']], [1, 2, 3, 4])
+        self.assertEqual(self.query('needle\nneedle')['items'], [])
+
     def test_ignore_binary_and_invalid_utf8(self):
         (self.root / 'binary').write_bytes(b'find\x00me')
         (self.root / 'invalid').write_bytes(b'find\n' + b'x'*16000 + b'\xff')

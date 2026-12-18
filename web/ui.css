@@ -510,6 +510,13 @@ textarea {
   color: var(--sub);
   font-size: 12px;
 }
+#results [aria-selected=false]:hover {
+  color: var(--ink);
+  background: var(--soft);
+}
+#results [aria-selected=true] {
+  box-shadow: inset 3px 0 var(--accent);
+}
 #results mark { background: transparent; color: var(--accent); font-weight: bold; text-decoration: underline; }
 #results code {
   margin-top: 4px;
