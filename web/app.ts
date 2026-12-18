@@ -1598,12 +1598,18 @@ async function action(a, v = "") {
     return;
   }
   if (a === "refresh") {
-    if (side === "git") return scan();
+    if (side === "git") return w.git?.busy ? undefined : scan();
     const target = w;
-    for (let path of [...target.expanded]) {
-      if (w !== target || side !== "tree") break;
-      if (path && !$("list").querySelector('[data-action="dir"][aria-expanded="true"][data-value="' + CSS.escape(path) + '"]')) continue;
-      await directory(path, true, target);
+    if (target.refreshing) return;
+    target.refreshing = true;
+    try {
+      for (const path of [...target.expanded]) {
+        if (w !== target || side !== "tree") break;
+        if (path && !$("list").querySelector('[data-action="dir"][aria-expanded="true"][data-value="' + CSS.escape(path) + '"]')) continue;
+        await directory(path, true, target);
+      }
+    } finally {
+      target.refreshing = false;
     }
     return;
   }

@@ -615,3 +615,88 @@ test("navigation cancelled search read leaves no phantom back entry", async (t) 
   assert.equal(await current(), "b.c");
   assert.equal(await get("back").isVisible(), false);
 });
+
+async function largeTree(t) {
+  const ui = await app(t);
+  await ui.open();
+  await ui.p.evaluate(() => (mock.large = true));
+  await ui.click("dir", "src");
+  await ui.get("moreFiles").waitFor();
+  return ui;
+}
+test("busy panel repeated tree refresh during child load reuses the whole pass", async (t) => {
+  const { p, click, hold, waiting, release } = await largeTree(t);
+  await hold("child", { op: "ls", path: "src" });
+  await click("refresh");
+  await waiting("child");
+  await click("refresh");
+  await click("refresh");
+  await release("child");
+  const paths = await p.evaluate(() => mock.calls.filter(q => q.op === "ls").map(q => q.path || ""));
+  assert.deepEqual(paths, ["", "src", "", "src"]);
+  await click("refresh");
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "ls").length), 6);
+});
+test("busy panel repeated Git refresh does not issue parallel discoveries", async (t) => {
+  const { p, click, hold, waiting, release, get } = await largeTree(t);
+  await hold("discover", { op: "repos" });
+  await click("git");
+  await waiting("discover");
+  await click("refresh");
+  await click("refresh");
+  await release("discover");
+  await get("history").waitFor();
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "repos").length), 1);
+  await get("stopGit").waitFor({ state: "hidden" });
+  await click("refresh");
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "repos").length), 2);
+});
+test("busy panel late Git and search responses leave the paged tree intact", async (t) => {
+  const { p, click, hold, waiting, release, get } = await largeTree(t);
+  await click("moreFiles");
+  await click("moreFiles");
+  await p.locator("#list").evaluate(el => el.scrollTop = 7500);
+  await hold("discover", { op: "repos" });
+  await click("git");
+  await waiting("discover");
+  await hold("lookup", { op: "search" });
+  await click("search");
+  await p.fill("dialog [name=term]", "driver");
+  await p.locator("dialog [type=submit]").click();
+  await waiting("lookup");
+  await p.keyboard.press("Escape");
+  await click("tree");
+  await release("discover");
+  await release("lookup");
+  assert.equal(await p.locator("dialog").isVisible(), false);
+  assert.equal(await get("history").count(), 0);
+  assert.equal(await get("file", "src/499.c").count(), 1);
+  assert.equal(await p.locator("#list").evaluate(el => el.scrollTop), 7500);
+});
+test("busy panel collapsed directory reopens with cached pages after delayed refresh", async (t) => {
+  const { p, click, hold, waiting, release, get } = await largeTree(t);
+  await click("moreFiles");
+  await click("moreFiles");
+  await hold("child", { op: "ls", path: "src" });
+  await click("refresh");
+  await waiting("child");
+  await click("dir", "src");
+  await release("child");
+  assert.equal(await get("file", "src/499.c").count(), 0);
+  await click("dir", "src");
+  assert.equal(await get("file", "src/499.c").count(), 1);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "ls" && q.path === "src").length), 2);
+});
+test("busy panel restart after stopping ignores old discovery", async (t) => {
+  const { p, click, hold, waiting, release, get } = await largeTree(t);
+  await hold("firstScan", { op: "repos" });
+  await click("git");
+  await waiting("firstScan");
+  await click("stopGit");
+  await click("refresh");
+  await get("history").waitFor();
+  await release("firstScan");
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "repos").length), 2);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "status").length), 2);
+  assert.doesNotMatch(await p.innerText("#list"), /已停止/);
+});
