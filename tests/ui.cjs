@@ -1627,6 +1627,87 @@ async function remotePages(t) {
   ui.pages = () => ui.p.evaluate(() => mock.calls.filter(q => q.op === 'ls' && q.path === 'board').map(q => [q.limit, q.offset ?? 0, q.anchor ?? '', q.revision ?? '']));
   return ui;
 }
+async function jumpPage(t, number = 1019) {
+  const ui = await remotePages(t);
+  await searchFor(ui, [["board/a-" + number + ".c", 1, ""]]);
+  await ui.click("reveal");
+  ui.row = n => ui.get("file", "board/a-" + n + ".c");
+  ui.y = n => ui.row(n).evaluate(el => el.getBoundingClientRect().top - el.closest("#list").getBoundingClientRect().top);
+  await ui.row(number).waitFor();
+  return ui;
+}
+
+test("SSH viewport keeps the first visible page when inserting earlier rows", async t => {
+  const { p, y, row, click, hold, waiting, release } = await jumpPage(t);
+  const start = await y(1000);
+  await hold("page", { op: "ls", offset: 750 });
+  await click("previousFiles");
+  await waiting("page");
+  const during = await y(1000);
+  await release("page");
+  await row(999).waitFor();
+  assert.equal(during, start);
+  const remaining = await p.locator("#list").evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  assert.equal(remaining, 0);
+  assert.ok(await y(1000) >= start && await y(1000) < 180);
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "board/a-999.c");
+  await click("reveal");
+  assert.ok(await row(1019).evaluate(el => el.getBoundingClientRect().bottom <= el.closest("#list").getBoundingClientRect().bottom));
+  assert.ok(await p.evaluate(() => !!document.activeElement.closest(".monaco-editor")));
+});
+
+test("SSH viewport follows a new scroll position and editor focus while the page loads", async t => {
+  const { p, y, row, click, hold, waiting, release } = await jumpPage(t, 856);
+  await hold("page", { op: "ls", offset: 500 });
+  await click("previousFiles");
+  await waiting("page");
+  await row(898).evaluate(el => el.scrollIntoView({ block: "center" }));
+  await p.locator(".monaco-editor .view-lines").first().click();
+  const before = await y(898);
+  await release("page");
+  assert.equal(await y(898), before);
+  assert.ok(await p.evaluate(() => !!document.activeElement.closest(".monaco-editor")));
+});
+
+test("SSH viewport reopens the original project at its saved row after a background page", async t => {
+  const { p, y, open, click, hold, waiting, release, current } = await jumpPage(t, 750);
+  const before = await y(750);
+  await hold("page", { op: "ls", offset: 500 });
+  await click("previousFiles");
+  await waiting("page");
+  await open("/boardB");
+  await click("file", "a.c");
+  await release("page");
+  assert.equal(await current(), "a.c");
+  assert.equal(await p.locator("#list").evaluate(el => el.scrollTop), 0);
+  assert.ok(await p.evaluate(() => !!document.activeElement.closest(".monaco-editor")));
+  await click("back");
+  assert.equal(await y(750), before);
+  assert.ok(await p.evaluate(() => !!document.activeElement.closest(".monaco-editor")));
+});
+
+test("SSH viewport follows the loaded rows before a gap or tail", async t => {
+  const ui = await remotePages(t), { p, click, get } = ui;
+  const last = get("file", "board/a-249.c");
+  const y = () => last.evaluate(el => el.getBoundingClientRect().top);
+  await click("dir", "board");
+  await get("moreFiles").scrollIntoViewIfNeeded();
+  const first = await y();
+  await click("moreFiles");
+  await get("file", "board/a-250.c").waitFor();
+  assert.equal(await y(), first);
+  await searchFor(ui, [["board/a-1019.c", 1, ""]]);
+  await click("reveal");
+  await get("fillGap").scrollIntoViewIfNeeded();
+  const near = get("file", "board/a-499.c");
+  await near.evaluate(el => el.scrollIntoView({ block: "center" }));
+  const before = await near.evaluate(el => el.getBoundingClientRect().top);
+  await click("fillGap");
+  await get("file", "board/a-500.c").waitFor();
+  assert.equal(await near.evaluate(el => el.getBoundingClientRect().top), before);
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "board/a-500.c");
+});
+
 test('SSH page loads only on demand, reuses cached rows and rejects a changed revision', async t => {
   const {click, get, p, pages} = await remotePages(t);
   await click('dir','board');

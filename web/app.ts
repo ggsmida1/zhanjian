@@ -778,7 +778,8 @@ function tree(folder = "", depth = 0) {
   const limit = page ? entries.length : w.visible.get(folder) || directoryPage;
   const gap = (start, end, previous = false) => {
     if (start >= end) return "";
-    const label = (previous ? "向前加载" : "继续加载") + " · 还有 " + (end - start) + " 项";
+    const loading = page.loading === (previous ? end - directoryPage : start);
+    const label = (loading ? "正在读取…" : previous ? "向前加载" : "继续加载") + " · 还有 " + (end - start) + " 项";
     const middle = !previous && end < page.total;
     return btn(previous ? "previousFiles" : middle ? "fillGap" : "moreFiles", label,
       previous ? "ChevronUp" : "ChevronDown", "row", label,
@@ -818,7 +819,7 @@ function tree(folder = "", depth = 0) {
         (d ? (/(^|\/)(?:out|target|node_modules|__pycache__)(\/|$)/.test(w.host ? path : path.toLowerCase()) ? "" :
           btn("findIn", "", "Search", "findIn", "在此目录搜索 · " + path, path)) + "</div>" : "") +
         (d && opened
-          ? (w.pending.has(path) ? cap("正在读取…") : "") +
+          ? (w.pending.has(path) && w.pages.get(path)?.loading == null ? cap("正在读取…") : "") +
             (w.errors.has(path)
               ? btn(
                   "retryDirectory",
@@ -843,9 +844,44 @@ function tree(folder = "", depth = 0) {
   return rows + btn("moreFiles", label, "ChevronDown", "row", label, folder);
 }
 let displayedPanel = null;
-function panel() {
-  if (displayedPanel && $("list").clientHeight)
-    displayedPanel.top = $("list").scrollTop;
+function rowSelector(action, value) {
+  return '[data-action="' + action + '"][data-value="' + CSS.escape(value) + '"]';
+}
+// During a page request the user can scroll or leave this tree. Save a row
+// from the last visible frame, including its offset inside the viewport.
+function pageAnchor(list, position) {
+  const view = list.getBoundingClientRect();
+  const rows = list.querySelectorAll('[data-action="file"], [data-action="dir"]');
+  let low = 0, high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (rows[mid].getBoundingClientRect().bottom <= view.top) low = mid + 1;
+    else high = mid;
+  }
+  const prev = position.before && list.querySelector(position.before);
+  const after = prev?.getBoundingClientRect().bottom;
+  for (let i = low; i < rows.length; i++) {
+    const row = rows[i];
+    const rect = row.getBoundingClientRect();
+    if (rect.top >= view.bottom) break;
+    if (after && after <= view.bottom && rect.top < after) continue;
+    return { selector: rowSelector(row.dataset.action, row.dataset.value), y: rect.top - view.top };
+  }
+}
+function panel(pageFocus = null) {
+  const list = $("list"), previous = displayedPanel;
+  let focused;
+  if (previous && list.clientHeight) {
+    previous.top = list.scrollTop;
+    if (previous.paging) {
+      previous.anchor = pageAnchor(list, previous);
+      if (list.contains(document.activeElement)) {
+        const { action, value } = document.activeElement.dataset;
+        focused = rowSelector(action, value);
+        if (pageFocus?.button === focused) focused = pageFocus.target;
+      }
+    }
+  }
   displayedPanel = null;
   if (w) w.side = side;
   document.querySelector("aside").hidden = !w || !side || big;
@@ -861,11 +897,19 @@ function panel() {
   w.positions ??= {};
   displayedPanel = w.positions[side] ??= { top: 0 };
   const top = displayedPanel.top;
-  const warning = w.pending.has("") ? cap("正在读取…") : w.errors.has("")
+  const warning = w.pending.has("") && w.pages.get("")?.loading == null ? cap("正在读取…") : w.errors.has("")
     ? btn("retryDirectory", "根目录刷新失败，显示缓存 · 重试", "RefreshCw", "bad row", w.errors.get(""), "")
     : "";
   html("list", side === "tree" ? cap(project(w)) + warning + tree() : gitView());
-  $("list").scrollTop = top;
+  list.scrollTop = top;
+  const anchor = displayedPanel.anchor;
+  if (anchor && list.clientHeight) {
+    const row = list.querySelector(anchor.selector);
+    if (row) list.scrollTop += row.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.y;
+    displayedPanel.anchor = null;
+  }
+  if (previous === displayedPanel && focused)
+    list.querySelector(focused)?.focus({ preventScroll: true });
 }
 function cacheDirectory(x, path, data) {
   let items = data.items;
@@ -896,15 +940,16 @@ function cacheDirectory(x, path, data) {
   }
   x.dirs.set(path, items);
 }
-async function directory(path, force = false, x = w, options = {}) {
+async function directory(path, force = false, x = w, options = {}, pager = null) {
   if (!force && x.expanded.has(path)) {
     x.expanded.delete(path);
     panel();
     return;
   }
   if (!force) x.expanded.add(path);
+  let pageFocus;
   const redraw = () => {
-    if (w === x && side === "tree") panel();
+    if (w === x && side === "tree") panel(pageFocus);
   };
   if (x.pending.has(path)) {
     redraw();
@@ -924,6 +969,10 @@ async function directory(path, force = false, x = w, options = {}) {
     .then((data) => {
       if (x.pending.get(path) !== pending) return;
       cacheDirectory(x, path, data);
+      if (pager && data.items.length) {
+        const [name, dir] = data.items.at(pager.action === "previousFiles" ? -1 : 0);
+        pageFocus = { button: rowSelector(pager.action, pager.value), target: rowSelector(dir ? "dir" : "file", join(path, name)) };
+      }
       x.ages.set(path, Date.now());
     })
     .catch((e) => {
@@ -934,8 +983,10 @@ async function directory(path, force = false, x = w, options = {}) {
     .finally(() => {
       if (x.pending.get(path) !== pending) return;
       x.pending.delete(path);
+      if (pager && x.pages.has(path)) delete x.pages.get(path).loading;
       redraw();
     });
+  if (pager) x.pages.get(path).loading = options.offset;
   x.pending.set(path, pending);
   redraw();
   return pending;
@@ -1733,7 +1784,16 @@ async function action(a, v = "") {
     const page = w.pages.get(path);
     if (page) {
       const offset = at ?? (a === "previousFiles" ? page.gaps.get(0)[1] - directoryPage : page.end);
-      return directory(path, true, w, {offset, revision:page.revision});
+      const position = w.positions.tree;
+      if (w.pending.has(path)) return;
+      position.paging = (position.paging || 0) + 1;
+      if (a === "previousFiles") position.before = rowSelector(a, v);
+      try {
+        await directory(path, true, w, {offset, revision:page.revision}, { action: a, value: v });
+      } finally {
+        if (!--position.paging) position.before = null;
+      }
+      return;
     }
     w.visible.set(v, (w.visible.get(v) || directoryPage) + directoryPage);
     return panel();
