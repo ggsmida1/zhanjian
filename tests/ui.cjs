@@ -25,10 +25,12 @@ function installMock() {
     }
     if (cmd === "connect") {
       await new Promise((ok) => (waiting.connect = ok));
+      if (mock.failConnect) throw Error("模拟连接失败");
       window.mock.live = q.id;
       return;
     }
     if (cmd === "io") {
+      if (q.op === "write") (mock.keys ??= []).push([mock.live, q.text]);
       if (q.op === "close" && window.mock.live === q.id)
         window.mock.live = null;
       return;
@@ -843,4 +845,46 @@ test("Git folder reveal drops a delayed jump after a file click", async (t) => {
   await release("slowDir");
   assert.equal(await current(),"a.c");
   assert.equal(await p.evaluate(()=>mock.calls.some(q=>q.path==="src/folder299")),false);
+});
+
+test("terminal input waits for session registration", async (t) => {
+  const { p, click, open, waiting, release } = await app(t);
+  await open();
+  await click("shell");
+  await waiting("connect");
+  await p.locator(".xterm-helper-textarea").focus();
+  await p.keyboard.type("echo test");
+  assert.equal(await p.evaluate(()=>mock.keys?.length||0),0);
+  await release("connect");
+  assert.equal(await p.evaluate(()=>mock.keys.filter(([id])=>id===mock.live).map(([,s])=>s).join("")),"echo test");
+});
+test("terminal cancellation drops early input", async (t) => {
+  const { p, click, open, waiting, release } = await app(t);
+  await open();
+  await click("shell");
+  await waiting("connect");
+  await p.locator(".xterm-helper-textarea").focus();
+  await p.keyboard.type("pending");
+  await click("endShell");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator("dialog").waitFor({state:"hidden"});
+  await release("connect");
+  await click("shell");
+  await release("connect");
+  assert.equal(await p.evaluate(()=>mock.keys?.length||0),0);
+});
+
+test("terminal startup failure discards input before retry", async (t) => {
+  const { p, click, open, waiting, release } = await app(t);
+  await open();
+  await p.evaluate(()=>mock.failConnect=true);
+  await click("shell");
+  await waiting("connect");
+  await p.locator(".xterm-helper-textarea").focus();
+  await p.keyboard.type("pending");
+  await release("connect");
+  await p.evaluate(()=>mock.failConnect=false);
+  await click("newShell");
+  await release("connect");
+  assert.equal(await p.evaluate(()=>mock.keys?.length||0),0);
 });

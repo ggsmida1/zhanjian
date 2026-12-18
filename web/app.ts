@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.13") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.14") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -1360,7 +1360,8 @@ async function newShell() {
   tool("shell");
   const live = () => !s.closed && !s.closing && !s.removed;
   const report = (e) => { if (live()) notify(e); };
-  let writes = Promise.resolve();
+  let ready;
+  let writes = new Promise((resolve) => { ready = resolve; });
   term.onData((text) => {
     if (live())
       writes = writes.then(() => live() ? io(id, "write", { text }) : undefined).catch(report);
@@ -1379,15 +1380,17 @@ async function newShell() {
       q: { id, host: x.host, root: x.root, cols: term.cols, rows: term.rows },
       ch,
     });
+    ready();
     if (s.removed || s.closing) return io(id, "close");
     term.onResize(({ cols, rows }) => {
       if (live()) io(id, "resize", { cols, rows }).catch(report);
     });
     fit.fit();
   } catch (e) {
+    s.closed = true;
+    ready();
     if (s.removed) return;
     term.writeln(String(e));
-    s.closed = true;
   }
 }
 let shellCount = 0;
