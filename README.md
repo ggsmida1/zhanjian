@@ -1,6 +1,10 @@
-# Workbench 0.1.14 · Windows x64 试用版
+# Workbench 0.1.15 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
+
+仓库文档　[产品愿景](docs/vision.md) · [路线图](docs/roadmap.md) · [架构](docs/architecture.md) · [界面规范](docs/design-system.md) · [决策记录](docs/decisions/README.md)
+
+版本验收　[0.1 基础工作台](docs/versions/v0.1.md) · [0.2 源码阅读](docs/versions/v0.2.md) · [0.3 多仓 Git](docs/versions/v0.3.md)
 
 ## 第一次使用
 
@@ -33,7 +37,14 @@
 
 ## 开发
 
-Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。旧版设计资料保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。早期讨论和当前产品规划分开保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.1.15 更新
+
+- 自动恢复终端时只选当前工程的会话。手动选择其他工程会显示所属路径，关闭最后一个会话或延迟收到关闭结果时不会把输入转到别的工程。
+- PowerShell 自然退出后保留最后输出并注销。SSH 建连失败时回收空闲线程。
+- 保存时校验文件身份与内容，避免覆盖已被同内容新文件替换的旧版本。子仓移除或环境变量指向其他仓时，Git 查询不再错误地显示其他仓的改动。
+- Windows 读取构建心跳文件期间偶发的替换失败不再中断后续心跳。
 
 ## 0.1.14 更新
 
