@@ -1641,3 +1641,27 @@ test('long duplicate tab labels keep their distinguishing folder and draft visib
   await p.keyboard.press('Control+s');
   await p.locator('#tabs .dirtyMark').waitFor({state:'detached'});
 });
+
+test('finishing an obsolete search keeps the new submission locked', async t => {
+  const { open, click, p, get, hold, waiting, release } = await app(t);
+  await open();
+  await click('search');
+  const term = p.locator('dialog [name=term]');
+  const submit = p.locator('dialog [type=submit]');
+  for (const text of ['first', 'next']) {
+    await hold(text, {op:'search', term:text});
+    await term.fill(text);
+    await term.press('Enter');
+    if (text === 'first') await waiting(text);
+  }
+  await release('first');
+  await waiting('next');
+  assert.ok(await submit.isDisabled());
+  await term.press('Enter');
+  await p.evaluate(() => document.querySelector('dialog form').requestSubmit());
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'cancelSearch').length), 1);
+  await release('next');
+  await get('result').waitFor();
+  assert.ok(await submit.isEnabled());
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'search').map(q => q.term)), ['first','next']);
+});

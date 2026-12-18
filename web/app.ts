@@ -110,7 +110,11 @@ dialog.addEventListener("submit", async (e) => {
   e.preventDefault();
   const fn = formHandler, origin = e.target;
   if (!fn) return;
-  let el = e.target.querySelector("[type=submit]");
+  const el = origin.querySelector("[type=submit]");
+  if (el.disabled) return;
+  // Changing a query allows another submission while its predecessor drains.
+  const submission = Symbol();
+  el.submission = submission;
   el.disabled = true;
   try {
     let r = await fn(Object.fromEntries(new FormData(e.target)));
@@ -118,7 +122,7 @@ dialog.addEventListener("submit", async (e) => {
   } catch (e) {
     if (origin.isConnected && dialog.open) notify(e);
   } finally {
-    el.disabled = false;
+    if (el.submission === submission) el.disabled = false;
   }
 });
 const field = (name, label, ph = "", val = "") =>
