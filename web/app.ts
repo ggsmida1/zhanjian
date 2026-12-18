@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.7") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.8") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -577,7 +577,7 @@ function projects() {
         .join(""),
   );
 }
-async function openFile(path, line = 0, force = false, column = 1) {
+async function openFile(path, line = 0, force = false, column = 1, track = false) {
   const x = w,
     seq = ++tabSeq;
   let f = x.tabs.find((a) => a.path === path);
@@ -619,6 +619,7 @@ async function openFile(path, line = 0, force = false, column = 1) {
     if (previous) {
       f.view = previous.view;
       x.tabs.splice(x.tabs.indexOf(previous), 1, f);
+      for (const entry of back) if (entry.file === previous) entry.file = f;
       previous.m.dispose();
     } else x.tabs.push(f);
     m.onDidChangeContent(() => {
@@ -629,6 +630,7 @@ async function openFile(path, line = 0, force = false, column = 1) {
       }
     });
   }
+  if (track) remember();
   if (big) {
     big = false;
     displayTool();
@@ -693,10 +695,12 @@ function closeTab(i, discard = false) {
           closeTab(owner.tabs.indexOf(f), true);
       },
     );
+  back = back.filter((entry) => entry.file !== f);
   w.tabs.splice(i, 1);
   if (w.file === f) showFile(w.tabs[i] || w.tabs.at(-1));
   f.m.dispose();
   tabs();
+  head();
 }
 function preview(x, title, text, seq, g) {
   if (x !== w || seq !== tabSeq || x.git !== g) return;
@@ -1479,8 +1483,7 @@ async function action(a, v = "") {
   }
   if (a === "search") return search();
   if (a === "result") {
-    remember();
-    return openFile(results[v][0], results[v][1]);
+    return openFile(results[v][0], results[v][1], false, 1, true);
   }
   if (a === "theme") {
     dark = !dark;

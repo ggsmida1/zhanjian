@@ -524,3 +524,94 @@ test("tree scroll returns after switching projects and panels", async (t) => {
   await open();
   assert.equal(await pos(),800);
 });
+
+test("navigation skips a closed search origin and reaches previous project", async (t) => {
+  const { p, click, open, current } = await app(t);
+  await open();
+  await click("file", "b.c");
+  await open("/boardB");
+  await click("file", "a.c");
+  await click("search");
+  await p.selectOption("dialog select", "body");
+  await p.fill("dialog [name=term]", "line3");
+  await p.locator("dialog [type=submit]").click();
+  await click("result");
+  assert.equal(await current(), "src/driver.c");
+  await click("untab", "0");
+  await click("back");
+  assert.equal(await current(), "b.c");
+  assert.match(await p.innerText("#crumb"), /boardA/);
+});
+test("navigation preserves independent drafts on a round trip with identical paths", async (t) => {
+  const { p, click, open, current } = await app(t);
+  for (const name of ["A", "B"]) {
+    await open("/board" + name);
+    await click("file", "a.c");
+    await p.keyboard.press("Control+End");
+    await p.keyboard.type("draft" + name);
+  }
+  await open("/boardC");
+  await click("file", "a.c");
+  for (const name of ["B", "A"]) {
+    await p.keyboard.press("Alt+ArrowLeft");
+    assert.match(await p.innerText("#crumb"), new RegExp("board" + name));
+    assert.equal(await current(), "a.c");
+    assert.match(await p.innerText("#tabs"), /•/);
+    await click("save");
+    const write = await p.evaluate(() => mock.calls.filter(q => q.op === "save").at(-1));
+    assert.equal(write.root, "/board" + name);
+    assert.equal(write.path, "a.c");
+    assert.ok(write.text.endsWith("draft" + name));
+  }
+});
+test("navigation ignores a late read after returning to the same relative path", async (t) => {
+  const { p, click, open, hold, waiting, release, current } = await app(t);
+  await open();
+  await click("file", "a.c");
+  await p.keyboard.press("Control+Home");
+  await p.keyboard.press("ArrowDown");
+  await open("/boardB");
+  await hold("late", { op: "read", root: "/boardB", path: "a.c" });
+  await click("file", "a.c");
+  await waiting("late");
+  await click("back");
+  await release("late");
+  assert.equal(await current(), "a.c");
+  assert.match(await p.innerText("#crumb"), /boardA/);
+  assert.match(await p.innerText("#status"), /行\s*2/);
+});
+test("navigation retains a return target when discarding edits is cancelled", async (t) => {
+  const { p, click, open, current, get } = await app(t);
+  await open();
+  await click("file", "a.c");
+  await p.keyboard.press("Control+End");
+  await p.keyboard.type("local draft");
+  await click("search");
+  await p.selectOption("dialog select", "body");
+  await p.fill("dialog [name=term]", "line3");
+  await p.locator("dialog [type=submit]").click();
+  await click("result");
+  await click("untab", "0");
+  await p.locator("dialog").waitFor();
+  await p.keyboard.press("Escape");
+  await click("back");
+  assert.equal(await current(), "a.c");
+  assert.equal(await get("back").isVisible(), false);
+  await click("save");
+  assert.ok(await p.evaluate(() => mock.calls.some(q => q.op === "save" && q.text.endsWith("local draft"))));
+});
+test("navigation cancelled search read leaves no phantom back entry", async (t) => {
+  const { p, click, open, get, hold, waiting, release, current } = await app(t);
+  await open();
+  await click("file", "a.c");
+  await hold("readResult", { op: "read", path: "src/driver.c" });
+  await click("search");
+  await p.fill("dialog [name=term]", "driver");
+  await p.locator("dialog [type=submit]").click();
+  await click("result");
+  await waiting("readResult");
+  await click("file", "b.c");
+  await release("readResult");
+  assert.equal(await current(), "b.c");
+  assert.equal(await get("back").isVisible(), false);
+});
