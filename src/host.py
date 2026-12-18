@@ -56,6 +56,31 @@ def child(root, name):
     return p
 
 
+def terminal_dir(root, name):
+    if not isinstance(name, str) or '\x00' in name or '\\' in name or re.match('[a-zA-Z]:', name):
+        raise ValueError('终端目录必须是工程相对路径')
+    if not name:
+        return str(root)
+    parts = name.split('/')
+    for part in parts:
+        if part in ('', '.', '..') or (os.name == 'nt' and (
+                ':' in part or part.rstrip(' .') != part)):
+            raise ValueError('终端目录必须是工程相对路径')
+    # Check each component before descending, even if a later link points back.
+    folder = root
+    try:
+        for part in parts:
+            folder = (folder / part).resolve(strict=True)
+            folder.relative_to(root)
+    except ValueError:
+        raise ValueError('目标超出当前工程')
+    except (OSError, RuntimeError) as exc:
+        raise ValueError('终端目录不存在或不可访问') from exc
+    if not folder.is_dir() or not os.access(folder, os.X_OK):
+        raise ValueError('终端目录不存在或不可访问')
+    return str(folder)
+
+
 def read(p):
     if not p.is_file() or p.stat().st_size > LIMIT:
         raise ValueError('仅支持 4 MiB 以内普通文件')
@@ -254,6 +279,11 @@ def search(root, q, cancelled=None):
                     raw = stream.read(size + 1)
                     if len(raw) > size and len(raw) <= LIMIT:
                         raw += stream.read(LIMIT + 1 - len(raw))
+                # A slow read can consume the rest of the budget, even if
+                # there are too few lines for the periodic check below.
+                reason = stop_reason()
+                if reason:
+                    return finish(reason)
                 if len(raw) > LIMIT or b'\0' in raw:
                     continue
                 text = raw.decode('utf8')
@@ -276,7 +306,8 @@ def search(root, q, cancelled=None):
                         return finish('limit')
                     start = max(0, at - min(56, max(0, 160-len(term))))
                     result.append([rel, i, line[start:start+160].strip()])
-    return finish()
+    # The final entry may also have stalled in stat/open or failed to decode.
+    return finish(stop_reason() or '')
 
 
 RUN = r"""
@@ -422,6 +453,8 @@ def handle(q, cache=None, cancelled=None):
     if not root.is_absolute() or not root.is_dir():
         raise ValueError('请输入存在的工程绝对路径')
     root = root.resolve()
+    if op == 'terminalDir':
+        return terminal_dir(root, q.get('path', ''))
     p = child(root, q.get('path', ''))
     if op == 'ls':
         return directory(root, p, q, cache)
@@ -466,7 +499,7 @@ def handle(q, cache=None, cancelled=None):
 def respond(raw, stream=False, cache=None, cancelled=None):
     try:
         q = json.loads(raw)
-        if stream and q['op'] not in ('ls','read'):
+        if stream and q['op'] not in ('ls','read','terminalDir'):
             raise ValueError('只读目录通道')
         if cancelled is not None and q['op'] != 'search':
             raise ValueError('只读搜索通道')

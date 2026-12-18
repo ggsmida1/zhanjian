@@ -290,6 +290,8 @@ aside {
 }
 .folderRow:hover .findIn, .folderRow:focus-within .findIn { opacity: 1; pointer-events: auto; }
 .folderRow:hover .row:not(:only-child), .folderRow:focus-within .row:not(:only-child) { padding-right: 28px; }
+.folderRow .findIn:has(+ .findIn) { right: 28px; }
+.folderRow:is(:hover, :focus-within) .row:has(+ .findIn + .findIn) { padding-right: 56px; }
 .row svg {
   color: var(--sub);
   width: 15px;
@@ -335,6 +337,7 @@ aside {
   border-bottom: 1px solid var(--line);
   font-size: 12px;
 }
+#bar [data-action="session"] { max-width: min(320px, 100%); }
 #log,
 #terms {
   flex: 1;
@@ -605,3 +608,9 @@ textarea {
 #picker:empty {
   display: none;
 }
+
+.starred svg { color: var(--accent); fill: currentColor; }
+.treeHeading .caption { min-width: 0; }
+.favoriteList { max-height: 52vh; overflow: auto; }
+.favoriteList .row { min-width: 0; flex: 1; }
+.favoriteList .double small { white-space: normal; overflow-wrap: anywhere; }

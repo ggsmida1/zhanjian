@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.3") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.4") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -217,7 +217,7 @@ function home() {
       "</p><div id=hero>" +
       (w
         ? item("search", "查找源码", "按文件名或内容搜索", "Search", "") +
-          item("shell", "新建终端", w.host || "PowerShell", "Terminal", "")
+          item("newShell", "新建终端", w.host || "PowerShell", "Terminal", "")
         : item("local", "本地目录", "Windows · Python 3", "Laptop", "") +
           item("remote", "远程工程", "Linux · OpenSSH", "Server", "")) +
       "</div>" +
@@ -311,6 +311,8 @@ $("bottom").addEventListener("focusin", (event) => {
   if (event.target.closest("#terms, #send, #filter")) tabSeq++;
 });
 ed.onDidChangeModelContent(() => { tabSeq++; });
+// Clicking back into the editor supersedes any pending file or folder navigation.
+$("editor").addEventListener("pointerdown", () => { tabSeq++; }, true);
 function tabParent(file) {
   if (!file.path) return "";
   const peers = w.tabs.filter(f => f !== file && f.path && f.title === file.title);
@@ -371,7 +373,7 @@ function showFile(f, line = 0, column = 1) {
           ) +
           "</span>" +
           fill +
-          (f.path ? btn("copyPath", "", "Copy", "", "复制文件路径") +
+          (f.path ? starButton(f.path) + btn("copyPath", "", "Copy", "", "复制文件路径") +
             btn("reveal", "", "LocateFixed", "", "在文件树中定位 Ctrl+Shift+E") : "") +
           (f.ro ? "只读" : btn("reload", "", "RefreshCw", "", "重新读取文件"))
       : esc(address(w)),
@@ -808,6 +810,81 @@ function preview(x, title, text, seq, g) {
   showFile(f);
 }
 const directoryPage = 250;
+function favoriteKey() {
+  return "favorites:" + identity(w);
+}
+function validFavoritePath(path) {
+  return typeof path === "string" && !/[\\\0\r\n]|^[a-z]:/i.test(path) &&
+    path.split("/").every(part => part && part !== "." && part !== "..");
+}
+function favorites() {
+  const seen = new Set();
+  try {
+    const list = read(favoriteKey(), []);
+    if (!Array.isArray(list)) return [];
+    return list.filter(entry => {
+      const path = entry?.path;
+      if (typeof entry?.folder !== "boolean" || !validFavoritePath(path) || seen.has(path)) return false;
+      seen.add(path);
+      return true;
+    });
+  } catch { return []; }
+}
+function starButton(path) {
+  const saved = favorites().some(f => f.path === path);
+  const label = saved ? "取消收藏" : "收藏文件";
+  return btn("starFile", "", "Star", saved ? "starred" : "", label + " · " + path, path);
+}
+function changeFavorite(path, folder, remove = false) {
+  if (!validFavoritePath(path)) return notify("无法收藏此路径");
+  const list = favorites(), next = list.filter(f => f.path !== path);
+  const adding = !remove && next.length === list.length;
+  if (adding) next.unshift({path, folder});
+  try {
+    if (next.length) put(favoriteKey(), next);
+    else localStorage.removeItem(favoriteKey());
+  } catch { return notify("本机存储不可用，收藏未更改"); }
+  const star = $("crumb").querySelector('[data-action=starFile]');
+  if (star && w.file?.path === path) {
+    const focused = document.activeElement === star;
+    star.outerHTML = starButton(path);
+    if (focused) $("crumb").querySelector('[data-action=starFile]').focus();
+  }
+  if (remove) return showFavorites(list.findIndex(entry => entry.path === path));
+  if (dialog.open) dialog.close();
+  notify((adding ? "已收藏 · " : "已取消收藏 · ") + path);
+}
+function showFavorites(index = 0) {
+  const list = favorites();
+  form("常用路径", '<small class="wrap">' + esc(address(w)) + '</small>' +
+    (list.length ? '<div class="favoriteList">' + list.map(({path, folder}) =>
+      '<div class="line">' + item("goFavorite", base(path), path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "工程根目录", folder ? "Folder" : "FileCode2", path) +
+      btn("removeFavorite", "", "X", "", "移除收藏 · " + path, path) + '</div>').join("") + '</div>' :
+      cap("还没有收藏。点击文件路径旁的星标，或右键点击文件树中的目录来收藏。")));
+  const buttons = dialog.querySelectorAll('[data-action=goFavorite]');
+  (buttons[Math.min(index, buttons.length - 1)] ?? dialog.querySelector('[data-action=cancel]')).focus();
+}
+function folderActions(path, menu = false) {
+  const button = (action, label, icon) => btn(action, menu ? label : "", icon,
+    menu ? "row" : "findIn", label + " · " + path, path);
+  const excluded = /(^|\/)(?:out|target|node_modules|__pycache__)(\/|$)/.test(w.host ? path : path.toLowerCase());
+  return (excluded ? "" : button("findIn", "在此目录搜索", "Search")) +
+    button("shellIn", "在此目录新建终端", "Terminal");
+}
+function folderMenu(row) {
+  const path = row.dataset.value;
+  form("目录操作", '<div class="wrap">' + esc(path) + '</div>' +
+    btn("starFolder", favorites().some(f => f.path === path) ? "取消收藏" : "收藏目录", "Star", "row", "收藏切换 · " + path, path) +
+    folderActions(path, true));
+  dialog.querySelector('[data-action=starFolder]').focus();
+}
+$("list").addEventListener("contextmenu", e => {
+  const row = e.target.closest('[data-action=dir]');
+  if (!row) return;
+  e.preventDefault();
+  row.focus({preventScroll:true});
+  folderMenu(row);
+});
 function tree(folder = "", depth = 0) {
   const entries = w.dirs.get(folder) || [];
   const page = w.pages.get(folder);
@@ -852,8 +929,8 @@ function tree(folder = "", depth = 0) {
         "<span class=ellipsis>" +
         esc(n) +
         "</span></button>" +
-        (d ? (/(^|\/)(?:out|target|node_modules|__pycache__)(\/|$)/.test(w.host ? path : path.toLowerCase()) ? "" :
-          btn("findIn", "", "Search", "findIn", "在此目录搜索 · " + path, path)) : btn("previewFile", "", "Eye", "findIn", "预览 · " + path, path)) + "</div>" +
+        (d ? folderActions(path)
+        : btn("previewFile", "", "Eye", "findIn", "预览 · " + path, path)) + "</div>" +
         (d && opened
           ? (w.pending.has(path) && w.pages.get(path)?.loading == null ? cap("正在读取…") : "") +
             (w.errors.has(path)
@@ -936,7 +1013,8 @@ function panel(pageFocus = null) {
   const warning = w.pending.has("") && w.pages.get("")?.loading == null ? cap("正在读取…") : w.errors.has("")
     ? btn("retryDirectory", "根目录刷新失败，显示缓存 · 重试", "RefreshCw", "bad row", w.errors.get(""), "")
     : "";
-  html("list", side === "tree" ? cap(project(w)) + warning + tree() : gitView());
+  html("list", side === "tree" ? '<div class="line treeHeading">' + cap(project(w)) + fill +
+    btn("favorites", "", "Star", "", "常用路径 Ctrl+Shift+O") + '</div>' + warning + tree() : gitView());
   list.scrollTop = top;
   const anchor = displayedPanel.anchor;
   if (anchor && list.clientHeight) {
@@ -1063,7 +1141,7 @@ function copyPath({ host, root, file }) {
   });
   buttons[0].focus();
 }
-async function revealPath(path, folder = false) {
+async function revealPath(path, folder = false, fromFavorites = false) {
   const x = w, request = ++tabSeq, token = ++historySeq;
   const stale = () => request !== tabSeq || token !== historySeq || w !== x || side !== "tree";
   side = "tree";
@@ -1083,7 +1161,7 @@ async function revealPath(path, folder = false) {
     if (index() < 0 || x.errors.has(prefix)) await directory(prefix, true, x, {anchor: part});
     if (stale() || x.errors.has(prefix) || !x.expanded.has(prefix)) return;
     const pos = index();
-    if (pos < 0) return notify(folder ? "目录已变化，请刷新 Git 面板" : "文件路径已变化，无法定位 · " + path);
+    if (pos < 0) return notify(fromFavorites ? "收藏目录已变化，无法定位 · " + path : folder ? "目录已变化，请刷新 Git 面板" : "文件路径已变化，无法定位 · " + path);
     if (pos >= (x.visible.get(prefix) || directoryPage))
       x.visible.set(prefix, directoryPage * Math.ceil((pos + 1) / directoryPage));
     prefix = join(prefix, part);
@@ -1095,8 +1173,9 @@ async function revealPath(path, folder = false) {
   }
   panel();
   const kind = folder ? "dir" : "file";
-  $("list").querySelector('[data-action="' + kind + '"][data-value="' + CSS.escape(path) + '"]')
-    ?.scrollIntoView({ block: "center", inline: "nearest" });
+  const target = $("list").querySelector(rowSelector(kind, path));
+  target?.scrollIntoView({ block: "center", inline: "nearest" });
+  if (fromFavorites) target?.focus({preventScroll:true});
 }
 // Only one host scan at a time. Re-check intent after any earlier scan finishes.
 let activeSearch = null;
@@ -1152,9 +1231,15 @@ function search(scope = "") {
         activeSearch = { id, state, done: request.then(finished, finished), cancelled: false };
         const r = await request;
         if (!current()) return false;
-        const reason = { limit: "达到结果上限", timeout: "搜索超时", io: "部分路径不可读" }[r.reason];
-        const note = r.partial ? " · " + (reason || "已截断") : "";
-        state.textContent = (r.items.length ? r.items.length + " 个结果" : "未找到匹配项") + note +
+        const notes = [];
+        if (r.partial) {
+          if (r.reason === "timeout") notes.push("搜索超时，请缩小范围重试");
+          if (r.reason === "limit") notes.push("达到结果上限");
+          if (r.skipped) notes.push(r.skipped + " 个路径不可读");
+          if (!notes.length) notes.push("搜索未完成");
+        }
+        const count = r.items.length ? r.items.length + " 个结果" : r.partial ? "已查范围内暂无匹配" : "未找到匹配项";
+        state.textContent = [...notes, count].join(" · ") +
           (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览" : "");
         box.innerHTML = r.items.map(([path, line, snippet], i) =>
           '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
@@ -1659,13 +1744,14 @@ function projectShell() {
   const usable = (s) => s.key === key && !s.closed && !s.closing;
   return sessions.find((s) => s.id === w.lastShellId && usable(s)) ?? sessions.findLast(usable);
 }
-async function newShell() {
+async function newShell(cwd = "") {
   if (!w) return projects();
   const x = w,
     term = new Terminal({
       fontSize: 14,
       fontFamily: "Consolas,monospace",
       scrollback: 10000,
+      minimumContrastRatio: 4.5,
       theme: ioTheme(),
     }),
     fit = new FitAddon(),
@@ -1678,9 +1764,9 @@ async function newShell() {
     el,
     fit,
     ch,
-    name: project(x),
+    name: cwd ? project(x) + " · " + base(cwd) : project(x),
     key: identity(x),
-    desc: address(x),
+    desc: cwd ? address(x) + " · 启动目录 " + cwd : address(x),
     no: ++shellCount,
   };
   sessions.push(s);
@@ -1707,21 +1793,24 @@ async function newShell() {
     term.write(bytes(data));
   };
   try {
+    const { cols, rows } = term;
     await invoke("connect", {
-      q: { id, host: x.host, root: x.root, cols: term.cols, rows: term.rows },
+      q: { id, host: x.host, root: x.root, cwd, cols, rows },
       ch,
     });
-    ready();
     if (s.removed || s.closing) return io(id, "close");
-    term.onResize(({ cols, rows }) => {
-      if (live()) io(id, "resize", { cols, rows }).catch(report);
-    });
-    fit.fit();
+    if (mode === "shell" && shell === s) fit.fit();
+    // The visible terminal can resize while the host is still registering it.
+    const resize = ({ cols, rows }) => {
+      if (live()) return io(id, "resize", { cols, rows }).catch(report);
+    };
+    term.onResize(resize);
+    if (cols !== term.cols || rows !== term.rows) await resize(term);
   } catch (e) {
     s.closed = true;
+    if (!s.removed) term.writeln(String(e));
+  } finally {
     ready();
-    if (s.removed) return;
-    term.writeln(String(e));
   }
 }
 let shellCount = 0, portRequest = 0;
@@ -1896,6 +1985,16 @@ async function action(a, v = "") {
     if (w && identity(w) === identity(target)) $("toast").textContent = "";
     return;
   }
+  if (w && a === "favorites") return showFavorites();
+  if (w && (a === "starFile" || a === "starFolder" || a === "removeFavorite"))
+    return changeFavorite(v, a === "starFolder", a === "removeFavorite");
+  if (w && a === "goFavorite") {
+    const entry = favorites().find(f => f.path === v);
+    if (!entry) return showFavorites();
+    dialog.close();
+    return entry.folder ? revealPath(v, true, true) : openFile(v, {track:true});
+  }
+  if ((a === "findIn" || a === "shellIn") && dialog.open) dialog.close();
   if (a === "findIn") return search(v);
   if (a === "search") return search();
   if (a === "result" || a === "previewResult") {
@@ -2093,6 +2192,7 @@ async function action(a, v = "") {
   if (a === "save") return save();
   if (a === "reload") return openFile(w.file.path, { force: true });
   if (a === "build") return build();
+  if (a === "shellIn") return newShell(v);
   if (a === "newShell") return newShell();
   if (a === "shell") {
     shell = projectShell();
@@ -2215,7 +2315,9 @@ document.addEventListener(
     }
     if (e.target.closest(".xterm") && !e.shiftKey) return;
     let a =
-      e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "e" && w?.file?.path && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
+      w && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o" && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
+        ? "favorites"
+        : e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "e" && w?.file?.path && !e.target.closest(".xterm, input, select, textarea:not(.inputarea)")
         ? "reveal"
         : e.altKey && e.key === "ArrowLeft"
         ? "back"

@@ -16,6 +16,43 @@ class Directory(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_terminal_cwd_read_only_and_literal(self):
+        path = "驱动 目录/board's $(demo); &"
+        folder = self.root / path
+        folder.mkdir(parents=True)
+        for name, expected in [('', self.root), (path, folder)]:
+            raw = json.dumps(dict(op='terminalDir', root=str(self.root), path=name))
+            self.assertEqual(json.loads(host.respond(raw, stream=True)),
+                             {'data': str(expected.resolve())})
+        folder.rmdir()
+        with self.assertRaises(ValueError):
+            host.handle(dict(op='terminalDir', root=str(self.root), path=path))
+
+    def test_terminal_cwd_rejects_invalid_paths_before_join(self):
+        (self.root / 'src').mkdir()
+        (self.root / 'file').touch()
+        for path in [None, False, [], 'file', 'missing', '../outside', 'src/..',
+                     'src/../src', '/src', str(self.root), 'C:/src', 'C:src',
+                     'src//tmp', './src', 'src\\..', 'src\x00']:
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                host.handle(dict(op='terminalDir', root=str(self.root), path=path))
+
+    def test_terminal_cwd_rejects_link_outside_project(self):
+        root = self.root / 'project'
+        root.mkdir()
+        other = self.root / 'project-other'
+        (other / 'sub').mkdir(parents=True)
+        link = root / 'alias'
+        for target, alias in [(other, link), (root, other / 'back')]:
+            if os.name == 'nt':
+                import _winapi
+                _winapi.CreateJunction(str(target), str(alias))
+            else:
+                alias.symlink_to(target, target_is_directory=True)
+        for name in ['alias', 'alias/sub', 'alias/back']:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, '超出当前工程'):
+                host.handle(dict(op='terminalDir', root=str(root), path=name))
+
     def query(self, term, content=True):
         return host.handle(dict(op="search", root=str(self.root),
                                 term=term, content=content))
@@ -122,6 +159,34 @@ class Directory(unittest.TestCase):
             result = self.query('find')
         self.assertTrue(result['partial'])
         self.assertEqual(result['reason'], 'timeout')
+
+    def test_search_stops_after_slow_final_read(self):
+        (self.root / 'a.c').write_bytes(b'needle')
+        last = self.root / 'b.c'
+        params = dict(term='needle', content=True)
+
+        def slow_open(path, mode):
+            nonlocal now
+            if Path(path) == last:
+                now = 11.0
+                if data is None:
+                    raise PermissionError('unreadable')
+            return open(path, mode)
+
+        with patch.object(host.time, 'monotonic', side_effect=lambda: now), \
+                patch.object(host, 'open', slow_open, create=True):
+            for data in [b'no match', b'needle', b'needle\n' * 200, b'\xff', b'\0', None]:
+                last.write_bytes(data or b'')
+                skipped = int(data is None)
+                with self.subTest(data=data and data[:12], reason='timeout'):
+                    now = 0.0
+                    self.assertEqual(host.search(self.root, params),
+                                     dict(items=[['a.c', 1, 'needle']], partial=True,
+                                          reason='timeout', skipped=skipped))
+                with self.subTest(data=data and data[:12], reason='cancelled'):
+                    now = 0.0
+                    self.assertEqual(host.search(self.root, params, lambda: now > 0),
+                                     dict(items=[], partial=True, reason='cancelled', skipped=skipped))
 
     def test_ignore_case_matches_explicit_scope_and_visible_tree(self):
         for name in ['.GIT', '.REPO', 'OUT', 'Target', 'NODE_MODULES', '__PYCACHE__', 'out.1']:

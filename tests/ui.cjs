@@ -24,13 +24,20 @@ function installMock() {
       return;
     }
     if (cmd === "connect") {
-      await new Promise((ok) => (waiting.connect = ok));
-      delete waiting.connect;
+      (mock.connections ??= []).push(q);
+      const name = mock.connectByRoot ? 'connect'+q.root : 'connect';
+      await new Promise((ok) => (waiting[name] = ok));
+      delete waiting[name];
       if (mock.failConnect) throw Error("模拟连接失败");
       window.mock.live = q.id;
       return;
     }
     if (cmd === "io") {
+      (mock.operations ??= []).push(q);
+      if (q.op === "resize" && mock.holdResize) {
+        await new Promise(ok => waiting.resize = ok);
+        delete waiting.resize;
+      }
       if (q.op === "ports") {
         if (mock.holdPorts) {
           await new Promise(ok => waiting.ports = ok);
@@ -76,6 +83,7 @@ function installMock() {
           const offset = q.offset ?? Math.floor(at / q.limit) * q.limit;
           return {root:q.root,items:entries.slice(offset,offset+q.limit),total:entries.length,offset,revision};
         }
+        if (mock.folderName && q.path === "src") return {root:q.root, items:[[mock.folderName,true]]};
         if (mock.deep && q.path==="src") return {root:q.root,items:Array.from({length:300},(_,i)=>["folder"+i,true])};
         if (!q.path && mock.missing) return {root:q.root,items:[]};
         if (window.mock.failPath === q.root && (!mock.failChild || mock.failChild === q.path)) {
@@ -129,6 +137,7 @@ function installMock() {
         return "saved";
       case "cancelSearch": return true;
       case "search":
+        if (mock.searchReply) return mock.searchReply;
         if (mock.hits) return { items: mock.hits, partial: false };
         return { items: [["src/driver.c", 3, "int line3;"]], partial: false };
       case "repos":
@@ -1298,6 +1307,176 @@ test("late serial disconnect leaves the newly selected terminal in place", async
   assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "x"]]);
 });
 
+test('welcome new terminal starts at the project root without reusing the directory session', async t => {
+  const {p, open, click, get, release} = await app(t);
+  await open('/boardA');
+  await get('dir','src').hover();
+  await click('shellIn','src');
+  await release('connect');
+  await click('hide');
+  await p.locator('#hero').getByText('新建终端').click();
+  const requests = await p.evaluate(() => mock.connections);
+  assert.deepEqual(requests.map(q => [q.root,q.cwd]), [['/boardA','src'],['/boardA','']]);
+  await release('connect');
+  await p.keyboard.type('x');
+  await click('session','0');
+  await p.keyboard.type('y');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[requests[1].id,'x'],[requests[0].id,'y']]);
+});
+
+test('directory terminal catches up with a window resize during startup before sending input', async t => {
+  const {p, open, click, get, release, waiting} = await app(t);
+  await open();
+  await get('dir','src').hover();
+  await click('shellIn','src');
+  await waiting('connect');
+  await p.evaluate(() => mock.holdResize = true);
+  await p.setViewportSize({width: 810, height: 600});
+  await p.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await p.keyboard.type('x');
+  await release('connect');
+  await waiting('resize');
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  await release('resize');
+  const {connections:[initial], operations} = await p.evaluate(() => mock);
+  assert.deepEqual(operations.map(q => [q.id, q.op]), [[initial.id,'resize'],[initial.id,'write']]);
+  assert.ok(operations[0].cols < initial.cols && operations[0].cols > 2);
+});
+
+test('directory terminal restores focus to the correct session after out-of-order connections', async t => {
+  const {p, open, click, get, release, waiting} = await app(t);
+  await p.evaluate(() => mock.connectByRoot = true);
+  for (const root of ['/a/board', '/b/board']) {
+    await open(root);
+    await get('dir','src').hover();
+    await click('shellIn','src');
+    await waiting('connect'+root);
+  }
+  await release('connect/b/board');
+  await p.keyboard.type('b');
+  await release('connect/a/board');
+  await p.keyboard.type('c');
+  await click('back');
+  await p.keyboard.type('a');
+  await click('forward');
+  await p.keyboard.type('d');
+  const {connections:[a,b], keys} = await p.evaluate(() => mock);
+  assert.deepEqual(keys, [[b.id,'b'], [b.id,'c'], [a.id,'a'], [b.id,'d']]);
+});
+
+test('directory terminal closed during startup discards buffered input and spares a replacement', async t => {
+  const {p, open, click, get, release, waiting} = await app(t);
+  await p.evaluate(() => mock.connectByRoot = true);
+  await open('/a');
+  await get('dir','src').hover();
+  await click('shellIn','src');
+  await waiting('connect/a');
+  await p.keyboard.type('x');
+  await click('endShell');
+  await p.locator('dialog [type=submit]').click();
+  await p.locator('dialog').waitFor({state:'hidden'});
+  await open('/b');
+  await click('shell');
+  await release('connect/b');
+  await release('connect/a');
+  await p.keyboard.type('b');
+  const {connections:[a,b], operations, keys} = await p.evaluate(() => mock);
+  assert.deepEqual(operations.filter(q => q.op === 'close').map(q => q.id), [a.id,a.id]);
+  assert.deepEqual(keys, [[b.id,'b']]);
+  await click('back');
+  assert.equal(await p.isVisible('#terms'), false);
+});
+
+test('directory terminal opens a fresh local session and leaves the project root intact', async t => {
+  const { p, open, click, get, release, waiting } = await app(t);
+  await open('/boardA');
+  await click('shell');
+  await release('connect');
+  const root = await p.evaluate(() => mock.live);
+  await get('dir','src').hover();
+  assert.equal(await get('shellIn','src').count(), 1);
+  await click('shellIn','src');
+  await waiting('connect');
+  assert.equal(await get('dir','src').getAttribute('aria-expanded'), 'false');
+  assert.match(await p.locator('#bar .on').getAttribute('title'), /boardA.*src/);
+  await p.keyboard.type('d');
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  await release('connect');
+  const [first, second] = await p.evaluate(() => mock.connections);
+  assert.equal(first.cwd ?? '', '');
+  assert.notEqual(second.id, root);
+  assert.equal(second.root, '/boardA');
+  assert.equal(second.cwd, 'src');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[second.id,'d']]);
+  await click('session','0');
+  await p.keyboard.type('r');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[second.id,'d'],[root,'r']]);
+});
+
+test('directory terminal opens an SSH folder from the keyboard without reading it', async t => {
+  const {p, get, waiting, release, pages} = await remotePages(t);
+  await get('dir','board').focus();
+  await p.keyboard.press('Tab');
+  assert.ok(await get('findIn','board').evaluate(el => document.activeElement === el));
+  await p.keyboard.press('Tab');
+  assert.ok(await get('shellIn','board').evaluate(el => document.activeElement === el && getComputedStyle(el).opacity === '1'));
+  await p.keyboard.press('Enter');
+  await waiting('connect');
+  assert.deepEqual(await pages(), []);
+  const [request] = await p.evaluate(() => mock.connections);
+  assert.deepEqual([request.host,request.root,request.cwd], ['lab-a','/home','board']);
+  assert.match(await p.locator('#bar .on').getAttribute('title'), /lab-a.*home.*board/);
+  await release('connect');
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+});
+
+test('directory terminal preserves nested paths and distinguishes the source project on delayed startup', async t => {
+  const {p, get, open, click, waiting, release} = await app(t);
+  const folder = "设备 树's & GPIO", cwd = 'src/' + folder;
+  await p.setViewportSize({width: 810, height: 600});
+  await open('C:\\work\\board');
+  await p.evaluate(name => mock.folderName = name, folder);
+  await click('dir','src');
+  await get('dir',cwd).hover();
+  const search = await get('findIn',cwd).boundingBox(), terminal = await get('shellIn',cwd).boundingBox();
+  assert.ok(search.x + search.width <= terminal.x || terminal.x + terminal.width <= search.x);
+  await click('shellIn',cwd);
+  await waiting('connect');
+  const [request] = await p.evaluate(() => mock.connections);
+  assert.equal(request.cwd,cwd);
+  assert.equal(request.root,'C:\\work\\board');
+  assert.ok((await p.locator('#bar .on').getAttribute('title')).includes(cwd));
+  await open('D:\\work\\board');
+  await click('file','a.c');
+  await release('connect');
+  await p.keyboard.type('edit');
+  assert.ok(await p.locator('.tab .dirtyMark').isVisible());
+  await click('shell');
+  await release('connect');
+  assert.ok((await get('session','0').innerText()).includes(cwd));
+  assert.match(await get('session','0').innerText(), /其他工程/);
+  await p.keyboard.type('q');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live),'q']]);
+});
+
+test('directory terminal keeps a long session name visible in a narrow window', async t => {
+  const {p, open, get, click, release} = await app(t);
+  const cwd = 'src/' + 'device-tree-'.repeat(14);
+  await p.setViewportSize({width: 810, height: 600});
+  await open();
+  await p.evaluate(name => mock.folderName = name, cwd.slice(4));
+  await click('dir','src');
+  await get('dir',cwd).hover();
+  await click('shellIn',cwd);
+  await release('connect');
+  const session = p.locator('#bar .on');
+  assert.ok((await session.getAttribute('title')).includes(cwd));
+  assert.ok(await session.evaluate(el => {
+    const tab = el.getBoundingClientRect(), bar = el.parentElement.getBoundingClientRect();
+    return tab.left >= bar.left - 1 && tab.right <= bar.right + 1;
+  }));
+});
+
 test("a new long-named project terminal is visible even with many other sessions", async t => {
   const { open, click, p, release } = await app(t);
   await p.setViewportSize({width: 810, height: 600});
@@ -2079,3 +2258,101 @@ for (const field of ['line', 'filter']) {
     assert.equal(await current(),'a.c');
   });
 }
+
+test('favorites persist by workspace without scanning or replacing drafts', async t => {
+  const {p,open,click,get,current}=await app(t);
+  await open(); await click('file','a.c');
+  await p.keyboard.type('unsaved');
+  await click('starFile','a.c');
+  await click('file','b.c');
+  const count=()=>p.evaluate(()=>mock.calls.length);
+  const before=await count();
+  await click('favorites'); await click('goFavorite','a.c');
+  assert.match(await current(),/a\.c/);
+  assert.equal(await count(),before);
+  assert.equal(await p.locator('#tabs .on [aria-label*="未保存"]').count(),1);
+  await open('/boardB'); await click('favorites');
+  assert.equal(await get('goFavorite').count(),0);
+  await p.keyboard.press('Escape'); await p.reload(); await open();
+  await p.keyboard.press('Control+Shift+o');
+  await get('goFavorite','a.c').waitFor();
+  assert.equal(await p.evaluate(()=>mock.calls.some(q=>q.op==='read')),false);
+  await click('removeFavorite','a.c');
+  assert.equal(await get('goFavorite').count(),0);
+});
+test('favorites reveal a directory after reload and keep the editor open',async t=>{
+  const {p,open,click,get,current}=await app(t);
+  await open(); await get('dir','src').click({button:'right'});
+  await click('starFolder','src');
+  assert.equal(await get('dir','src').getAttribute('aria-expanded'),'false');
+  await p.reload(); await open(); await click('file','a.c');
+  await click('favorites'); await click('goFavorite','src');
+  await get('file','src/driver.c').waitFor();
+  assert.match(await current(),/a\.c/);
+  assert.equal(await get('dir','src').evaluate(el=>el===document.activeElement),true);
+});
+test('favorites keep missing files removable and ignore bad stored paths',async t=>{
+  const {p,open,click,get}=await app(t);
+  await open(); await click('file','a.c'); await click('starFile','a.c');
+  await p.evaluate(()=>{
+    const key=Object.keys(localStorage).find(k=>k.startsWith('favorites:'));
+    const list=JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key,JSON.stringify([...list,null,{path:'../outside',folder:false},list[0],{path:'/tmp/x',folder:true}]));
+  });
+  await p.reload(); await open(); await p.evaluate(()=>mock.deleted='a.c');
+  await click('favorites'); assert.equal(await get('goFavorite').count(),1);
+  await click('goFavorite','a.c'); await p.waitForFunction(()=>document.querySelector('#toast').textContent.includes('文件不存在'));
+  await click('favorites'); await click('removeFavorite','a.c');
+  assert.equal(await get('goFavorite').count(),0);
+});
+test('favorites keep editor focus if a slow directory finishes after a click',async t=>{
+  const {p,open,click,get,hold,release,waiting}=await app(t);
+  await open();await click('file','a.c');await get('dir','src').click({button:'right'});await click('starFolder','src');
+  await hold('dir',{op:'ls',path:'src'});await click('favorites');await click('goFavorite','src');await waiting('dir');
+  await p.locator('#editor .view-lines').click({position:{x:40,y:12}});await release('dir');
+  assert(await p.evaluate(()=>document.activeElement.closest('#editor')!==null));
+});
+test('favorites use the keyboard menu and show each root name once',async t=>{
+  const {p,open,click,get}=await app(t);await open();const dir=get('dir','src');
+  await dir.focus();await p.keyboard.press('Shift+F10');await get('starFolder','src').waitFor();
+  await p.keyboard.press('Enter');assert(await dir.evaluate(e=>e===document.activeElement));
+  await p.keyboard.press('Control+Shift+o');const target=get('goFavorite','src');
+  assert.equal((await target.innerText()).match(/src/g)?.length,1);
+  await click('removeFavorite','src');assert(await p.evaluate(()=>!!document.activeElement.closest('dialog button')));
+});
+test('favorites isolate identical roots by host and report failed persistence',async t=>{
+  const {p,click,get}=await app(t);
+  for (const host of ['lab-a','lab-b']){
+    if(host==='lab-b')await click('projects');
+    await click('remote');await click('alias',host);await p.fill('#jumpPath','/same');await p.press('#jumpPath','Enter');await click('useFolder');
+    await click('file','a.c');await click('favorites');assert.equal(await get('goFavorite').count(),0);await p.keyboard.press('Escape');
+    if(host==='lab-b')await p.evaluate(()=>{const write=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k.startsWith('favorites:'))throw Error('quota');return write.call(this,k,v)}});
+    await click('starFile','a.c');
+  }
+  assert.match(await p.innerText('#toast'),/收藏未更改/);await click('favorites');assert.equal(await get('goFavorite').count(),0);
+});
+test('favorites reject invalid paths before saving',async t=>{
+  const {p,open,click,get}=await app(t);await open();await click('file','a.c');
+  await get('starFile').evaluate(b=>b.dataset.value='../bad');await click('starFile');
+  assert.equal(await p.evaluate(()=>Object.keys(localStorage).some(k=>k.startsWith('favorites:'))),false);
+  assert.match(await p.innerText('#toast'),/无法收藏/);
+});
+
+test('partial search distinguishes timeout, skipped paths, result limit and a complete miss',async t=>{
+  const {p,open,click}=await app(t);await open();await click('search');
+  const term=p.locator('dialog [name=term]');
+  for(const [reason,skipped,items,expect] of [
+    ['timeout',0,[],/搜索超时.*缩小/],
+    ['io',3,[],/3 个路径不可读/],
+    ['timeout',2,[['a.c',1,'']],/搜索超时.*2 个路径不可读/],
+    ['limit',0,[['b.c',1,'']],/达到结果上限/],
+    ['',0,[],/未找到匹配项/],
+  ]){
+    await p.evaluate(reply=>mock.searchReply=reply,{reason,skipped,items,partial:!!reason});
+    await term.fill(reason||'missing');await term.press('Enter');
+    await p.waitForFunction(()=>!document.querySelector('dialog [type=submit]').disabled);
+    const state=await p.innerText('#searchState');assert.match(state,expect);
+    if(reason)assert.doesNotMatch(state,/未找到匹配项/);
+    assert.equal(await p.locator('#results button').count(),items.length);
+  }
+});

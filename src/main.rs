@@ -39,7 +39,7 @@ fn request(q: Value) -> Result<Value, String> {
     if q["op"] == "aliases" {
         return Ok(remote::aliases());
     }
-    if !host.is_empty() && matches!(q["op"].as_str(), Some("ls" | "read")) {
+    if !host.is_empty() && matches!(q["op"].as_str(), Some("ls" | "read" | "terminalDir")) {
         return remote::fetch(host, &q);
     }
 
@@ -99,6 +99,27 @@ fn size(q: &Value) -> PtySize {
         pixel_height: 0,
     }
 }
+fn terminal_dir(host: &str, q: &Value) -> Result<String, String> {
+    let root = q["root"].as_str().ok_or("缺少路径")?;
+    let cwd = match q.get("cwd") {
+        None => "",
+        Some(path) => path.as_str().ok_or("终端目录必须是工程相对路径")?,
+    };
+    if cwd.is_empty() {
+        // ConPTY can silently fall back to the home folder when cwd disappears.
+        if host.is_empty() && !std::path::Path::new(root).is_dir() {
+            return Err("工程目录不存在或不可访问".into());
+        }
+        return Ok(root.to_owned());
+    }
+    let dir = request(json!({"op":"terminalDir","host":host,"root":root,"path":cwd}))?;
+    dir.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "终端目录无效".into())
+}
+fn ssh_shell(dir: &str) -> String {
+    format!("cd -- {} && exec bash -i", quote(dir))
+}
 fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
     let id = q["id"].as_str().ok_or("缺少会话")?.to_string();
     let stop = Arc::new(AtomicBool::new(false));
@@ -120,20 +141,16 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
     } else {
         let host = q["host"].as_str().unwrap_or("");
         valid(host)?;
-        let root = q["root"].as_str().ok_or("缺少路径")?;
+        let dir = terminal_dir(host, &q)?;
         let pair = native_pty_system().openpty(size(&q)).map_err(error)?;
         let mut cmd = if host.is_empty() {
             let mut c = CommandBuilder::new("powershell.exe");
             c.args(["-NoLogo", "-NoProfile"]);
-            c.cwd(root);
+            c.cwd(dir);
             c
         } else {
             let mut c = CommandBuilder::new("ssh.exe");
-            c.args([
-                "-tt",
-                host,
-                &format!("cd -- {} && exec bash -i", quote(root)),
-            ]);
+            c.args(["-tt", host, &ssh_shell(&dir)]);
             c
         };
         cmd.env("TERM", "xterm-256color");
@@ -341,7 +358,63 @@ mod tests {
     }
 
     #[test]
+    fn terminal_cwd_empty_keeps_project_root_and_checks_local_directory() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        assert_eq!(
+            terminal_dir("", &json!({"root":root, "cwd":""})).unwrap(),
+            root
+        );
+        let file = std::path::Path::new(root).join("src/main.rs");
+        assert!(terminal_dir("", &json!({"root":file, "cwd":""})).is_err());
+    }
+
+    #[test]
+    fn terminal_cwd_ssh_uses_one_literal_argument() {
+        assert_eq!(
+            ssh_shell("/home/驱动 目录/board's $(demo); &"),
+            r#"cd -- '/home/驱动 目录/board'"'"'s $(demo); &' && exec bash -i"#
+        );
+    }
+
+    #[test]
+    fn terminal_cwd_rejects_invalid_request_without_registering() {
+        let store = Store::default();
+        for cwd in [json!("src/.."), json!("src/main.rs"), json!(false)] {
+            let channel = Channel::new(|_| Ok(()));
+            let q = json!({"id":"here", "root":env!("CARGO_MANIFEST_DIR"), "cwd":cwd});
+            assert!(open(q, channel, store.clone()).is_err(), "{cwd:?}");
+            assert!(store.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn terminal_cwd_shell_starts_in_selected_folder() {
+        let root = std::env::temp_dir().join(format!("wb-cwd-{}", std::process::id()));
+        let path = "驱动 目录/board's $(demo); &";
+        let dir = root.join(path);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("probe.txt"), b"WB_CWD_OK").unwrap();
+        let output = shell_output(
+            json!({"id":"test", "root":root, "cwd":path}),
+            b"Get-Content -LiteralPath .\\probe.txt; exit\r",
+        );
+        std::fs::remove_file(dir.join("probe.txt")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(dir.parent().unwrap()).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(output.contains("WB_CWD_OK"), "{output}");
+    }
+
+    #[test]
     fn shell_exit_unregisters_session_and_signals_eof() {
+        let output = shell_output(
+            json!({"id":"test", "root":std::env::temp_dir()}),
+            b"Write-Output ('WB_FINAL_' + (111 * 3)); exit\r",
+        );
+        assert!(output.contains("WB_FINAL_333"));
+    }
+
+    fn shell_output(q: Value, command: &[u8]) -> String {
         let store = Store::default();
         let (tx, rx) = mpsc::channel();
         let channel = Channel::new(move |body| {
@@ -350,21 +423,15 @@ mod tests {
             }
             Ok(())
         });
-        let root = std::env::temp_dir();
-        open(json!({"id":"test", "root":root}), channel, store.clone()).unwrap();
+        open(q, channel, store.clone()).unwrap();
         let writer = store.lock().unwrap()["test"].write.clone();
-        writer
-            .lock()
-            .unwrap()
-            .write_all(b"Write-Output ('WB_FINAL_' + (111 * 3)); exit\r")
-            .unwrap();
+        writer.lock().unwrap().write_all(command).unwrap();
         drop(writer);
         let mut output = Vec::new();
         while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(12)) {
             if chunk.is_empty() {
                 assert!(store.lock().unwrap().is_empty());
-                assert!(String::from_utf8_lossy(&output).contains("WB_FINAL_333"));
-                return;
+                return String::from_utf8_lossy(&output).into_owned();
             }
             output.extend(chunk);
         }

@@ -441,7 +441,57 @@ impl Pipe {
     }
 }
 type Job = (Value, mpsc::Sender<Result<Value, String>>, Instant);
-type Pool = Arc<Mutex<HashMap<String, mpsc::SyncSender<Job>>>>;
+// One wake token per queued job. Always enqueue/dequeue under the pool lock,
+// never hold the lock while waiting on a token or doing IO. Keep one worker
+// per host and alternate classes under contention, FIFO within each class.
+struct Queue {
+    wake: mpsc::SyncSender<()>,
+    files: VecDeque<Job>,
+    dirs: VecDeque<Job>,
+    prefer_dir: bool,
+}
+impl Queue {
+    fn new() -> (Self, mpsc::Receiver<()>) {
+        let (wake, rx) = mpsc::sync_channel(32);
+        (
+            Self {
+                wake,
+                files: VecDeque::new(),
+                dirs: VecDeque::new(),
+                prefer_dir: false,
+            },
+            rx,
+        )
+    }
+    fn push(&mut self, job: Job) -> Result<(), mpsc::TrySendError<Job>> {
+        match self.wake.try_send(()) {
+            Ok(()) => {
+                if job.0["op"] == "read" {
+                    self.files.push_back(job);
+                } else {
+                    self.dirs.push_back(job);
+                }
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(())) => Err(mpsc::TrySendError::Full(job)),
+            Err(mpsc::TrySendError::Disconnected(())) => Err(mpsc::TrySendError::Disconnected(job)),
+        }
+    }
+    fn next(&mut self) -> Job {
+        let dir = !self.dirs.is_empty() && (self.prefer_dir || self.files.is_empty());
+        let job = if dir {
+            self.dirs.pop_front().unwrap()
+        } else {
+            self.files.pop_front().unwrap()
+        };
+        // Dropping an expired request must not spend this class's turn.
+        if Instant::now() < job.2 {
+            self.prefer_dir = !dir;
+        }
+        job
+    }
+}
+type Pool = Arc<Mutex<HashMap<String, Queue>>>;
 static POOL: OnceLock<Pool> = OnceLock::new();
 pub fn fetch(host: &str, q: &Value) -> Result<Value, String> {
     dispatch(
@@ -461,7 +511,7 @@ fn dispatch(
 ) -> Result<Value, String> {
     // The worker may replay once after a stale transport. No mutation ever
     // belongs on this queue, even if a future caller skips the outer check.
-    if !matches!(q["op"].as_str(), Some("ls" | "read")) {
+    if !matches!(q["op"].as_str(), Some("ls" | "read" | "terminalDir")) {
         return Err("SSH 目录连接仅支持只读操作".into());
     }
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -469,8 +519,8 @@ fn dispatch(
     let mut map = pool.lock().unwrap();
     let key = host.to_owned();
     let mut job = (q.clone(), tx, deadline);
-    if let Some(sender) = map.get(&key) {
-        match sender.try_send(job) {
+    if let Some(queue) = map.get_mut(&key) {
+        match queue.push(job) {
             Ok(()) => {
                 drop(map);
                 return rx
@@ -481,9 +531,9 @@ fn dispatch(
             Err(mpsc::TrySendError::Disconnected(j)) => job = j,
         }
     }
-    let (send, receive) = mpsc::sync_channel::<Job>(32);
-    send.send(job).map_err(error)?;
-    map.insert(key.clone(), send);
+    let (mut queue, receive) = Queue::new();
+    queue.push(job).map_err(error)?;
+    map.insert(key.clone(), queue);
     drop(map);
     let pool = pool.clone();
     thread::spawn(move || {
@@ -493,12 +543,12 @@ fn dispatch(
             // A failed handshake should not reserve a thread for five minutes.
             let wait = if pipe.is_some() { idle } else { Duration::ZERO };
             let (q, reply, deadline) = match receive.recv_timeout(wait) {
-                Ok(j) => j,
+                Ok(()) => pool.lock().unwrap().get_mut(&key).unwrap().next(),
                 Err(_) => {
                     // Recheck under the dispatch lock before unregistering this worker.
                     let mut map = pool.lock().unwrap();
                     match receive.try_recv() {
-                        Ok(j) => j,
+                        Ok(()) => map.get_mut(&key).unwrap().next(),
                         Err(_) => {
                             map.remove(&key);
                             break;
@@ -661,6 +711,12 @@ for line in sys.stdin:
             .iter()
             .any(|v| v[0] == "host.py"));
         assert_eq!(pipe.call(&q, timeout).unwrap(), once);
+        let here = json!({"op":"terminalDir", "root":env!("CARGO_MANIFEST_DIR"), "path":"src"});
+        let dir = pipe.call(&here, timeout).unwrap();
+        assert_eq!(
+            std::path::Path::new(dir["data"].as_str().unwrap()),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+        );
         assert!(pipe.call(&json!({"op":"save"}), timeout).unwrap()["error"].is_string());
         assert_eq!(pipe.call(&q, timeout).unwrap(), once);
     }
@@ -877,12 +933,63 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn files_and_directories_alternate_without_changing_order_within_class() {
+        let (mut queue, rx) = Queue::new();
+        let take = |queue: &mut Queue| {
+            rx.try_recv().unwrap();
+            queue.next().0["n"].as_u64().unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(25);
+        for n in 0..10 {
+            let op = if n < 6 { "ls" } else { "read" };
+            queue
+                .push((json!({"op":op,"n":n}), mpsc::channel().0, deadline))
+                .unwrap();
+        }
+        for expected in [6, 0, 7, 1, 8, 2, 9, 3, 4, 5] {
+            assert_eq!(take(&mut queue), expected);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn expired_requests_do_not_delay_the_next_live_request_of_the_same_class() {
+        let (mut queue, rx) = Queue::new();
+        let expired = Instant::now();
+        let live = expired + Duration::from_secs(25);
+        for (op, n, deadline) in [
+            ("ls", 0, expired),
+            ("read", 1, expired),
+            ("ls", 2, live),
+            ("read", 3, live),
+            ("terminalDir", 4, live),
+            ("read", 5, live),
+        ] {
+            queue
+                .push((json!({"op":op,"n":n}), mpsc::channel().0, deadline))
+                .unwrap();
+        }
+        for expected in [1, 3, 0, 2, 5, 4] {
+            rx.try_recv().unwrap();
+            assert_eq!(queue.next().0["n"], expected);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn full_queue_fails_fast_and_replacement_worker_recovers() {
         let pool = Pool::default();
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.send((Value::Null, mpsc::channel().0, Instant::now()))
-            .unwrap();
-        pool.lock().unwrap().insert("mock".into(), tx);
+        let (mut queue, rx) = Queue::new();
+        for n in 0..32 {
+            queue
+                .push((
+                    json!({"op":if n%2==0 {"ls"} else {"read"}}),
+                    mpsc::channel().0,
+                    Instant::now(),
+                ))
+                .unwrap();
+        }
+        pool.lock().unwrap().insert("mock".into(), queue);
         let now = Instant::now();
         assert!(mock_call(&pool, "waiting").unwrap_err().contains("过多"));
         assert!(now.elapsed() < Duration::from_secs(1));
