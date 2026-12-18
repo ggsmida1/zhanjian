@@ -196,7 +196,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.1") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -384,8 +384,13 @@ function switchTo(x, save = true) {
   showFile(w.file);
   panel();
 }
-async function enter(target) {
-  const data = await api(target, "ls");
+let opening = 0;
+async function enter(target, ready = null) {
+  const seq = ++opening,
+    origin = dialog.open ? dialog.querySelector("form") : null;
+  const data = ready || (await api(target, "ls"));
+  if (seq !== opening || (origin && (!dialog.open || !origin.isConnected)))
+    return false;
   const c = {
     host: target.host,
     root: data.root,
@@ -399,6 +404,9 @@ async function enter(target) {
       tabs: [],
       file: null,
       dirs: new Map(),
+      pending: new Map(),
+      errors: new Map(),
+      ages: new Map(),
       expanded: new Set([""]),
       paths: [],
       epoch: 0,
@@ -406,28 +414,140 @@ async function enter(target) {
     workspaces.set(k, x);
   }
   x.dirs.set("", data.items);
+  x.ages.set("", Date.now());
   recent = [c, ...recent.filter((a) => identity(a) !== k)].slice(0, 12);
   put("recent", recent);
   switchTo(x);
 }
+let picker = null;
 function openForm(remote) {
+  if (!remote)
+    return form(
+      "打开本地工程",
+      field("root", "工程根目录", "E:\\projects") +
+        btn("browse", "浏览目录", "Folder") +
+        "<small>使用 PATH 中的 python.exe。</small>",
+      "打开",
+      (d) => enter({ host: "", root: d.root.trim() }),
+    );
   form(
-    remote ? "打开 SSH 工程" : "打开本地工程",
-    (remote ? field("host", "SSH 别名或 user@host", "build-01") : "") +
-      field(
-        "root",
-        "工程根目录",
-        remote ? "/work/android" : "E:\\projects\\android",
-      ) +
-      (remote ? "" : btn("browse", "浏览目录", "Folder")) +
-      "<small>" +
-      (remote
-        ? "使用系统 OpenSSH，需预先确认主机并配置免交互登录。远端需 python3。"
-        : "本地使用 PATH 中的 python.exe。支持带空格和中文的绝对路径。") +
-      "</small>",
-    "打开",
-    (d) => enter({ host: (d.host || "").trim(), root: d.root.trim() }),
+    "打开 SSH 工程",
+    '<div id=aliases class=aliasGroup></div><div class=line><input id=host name=host required placeholder="SSH 别名或 user@host" aria-label="SSH 主机">' +
+      btn("connectHost", "连接", "Server", "on") +
+      "</div><div id=picker></div><small>使用系统 OpenSSH 免交互登录。可选择已配置的别名，或手动输入 user@host。</small>",
+    "",
+    null,
   );
+  const state = (picker = { seq: 0, host: "", current: null });
+  const reset = () => {
+    state.seq++;
+    state.current = null;
+    html("picker", "");
+    $("message").textContent = "";
+  };
+  $("host").oninput = reset;
+  $("host").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      browseHost("~");
+    }
+  };
+  invoke("api", { q: { op: "aliases" } })
+    .then((names) => {
+      if (state !== picker || !$("aliases")) return;
+      const all = [
+        ...new Set([...recent.map((x) => x.host).filter(Boolean), ...names]),
+      ];
+      html(
+        "aliases",
+        all.map((x) => btn("alias", x, "Server", "", x, x)).join(""),
+      );
+    })
+    .catch(notify);
+}
+dialog.addEventListener("close", () => {
+  if (!dialog.open) {
+    picker = null;
+  }
+});
+async function browseHost(path) {
+  const state = picker,
+    host = $("host").value.trim();
+  if (!host) return notify("选择或输入一个 SSH 主机");
+  const seq = ++state.seq;
+  state.host = host;
+  $("message").textContent = "";
+  const current = state.current;
+  html("picker", cap("正在读取 " + host + " · " + path + " …"));
+  const stale = () => state !== picker || state.seq !== seq || !dialog.open;
+  try {
+    const data = await api({ host, root: path }, "ls");
+    if (stale()) return;
+    state.current = data;
+    const dirs = data.items.filter((x) => x[1]);
+    const parent = data.root.slice(0, data.root.lastIndexOf("/")) || "/";
+    html(
+      "picker",
+      "<div class=line>" +
+        btn("browseDir", "", "ArrowLeft", "", "上一级", parent) +
+        btn("browseDir", "主目录", "Folder", "", "返回主目录", "~") +
+        '<input id=jumpPath aria-label="远程目录" value="' +
+        esc(data.root) +
+        '">' +
+        btn("goDir", "", "ArrowRight", "", "转到路径") +
+        "</div><div id=folders>" +
+        (dirs
+          .map(([n]) =>
+            btn(
+              "browseDir",
+              n,
+              "Folder",
+              "row",
+              n,
+              (data.root === "/" ? "" : data.root) + "/" + n,
+            ),
+          )
+          .join("") || cap("没有子目录，可打开当前文件夹")) +
+        "</div><div class=line>" +
+        cap(dirs.length + " 个子目录") +
+        fill +
+        btn("useFolder", "打开当前目录", "FolderOpen", "primary") +
+        "</div>",
+    );
+    $("jumpPath").onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        browseHost(e.target.value.trim());
+      }
+    };
+    $("jumpPath").oninput = () => {
+      dialog.querySelector("[data-action=useFolder]").disabled =
+        $("jumpPath").value !== data.root;
+    };
+  } catch (e) {
+    if (stale()) return;
+    html(
+      "picker",
+      "<div class=line>" +
+        btn("browseDir", "重试", "RefreshCw", "", "重试", path) +
+        (current
+          ? btn(
+              "browseDir",
+              "回到上个目录",
+              "ArrowLeft",
+              "",
+              "返回",
+              current.root,
+            )
+          : "") +
+        "</div>",
+    );
+    notify(
+      String(e).includes("Permission denied")
+        ? "SSH 登录失败，请选正确的主机别名并检查免交互登录。"
+        : e,
+    );
+  }
 }
 function projects() {
   form(
@@ -560,13 +680,37 @@ function tree(folder = "", depth = 0) {
         esc(path) +
         '" style="padding-left:' +
         (depth * 14 + (d ? 3 : 25)) +
-        'px">' +
+        'px" ' +
+        (d
+          ? 'aria-expanded="' +
+            opened +
+            '" aria-busy="' +
+            w.pending.has(path) +
+            '"'
+          : "") +
+        ">" +
         (d ? ICONS[opened ? "ChevronDown" : "ChevronRight"] : "") +
         ICONS[d ? (opened ? "FolderOpen" : "Folder") : "FileCode2"] +
         "<span class=ellipsis>" +
         esc(n) +
         "</span></button>" +
-        (d && opened ? tree(path, depth + 1) : "")
+        (d && opened
+          ? (w.pending.has(path) ? cap("正在读取…") : "") +
+            (w.errors.has(path)
+              ? btn(
+                  "retryDirectory",
+                  "读取失败 · 重试",
+                  "RefreshCw",
+                  "bad row",
+                  w.errors.get(path),
+                  path,
+                )
+              : "") +
+            (w.dirs.get(path)?.length === 0 && !w.pending.has(path)
+              ? cap("空目录")
+              : "") +
+            tree(path, depth + 1)
+          : "")
       );
     })
     .join("");
@@ -587,15 +731,46 @@ function panel() {
   html("list", side === "tree" ? cap(project(w)) + tree() : gitView());
   $("list").scrollTop = top;
 }
-async function directory(path, force = false) {
-  let x = w;
-  if (!force && x.expanded.has(path)) x.expanded.delete(path);
-  else {
-    let data = await api(x, "ls", path);
-    x.dirs.set(path, data.items);
-    x.expanded.add(path);
+async function directory(path, force = false, x = w) {
+  if (!force && x.expanded.has(path)) {
+    x.expanded.delete(path);
+    panel();
+    return;
   }
-  if (x === w) panel();
+  if (!force) x.expanded.add(path);
+  const redraw = () => {
+    if (w === x && side === "tree") panel();
+  };
+  if (x.pending.has(path)) {
+    redraw();
+    return x.pending.get(path);
+  }
+  if (
+    !force &&
+    x.dirs.has(path) &&
+    !x.errors.has(path) &&
+    Date.now() - x.ages.get(path) < 30000
+  ) {
+    redraw();
+    return;
+  }
+  x.errors.delete(path);
+  const pending = api(x, "ls", path)
+    .then((data) => {
+      x.dirs.set(path, data.items);
+      x.ages.set(path, Date.now());
+    })
+    .catch((e) => {
+      x.errors.set(path, String(e));
+      if (w === x) notify(e);
+    })
+    .finally(() => {
+      x.pending.delete(path);
+      redraw();
+    });
+  x.pending.set(path, pending);
+  redraw();
+  return pending;
 }
 let results = [];
 function search() {
@@ -1203,6 +1378,20 @@ new ResizeObserver(() => {
   else if (mode) draw();
 }).observe($("bottom"));
 async function action(a, v = "") {
+  if (a === "alias" || a === "connectHost") {
+    if (a === "alias") $("host").value = v;
+    picker.current = null;
+    return browseHost("~");
+  }
+  if (a === "browseDir") return browseHost(v);
+  if (a === "goDir") return browseHost($("jumpPath").value.trim());
+  if (a === "useFolder") {
+    const { host, current } = picker;
+    await enter({ host, root: current.root }, current);
+    dialog.close();
+    return;
+  }
+  if (a === "retryDirectory") return directory(v, true);
   if (a === "cancel") return dialog.close();
   if (a === "browse") {
     const path = await invoke("api", { q: { op: "browse" } });
@@ -1213,7 +1402,19 @@ async function action(a, v = "") {
     dialog.close();
   if (a === "projects") return projects();
   if (a === "local" || a === "remote") return openForm(a === "remote");
-  if (a === "recent") return enter(recent[+v]);
+  if (a === "recent") {
+    const target = recent[+v];
+    const known = workspaces.get(identity(target));
+    if (known) {
+      opening++;
+      switchTo(known);
+      return;
+    }
+    notify("正在打开 " + project(target) + " …");
+    await enter(target);
+    if (w && identity(w) === identity(target)) $("toast").textContent = "";
+    return;
+  }
   if (a === "search") return search();
   if (a === "result") {
     remember();
@@ -1332,7 +1533,11 @@ async function action(a, v = "") {
   }
   if (a === "refresh") {
     if (side === "git") return scan();
-    for (let p of [...w.expanded]) await directory(p, true);
+    const target = w;
+    for (let path of [...target.expanded]) {
+      if (w !== target) break;
+      if (target.expanded.has(path)) await directory(path, true, target);
+    }
     return;
   }
   if (a === "dir") return directory(v);
@@ -1482,4 +1687,4 @@ window.requestExit = async () => {
 head();
 home();
 displayTool();
-for (let t of tasks) if (t.code == null) poll(t);
+for (let t of tasks) if (t.code == null && !t.host) poll(t);

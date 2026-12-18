@@ -218,8 +218,19 @@ def handle(q):
     raise ValueError('不支持的操作')
 
 
-if __name__ == '__main__':
+def respond(raw, stream=False):
     try:
-        print(json.dumps({'data':handle(json.load(sys.stdin.buffer))}))
+        q = json.loads(raw)
+        if stream and q['op'] not in ('ls','read'):
+            raise ValueError('只读目录通道')
+        return json.dumps({'data':handle(q)})
     except Exception as exc:
-        print(json.dumps({'error':str(exc)}))
+        return json.dumps({'error':str(exc)})
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['stream']:
+        for raw in sys.stdin.buffer:
+            print('WB:' + respond(raw, True), flush=True)
+    else:
+        print(respond(sys.stdin.buffer.read()))

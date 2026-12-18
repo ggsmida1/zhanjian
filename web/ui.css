@@ -528,3 +528,38 @@ textarea {
     padding: 5px;
   }
 }
+.aliasGroup {
+  display: flex;
+  flex-wrap: wrap;
+  max-height: 92px;
+  overflow: auto;
+  gap: 6px;
+}
+.aliasGroup button {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  max-width: 100%;
+}
+.aliasGroup button:hover {
+  background: var(--pick);
+}
+#folders {
+  max-height: 34vh;
+  overflow: auto;
+  margin: 10px 0;
+  border: 1px solid var(--line);
+  padding: 5px;
+  border-radius: 6px;
+}
+#folders svg,
+[aria-expanded="true"] > svg {
+  color: var(--accent);
+}
+#list button[aria-busy="true"] {
+  background: var(--pick);
+}
+#message:empty,
+.aliasGroup:empty,
+#picker:empty {
+  display: none;
+}

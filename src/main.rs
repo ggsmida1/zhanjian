@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod remote;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
@@ -35,6 +36,13 @@ fn quote(s: &str) -> String {
 fn request(q: Value) -> Result<Value, String> {
     let host = q["host"].as_str().unwrap_or("");
     valid(host)?;
+    if q["op"] == "aliases" {
+        return Ok(remote::aliases());
+    }
+    if !host.is_empty() && matches!(q["op"].as_str(), Some("ls" | "read")) {
+        return remote::fetch(host, &q);
+    }
+
     if q["op"] == "browse" {
         let result=Command::new("powershell.exe").creation_flags(0x08000000).args(["-NoLogo","-NoProfile","-Sta","-Command",r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8; $f=(New-Object -ComObject Shell.Application).BrowseForFolder(0,'Select project directory',0x51,0); if($f){[Console]::Write($f.Self.Path)}"#]).output().map_err(error)?;
         return Ok(json!(String::from_utf8_lossy(&result.stdout)
