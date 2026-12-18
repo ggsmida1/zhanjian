@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Workbench</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header id="top"></header>
+    <div id="workspace">
+      <main>
+        <section id="upper">
+          <div id="tabs"></div>
+          <div id="crumb"></div>
+          <div id="surface">
+            <div id="welcome"></div>
+            <div id="editor" hidden></div>
+          </div>
+        </section>
+        <div id="tools"></div>
+        <div id="bottom" hidden>
+          <div id="bar"></div>
+          <div id="terms" hidden></div>
+          <div id="log" tabindex="0"></div>
+          <div id="send"></div>
+        </div>
+      </main>
+      <aside>
+        <div id="panel"></div>
+        <div id="list"></div>
+      </aside>
+    </div>
+    <footer id="status"></footer>
+    <dialog id="dialog"></dialog>
+    <div role="status" id="toast"></div>
+    <script src="app.js"></script>
+  </body>
+</html>

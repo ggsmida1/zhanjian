@@ -1,6 +1,11 @@
 # Local scratch files and browser regression captures
 /work/
 
+# JavaScript dependencies and generated renderer bundle
+/node_modules/
+/src/renderer/renderer.bundle.js
+/dist/
+
 # This Windows shortcut points to this machine's working copy
 *.lnk
 
@@ -8,3 +13,8 @@
 Thumbs.db
 .DS_Store
 .vscode/
+/target/
+/gen/
+/ui/
+*.log
+__pycache__/

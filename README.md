@@ -1,39 +1,36 @@
-# 栈间（工作名）· Android 远程开发工作台
+# Workbench 0.1.0 · Windows x64 试用版
 
-**需求与设计讨论稿 0.5**　·　2026-12-17　·　项目目录 `E:\software-e\栈间`
+为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
-希望在一个窗口里连上开发服务器，读 Android 代码，观察设备串口，并能随时回答两个问题。**我刚才改了哪些文件？这段代码上一次是怎么改的？**
+## 第一次使用
 
-目前最影响工作的是 Git 面板在远程大型工程中迟迟列不出改动。另一个已知痛点是 VS Code 编译终端区域太小，切换工作目录后看不到原编译进展。建议把编译状态和日志作为独立任务保留，具体后台行为还需真实 SSH 验证。
+打开 Workbench.exe。在项目目录也可以使用“打开工作台.lnk”。本机需要 WebView2 Runtime 和 PATH 中的 Python 3.9+、Git。程序使用系统 OpenSSH。Windows 资源管理器中直接双击，无需安装 Rust 或 Node。
 
-## 先看实际画面
+1. 用 Ctrl+O 打开本地目录，可粘贴绝对路径或点击浏览。右侧展开文件，Ctrl+P 按名称或内容搜索，Ctrl+S 保存。Ctrl+B 收起侧栏，右下角切换左右。点击月亮切换主题。
+2. 切到 Git 后逐仓显示结果。点击仓库名称看近期提交。点击“暂存区”“工作区”分别看差异。点击文件名打开源文件。仅支持查看。状态覆盖根仓和一级目录，Android Repo 可用时使用 repo list -p。
+3. 打开终端会进入选中目录。本地为 PowerShell，远程为交互 Bash。加号另开会话，叉号仅隐藏面板，断开按钮用于结束会话。应用退出会中断普通终端。
+4. “编译”会在当前工程的独立 Shell 执行你输入的真实命令。请只在可信工程运行，不要在命令中填写敏感信息。可在临时工程创建 camera.c，用以下 PowerShell 命令验证失败定位。
 
-[打开三种布局的离线交互原型](docs/prototype/index.html)　·　[界面评审方法](docs/design.md)
+    Write-Output 'camera.c:1:1: error: demo'
+    exit 7
 
-在同一组模拟数据里，左、右方向键切换 **A 代码阅读、B 双终端、C 改动审查**。可以看改动和历史、切换工程目录、启动一段模拟编译并在另一个目录中查看原任务的状态和输出。页面没有接入真实 SSH、Git、串口或编译进程，任务和日志均为模拟数据。三种布局都可以继续调整。静态图：[A](docs/prototype/previews/proto-A-final.png) · [B](docs/prototype/previews/proto-B-final.png) · [C](docs/prototype/previews/proto-C-final.png) · [编译任务抽屉](docs/prototype/previews/proto-build-task.png)。
+5. 切到另一工程后，点击上方任务入口和“首错”，Alt+左方向键返回。实际构建请把初始化与编译放在同一脚本中，明确传回退出码。远端使用 bash -lc，不继承已有交互终端的环境。
+6. 串口在本机选择端口和速率，8N1 文本模式，支持发送换行、过滤、暂停跟随和导出。设备与工程为手工关联，请核对物理设备。断开前请导出日志。
 
-## 根目录快捷入口
+## 远程连接与数据
 
-双击 `打开栈间.lnk` 可在当前电脑打开离线原型。重新克隆后如果快捷方式未复制过来，可运行受 Git 管理的 [打开栈间原型.cmd](打开栈间原型.cmd)。这两个入口目前都指向设计原型，不是已经完成的桌面应用。
-## 按问题找文档
+在 Windows 上预先用 ssh 建立受信任连接，主机栏填写已配置的 SSH 别名或 user@host。需支持 BatchMode 无交互登录。远端需 Linux、python3、Git 和 Bash。文件及 Git 请求使用独立 SSH 进程。没有常驻安装步骤。网络中断后通过任务记录重连核实，不自动重跑。
 
-| 想弄清什么 | 去哪里看 |
-|---|---|
-| 哪些是用户说过的，哪些只是建议 | [01　需求与验收](docs/requirements.md) |
-| Git 转圈时要显示什么，如何验证快慢 | [02　远程 Git 专题](docs/git.md) |
-| 哪种布局适合长时间使用，怎么比较 | [03　界面设计与评审](docs/design.md) |
-| Zed、Lapce、Helix、Code - OSS、Wave、Tabby、tio、GitUI 做对了什么 | [04　现代编辑器、终端与 Git](docs/research/editors.md) |
-| Simple embedded、Arduino IDE 2、ESP-IDF、PlatformIO、EIDE、LogFilter 有什么值得借鉴 | [05　嵌入式与 Android 工具](docs/research/embedded.md) |
-| 为什么这样取舍，下次怎么接着讨论 | [06　决策与变更记录](docs/decisions.md) |
+最近工程路径、任务 ID 和界面选项保存在本机 WebView2 用户数据中。任务数据在执行端用户目录下的 .cache/bsp-workbench/<任务ID>/，包括 output、pulse、exit。没有自动清理。确认任务结束后可归档相应目录。不要直接删除运行中的记录。日志视图只保留约 12–15 万行，导出限当前缓存。串口仅保留文本缓存。隐藏面板继续接收。
 
-## 现状和边界
+## 已知边界
 
-**已经确认**　编辑器使用 SSH / Remote 打开 Linux 上的 Android 工程。当前通过 Moba 的 SSH 终端编译，因为 IDE 集成终端区域太小，编译后切换到其他工作目录继续工作也不方便。栈间是否提供独立编译任务仍待评估。开发板串口接在本机电脑。日常还会看代码、未提交改动和提交历史。
+- 试用版未签名。仅在 Windows 本机临时工程验证。真实 SSH 服务器、Android 全树、物理串口、长时压力和异常掉电仍需实测。
+- 仅编辑 4 MiB 内普通 UTF-8 文件。保存前检查当前内容和文件身份，保留常规权限，不能保证 ACL、扩展属性、替代数据流和其他进程同时写入的原子协调。链接、只读或混合换行文件受限。先用测试工作树。未保存内容仅在内存中。
+- 全文搜索跳过 out、.repo、.git、target、node_modules 和 __pycache__，10 秒或 200 条截断。Git 差异为原始文本。未跟踪目录需从文件树展开。当前没有全工程语言服务。
+- 诊断主要支持相对工程根目录或工程内绝对路径的 file:line:column 格式，带空格路径、嵌套编译目录和生成文件可能无法识别。定位指向当前源码，不是快照。
+- 隐藏输出不会停止独立构建。没有一键终止后台构建，服务器清理策略、重启或注销可能中断进程。失去心跳显示未知。端口拔插后需手动断开并重新选择。
 
-**目前的只读观察**　R:\ 映射到网络共享 \\192.168.1.176\rk3576，下面有多个产品目录。浅层查看在一个 RK3576 路径发现 .git 标记，尚未确认当前 IDE 打开的是哪个目录。
+## 开发
 
-**仍待确认**　目标服务器、代码是否也能通过 SMB 路径访问、Git 仓库结构、如何把编译任务和当前工作目录解耦、远程编辑保存、正式名称、技术框架和界面。烧录和 AI 仍属远期想法。
-
-## 下一轮怎么更新
-
-项目内这组 Markdown 是持续维护的原稿。后续讨论沿用需求编号，将确认、调整或搁置的结果写回原章节，在[变更记录](docs/decisions.md)补日期、原因及影响。原型用来提问，体验过的功能不会自动转成正式需求。导出的阅读页和压缩包对应标注的版本，重新导出时以原稿为准。
+Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。旧版设计资料保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
