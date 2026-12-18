@@ -507,3 +507,20 @@ test("picker validates edits and preserves non-ASCII paths with spaces", async (
     path,
   );
 });
+test("tree scroll returns after switching projects and panels", async (t) => {
+  const {p, click, open, get} = await app(t);
+  await open();
+  await p.evaluate(() => window.mock.large = true);
+  await click("dir", "src");
+  await get("moreFiles").waitFor();
+  const pos = () => p.locator("#list").evaluate(el => el.scrollTop);
+  await p.locator("#list").evaluate(el => el.scrollTop = 800);
+  assert.equal(await pos(),800);
+  await click("git");
+  await click("tree");
+  assert.equal(await pos(),800);
+  await open("/boardB");
+  assert.equal(await pos(),0);
+  await open();
+  assert.equal(await pos(),800);
+});

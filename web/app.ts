@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.6") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.7") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -765,7 +765,11 @@ function tree(folder = "", depth = 0) {
   const label = "继续显示 · 还有 " + (entries.length - limit) + " 项";
   return rows + btn("moreFiles", label, "ChevronDown", "row", label, folder);
 }
+let displayedPanel = null;
 function panel() {
+  if (displayedPanel && $("list").clientHeight)
+    displayedPanel.top = $("list").scrollTop;
+  displayedPanel = null;
   if (w) w.side = side;
   document.querySelector("aside").hidden = !w || !side || big;
   if (!w || !side) return;
@@ -777,7 +781,9 @@ function panel() {
       btn("refresh", "", "RefreshCw", "", "刷新") +
       btn("toggle", "", "X", "", "收起"),
   );
-  let top = $("list").scrollTop;
+  w.positions ??= {};
+  displayedPanel = w.positions[side] ??= { top: 0 };
+  const top = displayedPanel.top;
   html("list", side === "tree" ? cap(project(w)) + tree() : gitView());
   $("list").scrollTop = top;
 }
