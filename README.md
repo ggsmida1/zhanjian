@@ -1,4 +1,4 @@
-# Workbench 0.1.1 · Windows x64 试用版
+# Workbench 0.1.2 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
@@ -34,3 +34,11 @@
 ## 开发
 
 Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。旧版设计资料保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.1.2 回归说明
+
+重读、切换和关闭标签时仅接受当前操作的返回结果，搜索定位后提供返回入口。Git 区分暂存重命名、删除、空仓和未跟踪目录。普通文件保存前增加文件身份核对，硬链接与只读文件以只读方式打开。最后检查与系统替换之间仍有极短的并发写入窗口。
+
+只读 SSH 通道按主机限制队列并清理闲置进程。目录请求含排队最长 25 秒，普通非交互请求最长 75 秒。关闭应用时释放受管理的连接。独立编译进程按原设计分离，断线时先查看记录，避免重复运行。
+
+本地测试使用 python -m unittest discover tests -v、cargo test --offline --features custom-protocol、npm run ui 后 node --test tests/ui.cjs。最后一组需要 Chrome 与可解析的 playwright-core。测试使用本机临时工程和模拟通道，无需连接真实服务器。

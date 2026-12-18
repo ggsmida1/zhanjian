@@ -22,9 +22,12 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def git(folder, *args):
-    p = sp.run(['git', '--no-pager', '--no-optional-locks', '-C', str(folder), *args],
+def git(folder, *args, missing_ok=False):
+    p = sp.run(['git', '--no-pager', '--no-optional-locks', '-C', str(folder),
+                '-c', 'core.quotePath=false', '-c', 'color.ui=false', *args],
                capture_output=True, timeout=45, creationflags=FLAGS)
+    if missing_ok and p.returncode == 1:
+        return None
     if p.returncode:
         raise ValueError(p.stderr.decode('utf8', 'replace')[:500])
     if len(p.stdout) > LIMIT:
@@ -50,12 +53,18 @@ def read(p):
     return data
 
 
+def readonly(p, meta):
+    return (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
+            or not meta.st_mode & 0o222 or not os.access(p, os.W_OK)
+            or (hasattr(os, 'geteuid') and meta.st_uid != os.geteuid()))
+
+
 def save(p, q):
     meta = p.lstat()
     data = q['text'].encode()
     if len(data) > LIMIT or b'\0' in data:
         raise ValueError('内容过大或含二进制字符')
-    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or not os.access(p, os.W_OK):
+    if readonly(p, meta):
         raise ValueError('链接或只读文件，无法保存')
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix='.wb-')
     try:
@@ -64,13 +73,15 @@ def save(p, q):
             out.flush()
             os.fsync(out.fileno())
         if hasattr(os, 'chown'):
-            if meta.st_uid != os.geteuid():
-                raise ValueError('无法保留其他用户的文件所有权')
             os.chown(tmp, meta.st_uid, meta.st_gid)
         shutil.copymode(p, tmp)
+        # Check identity *after* the potentially slow read. A second editor
+        # can replace the path while our descriptor still reads the old file.
+        original = digest(read(p))
         now = p.lstat()
         if (not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
-                or now.st_mode != meta.st_mode or digest(read(p)) != q['hash']):
+                or now.st_mode != meta.st_mode or now.st_nlink != 1
+                or now.st_size != meta.st_size or original != q['hash']):
             raise ValueError('文件已被外部修改。草稿仍保留，请复制后重新打开文件比对')
         os.replace(tmp, p)
     finally:
@@ -197,7 +208,8 @@ def handle(q):
         return dict(root=str(root),items=items)
     if op == 'read':
         data = read(p)
-        return dict(text=data.decode('utf8'), hash=digest(data), link=p.is_symlink())
+        return dict(text=data.decode('utf8'), hash=digest(data), link=p.is_symlink(),
+                    readonly=readonly(p, p.lstat()))
     if op == 'save':
         return save(p,q)
     if op == 'search':
@@ -207,12 +219,25 @@ def handle(q):
     if op == 'status':
         return changes(p)
     if op == 'history':
-        return git(p,'log','-40','--format=%H%x09%as%x09%an%x09%s').splitlines()
+        # A repository with an unborn branch has no history. Other errors,
+        # including a non-repository path, must still be visible.
+        if git(p, 'rev-parse', '--quiet', '--verify', 'HEAD', missing_ok=True) is None:
+            return []
+        return git(p, 'log', '-40', '--format=%H%x09%as%x09%an%x09%s').splitlines()
     if op == 'show' and re.fullmatch('[a-f0-9]{40,64}',q['commit']):
-        return git(p,'show','--no-ext-diff','--no-textconv',q['commit'])
+        return git(p,'show','--no-color','--no-ext-diff','--no-textconv',q['commit'])
     if op == 'diff':
-        return git(p,'--literal-pathspecs','diff','--no-ext-diff','--no-textconv',
-                   *(['--cached'] if q.get('stage') else []),'--',q['name'])
+        stage = q.get('stage', False)
+        paths = [q['name']]
+        # Restrict both pathspecs to the layer that actually contains the
+        # rename. Otherwise an RM looks like an addition in the index.
+        layer = q.get('state', '')[:2].ljust(2)[0 if stage else 1]
+        options = ['--cached'] if stage else []
+        if q.get('old') and layer in ('R', 'C'):
+            paths.append(q['old'])
+            options.append('--find-renames' if layer == 'R' else '--find-copies')
+        return git(p, '--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
+                   *options, '--', *paths)
     if op in ('start','poll'):
         return task(q,root)
     raise ValueError('不支持的操作')

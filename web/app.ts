@@ -136,7 +136,8 @@ let recent = read("recent", []),
   back = [],
   dark = read("dark", false),
   left = read("left", false),
-  tabSeq = 0;
+  tabSeq = 0,
+  historySeq = 0;
 let tasks = read("tasks", []).map((t) => ({
     ...t,
     state: t.code == null ? "待核实" : t.state,
@@ -196,7 +197,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.1") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.2") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -323,6 +324,7 @@ function tabs() {
     ?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 function showFile(f, line = 0) {
+  tabSeq++;
   if (w.file && ed.getModel() === w.file.m) w.file.view = ed.saveViewState();
   w.file = f;
   tabs();
@@ -371,9 +373,12 @@ function remember() {
       view: w.file?.view,
     });
     if (back.length > 40) back.shift();
+    head();
   }
 }
 function switchTo(x, save = true) {
+  historySeq++;
+  opening++;
   if (w && save && x !== w) remember();
   w = x;
   side = w.side ?? "tree";
@@ -418,6 +423,7 @@ async function enter(target, ready = null) {
   recent = [c, ...recent.filter((a) => identity(a) !== k)].slice(0, 12);
   put("recent", recent);
   switchTo(x);
+  return true;
 }
 let picker = null;
 function openForm(remote) {
@@ -570,14 +576,12 @@ async function openFile(path, line = 0, force = false) {
   if (!f || force) {
     let data = await api(x, "read", path);
     if (x !== w || seq !== tabSeq) return;
+    if (f && (!x.tabs.includes(f) || f.m.isDisposed())) return;
     if (f?.dirty) throw Error("文件正在编辑，已取消重新读取");
     let txt = data.text,
       cr = txt.includes("\r\n"),
       mixed = cr && txt.replaceAll("\r\n", "").includes("\n");
-    if (f) {
-      x.tabs.splice(x.tabs.indexOf(f), 1);
-      f.m.dispose();
-    }
+    const previous = f;
     const lang =
       {
         c: "cpp",
@@ -598,10 +602,14 @@ async function openFile(path, line = 0, force = false) {
       title: base(path),
       m,
       hash: data.hash,
-      ro: data.link || mixed || /\r(?!\n)/.test(txt),
+      ro: data.readonly || data.link || mixed || /\r(?!\n)/.test(txt),
       saved: m.getAlternativeVersionId(),
     };
-    x.tabs.push(f);
+    if (previous) {
+      f.view = previous.view;
+      x.tabs.splice(x.tabs.indexOf(previous), 1, f);
+      previous.m.dispose();
+    } else x.tabs.push(f);
     m.onDidChangeContent(() => {
       f.dirty = m.getAlternativeVersionId() !== f.saved;
       if (w === x) {
@@ -616,6 +624,7 @@ async function openFile(path, line = 0, force = false) {
   }
   showFile(f, line);
   if (side === "tree") panel();
+  return true;
 }
 async function save() {
   const x = w,
@@ -634,28 +643,36 @@ async function save() {
     footer();
     notify("已保存 · " + f.title);
     if (x === w && side === "git") scan();
-    else x.git = null;
+    else {
+      x.git = null;
+      if (x === w) footer();
+    }
   } finally {
     f.busy = false;
   }
 }
 function closeTab(i, discard = false) {
-  const f = w.tabs[i];
+  const owner = w,
+    f = owner.tabs[i];
+  tabSeq++;
   if (!f || f.busy) return;
   if (f.dirty && !discard)
     return form(
       "放弃未保存的修改？",
       "<p>" + esc(f.path) + "</p>",
       "放弃修改",
-      () => closeTab(i, true),
+      () => {
+        if (w === owner && owner.tabs.includes(f))
+          closeTab(owner.tabs.indexOf(f), true);
+      },
     );
   w.tabs.splice(i, 1);
   if (w.file === f) showFile(w.tabs[i] || w.tabs.at(-1));
   f.m.dispose();
   tabs();
 }
-function preview(x, title, text) {
-  if (x !== w) return;
+function preview(x, title, text, seq, g) {
+  if (x !== w || seq !== tabSeq || x.git !== g) return;
   const f = {
     title,
     ro: true,
@@ -814,6 +831,7 @@ function gitView() {
     return (
       btn("changes", "返回改动", "ArrowLeft", "row") +
       cap(g.history.repo + " · 最近提交") +
+      (!g.history.rows.length ? cap("尚无提交") : "") +
       g.history.rows
         .map((r, i) =>
           item(
@@ -845,7 +863,13 @@ function gitView() {
           (r.error
             ? btn("retry", "重试", "RotateCcw", "bad", r.error, i)
             : "<small>" +
-              esc(r.items ? r.items.length + " 项" : "等待中") +
+              esc(
+                r.items
+                  ? r.items.length + " 项"
+                  : g.stopped
+                    ? "未查完"
+                    : "等待中",
+              ) +
               "</small>") +
           "</div>" +
           (r.error ? cap(r.error) : "") +
@@ -894,9 +918,11 @@ async function scan() {
           Number(current.startsWith(a + "/")),
       )
       .map((path) => ({ path }));
+    g.status = "已查 0/" + g.repos.length + (g.stopped ? " · 已停止" : "");
+    if (w === x && side === "git") panel();
     let i = 0;
     async function worker() {
-      while (x.git === g && g.busy && i < g.repos.length)
+      while (x.git === g && g.busy && !g.stopped && i < g.repos.length)
         await query(x, g, g.repos[i++]);
     }
     await Promise.all([worker(), worker(), worker()]);
@@ -929,7 +955,8 @@ async function query(x, g, r) {
     done.length +
     "/" +
     g.repos.length +
-    (bad ? " · 失败 " + bad : "");
+    (bad ? " · 失败 " + bad : "") +
+    (g.stopped ? " · 已停止" : "");
   if (x === w) {
     if (side === "git") panel();
     footer();
@@ -1059,9 +1086,9 @@ async function jump(line) {
   let x = workspaces.get(identity(t));
   if (!x || x !== w) {
     if (x) switchTo(x);
-    else await enter(t);
+    else if (!(await enter(t))) return;
   } else remember();
-  await openFile(path, +m[2]);
+  if (!(await openFile(path, +m[2]))) return;
   mode = "";
   displayTool();
   head();
@@ -1524,6 +1551,7 @@ async function action(a, v = "") {
   }
   if (!w) return projects();
   if (a === "toggle" || a === "tree" || a === "git") {
+    historySeq++;
     side = a === "toggle" ? (side ? "" : "tree") : a;
     big = false;
     displayTool();
@@ -1575,39 +1603,69 @@ async function action(a, v = "") {
   let x = w,
     g = x.git;
   if (a === "stopGit") {
+    g.stopped = true;
     g.busy = false;
     g.status += " · 已停止";
     panel();
   }
   if (a === "retry") return query(x, g, g.repos[+v]);
   if (a === "changes") {
+    historySeq++;
     g.history = null;
     panel();
   }
   if (a === "history") {
     const repo = g.repos[+v].path;
-    g.history = {
-      repo,
-      rows: (await api(x, "history", repo)).map((s) => s.split("\t")),
-    };
+    const token = ++historySeq;
+    const rows = await api(x, "history", repo);
+    if (token !== historySeq || w !== x || x.git !== g || side !== "git")
+      return;
+    g.history = { repo, rows: rows.map((line) => line.split("\t")) };
     panel();
   }
   if (a === "commit") {
     let h = g.history,
       id = h.rows[+v][0];
-    preview(x, id.slice(0, 8), await api(x, "show", h.repo, { commit: id }));
+    const seq = ++tabSeq;
+    preview(
+      x,
+      id.slice(0, 8),
+      await api(x, "show", h.repo, { commit: id }),
+      seq,
+      g,
+    );
   }
   if (["changed", "work", "stage"].includes(a)) {
     const [i, j] = v.split(","),
       r = g.repos[i],
       a1 = r.items[j];
-    if (a === "changed" && a1.state[1] !== "D")
+    if (a === "changed" && a1.name.endsWith("/")) {
+      const path = join(r.path, a1.name.slice(0, -1));
+      side = "tree";
+      panel();
+      let prefix = "";
+      for (const part of path.split("/")) {
+        if (w !== x || side !== "tree") return;
+        prefix = join(prefix, part);
+        if (!x.expanded.has(prefix)) await directory(prefix, false, x);
+      }
+      return;
+    }
+    if (a === "changed" && !a1.state.includes("D"))
       return openFile(join(r.path, a1.name));
-    const stage = a === "stage";
+    const seq = ++tabSeq,
+      stage = a === "stage" || (a === "changed" && a1.state === "D ");
     preview(
       x,
       (stage ? "已暂存 · " : "未暂存 · ") + base(a1.name),
-      await api(x, "diff", r.path, { stage, name: a1.name }),
+      await api(x, "diff", r.path, {
+        stage,
+        name: a1.name,
+        old: a1.old,
+        state: a1.state,
+      }),
+      seq,
+      g,
     );
   }
 }

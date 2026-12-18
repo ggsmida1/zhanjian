@@ -5,10 +5,13 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
-    process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn aliases() -> Value {
@@ -39,50 +42,172 @@ pub fn aliases() -> Value {
     json!(names)
 }
 
-struct Pipe {
-    proc: Child,
-    lines: mpsc::Receiver<String>,
-    errors: Option<thread::JoinHandle<String>>,
+// Keep a handle to the exact child, including while a read is blocked.
+// No PID-based termination, and detached build runners are never registered.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+static CHILDREN: OnceLock<Mutex<HashMap<u32, Child>>> = OnceLock::new();
+struct Tracked(u32);
+fn children() -> &'static Mutex<HashMap<u32, Child>> {
+    CHILDREN.get_or_init(Default::default)
 }
-impl Drop for Pipe {
-    fn drop(&mut self) {
-        let _ = self.proc.kill();
-        let _ = self.proc.wait();
+impl Tracked {
+    fn add(mut child: Child) -> Result<Self, String> {
+        let mut map = children().lock().unwrap();
+        if CLOSING.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("工作台正在退出".into());
+        }
+        let id = child.id();
+        map.insert(id, child);
+        Ok(Self(id))
     }
+    fn check(&self) -> Result<Option<ExitStatus>, String> {
+        children()
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .ok_or("请求已关闭")?
+            .try_wait()
+            .map_err(error)
+    }
+}
+fn terminate(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        let child = children().lock().unwrap().remove(&self.0);
+        if let Some(c) = child {
+            terminate(c)
+        }
+    }
+}
+pub fn closing() -> bool {
+    CLOSING.load(Ordering::Acquire)
+}
+pub fn shutdown() {
+    CLOSING.store(true, Ordering::Release);
+    let open = std::mem::take(&mut *children().lock().unwrap());
+    for child in open.into_values() {
+        terminate(child)
+    }
+}
+
+// Drain stderr continuously but keep the latest diagnostic bounded.
+fn diagnostics(mut input: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let output = tail.clone();
+    thread::spawn(move || {
+        let mut block = [0; 4096];
+        while let Ok(n) = input.read(&mut block) {
+            if n == 0 {
+                break;
+            }
+            let mut bytes = output.lock().unwrap();
+            bytes.extend_from_slice(&block[..n]);
+            let remove = bytes.len().saturating_sub(8192);
+            bytes.drain(..remove);
+        }
+    });
+    tail
+}
+pub fn run(mut cmd: Command, data: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut c = cmd
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    let mut input = c.stdin.take().unwrap();
+    let mut out = c.stdout.take().unwrap();
+    let err = c.stderr.take().unwrap();
+    let child = Tracked::add(c)?;
+    let errors = diagnostics(err);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = input.write_all(&data);
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let result = out.read_to_end(&mut buf).map(|_| buf).map_err(error);
+        let _ = tx.send(result);
+    });
+    let deadline = Instant::now() + timeout;
+    let msg = "请求超时，请检查连接。若有写入或编译，请先核实状态再操作。";
+    let bytes = rx.recv_timeout(timeout).map_err(|_| msg)??;
+    loop {
+        if let Some(status) = child.check()? {
+            if status.success() {
+                return Ok(bytes);
+            }
+            let detail = String::from_utf8_lossy(&errors.lock().unwrap())
+                .trim()
+                .to_owned();
+            return Err(if detail.is_empty() {
+                format!("主机进程退出：{status}")
+            } else {
+                detail
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(msg.into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct Pipe {
+    _child: Tracked,
+    requests: mpsc::Sender<Vec<u8>>,
+    lines: mpsc::Receiver<String>,
+    errors: Arc<Mutex<Vec<u8>>>,
 }
 impl Pipe {
     fn start(host: &str) -> Result<Self, String> {
         let source = STANDARD.encode(include_bytes!("host.py"));
-        let cmd = format!(
+        let script = format!(
             "python3 -I -u -c \"import base64;exec(base64.b64decode('{}'))\" stream",
             source
         );
-        let mut proc = Command::new("ssh.exe")
-            .args([
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-o",
-                "ServerAliveInterval=10",
-                "-o",
-                "ServerAliveCountMax=2",
-                host,
-                &cmd,
-            ])
+        let mut cmd = Command::new("ssh.exe");
+        cmd.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=2",
+            host,
+            &script,
+        ]);
+        Self::spawn(cmd)
+    }
+    fn spawn(mut cmd: Command) -> Result<Self, String> {
+        let mut proc = cmd
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(error)?;
+        let mut input = proc.stdin.take().unwrap();
         let reader = BufReader::new(proc.stdout.take().unwrap());
-        let mut err = proc.stderr.take().unwrap();
-        let errors = thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
+        let errors = diagnostics(proc.stderr.take().unwrap());
+        let child = Tracked::add(proc)?;
+        // Also bound the write when a remote helper stops consuming input.
+        let (requests, rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for bytes in rx {
+                if input.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
         });
         let (tx, lines) = mpsc::sync_channel(2);
         thread::spawn(move || {
@@ -93,19 +218,23 @@ impl Pipe {
             }
         });
         Ok(Self {
-            proc,
+            _child: child,
+            requests,
             lines,
-            errors: Some(errors),
+            errors,
         })
     }
-    fn call(&mut self, q: &Value) -> Result<Value, String> {
-        writeln!(self.proc.stdin.as_mut().unwrap(), "{}", q).map_err(error)?;
-        match self.lines.recv_timeout(Duration::from_secs(20)) {
+    fn call(&mut self, q: &Value, timeout: Duration) -> Result<Value, String> {
+        let mut data = serde_json::to_vec(q).map_err(error)?;
+        data.push(b'\n');
+        self.requests.send(data).map_err(error)?;
+        match self.lines.recv_timeout(timeout) {
             Ok(line) => serde_json::from_str(&line[3..]).map_err(error),
             Err(_) => {
-                let _ = self.proc.kill();
-                let msg = self.errors.take().unwrap().join().unwrap_or_default();
-                Err(if msg.trim().is_empty() {
+                let msg = String::from_utf8_lossy(&self.errors.lock().unwrap())
+                    .trim()
+                    .to_owned();
+                Err(if msg.is_empty() {
                     "SSH 目录连接中断或超时，请重试".into()
                 } else {
                     msg
@@ -114,31 +243,72 @@ impl Pipe {
         }
     }
 }
-type Job = (Value, mpsc::Sender<Result<Value, String>>);
-static POOL: OnceLock<Mutex<HashMap<String, mpsc::Sender<Job>>>> = OnceLock::new();
+type Job = (Value, mpsc::Sender<Result<Value, String>>, Instant);
+type Pool = Arc<Mutex<HashMap<String, mpsc::SyncSender<Job>>>>;
+static POOL: OnceLock<Pool> = OnceLock::new();
 pub fn fetch(host: &str, q: &Value) -> Result<Value, String> {
+    dispatch(
+        POOL.get_or_init(Default::default),
+        host,
+        q,
+        Duration::from_secs(300),
+        Pipe::start,
+    )
+}
+fn dispatch(
+    pool: &Pool,
+    host: &str,
+    q: &Value,
+    idle: Duration,
+    start: fn(&str) -> Result<Pipe, String>,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(25);
     let (tx, rx) = mpsc::channel();
-    let mut map = POOL.get_or_init(Default::default).lock().unwrap();
-    let job = (q.clone(), tx);
+    let mut map = pool.lock().unwrap();
     let key = host.to_owned();
+    let mut job = (q.clone(), tx, deadline);
     if let Some(sender) = map.get(&key) {
-        if sender.send(job.clone()).is_ok() {
-            drop(map);
-            return rx.recv().map_err(error)?;
+        match sender.try_send(job) {
+            Ok(()) => {
+                drop(map);
+                return rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| "目录查询超时，请重试")?;
+            }
+            Err(mpsc::TrySendError::Full(_)) => return Err("目录请求过多，请稍后重试".into()),
+            Err(mpsc::TrySendError::Disconnected(j)) => job = j,
         }
     }
-    let (send, receive) = mpsc::channel::<Job>();
+    let (send, receive) = mpsc::sync_channel::<Job>(32);
     send.send(job).map_err(error)?;
     map.insert(key.clone(), send);
     drop(map);
+    let pool = pool.clone();
     thread::spawn(move || {
         let mut pipe: Option<Pipe> = None;
-        while let Ok((q, reply)) = receive.recv_timeout(Duration::from_secs(300)) {
-            let retry = pipe.is_some();
-            let mut result = Err(String::new());
-            for _ in 0..if retry { 2 } else { 1 } {
+        loop {
+            let (q, reply, deadline) = match receive.recv_timeout(idle) {
+                Ok(j) => j,
+                Err(_) => {
+                    // Recheck under the dispatch lock before unregistering this worker.
+                    let mut map = pool.lock().unwrap();
+                    match receive.try_recv() {
+                        Ok(j) => j,
+                        Err(_) => {
+                            map.remove(&key);
+                            break;
+                        }
+                    }
+                }
+            };
+            let mut result = Err("目录查询超时，请重试".into());
+            let tries = if pipe.is_some() { 2 } else { 1 };
+            for _ in 0..tries {
+                if Instant::now() >= deadline || CLOSING.load(Ordering::Acquire) {
+                    break;
+                }
                 if pipe.is_none() {
-                    match Pipe::start(&key) {
+                    match start(&key) {
                         Ok(p) => pipe = Some(p),
                         Err(e) => {
                             result = Err(e);
@@ -146,7 +316,12 @@ pub fn fetch(host: &str, q: &Value) -> Result<Value, String> {
                         }
                     }
                 }
-                match pipe.as_mut().unwrap().call(&q) {
+                match pipe.as_mut().unwrap().call(
+                    &q,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(20)),
+                ) {
                     Ok(v) => {
                         result = match v["error"].as_str() {
                             Some(e) => Err(e.into()),
@@ -163,5 +338,109 @@ pub fn fetch(host: &str, q: &Value) -> Result<Value, String> {
             let _ = reply.send(result);
         }
     });
-    rx.recv().map_err(error)?
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "目录查询超时，请重试")?
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn local(code: &str) -> Command {
+        let mut command = Command::new("python.exe");
+        command.args(["-I", "-u", "-c", code]);
+        command
+    }
+    fn echo(_: &str) -> Result<Pipe, String> {
+        Pipe::spawn(local(
+            r#"import sys, json, os
+for line in sys.stdin:
+    print("WB:"+json.dumps({"data":[os.getpid(),json.loads(line)["n"]]}))
+"#,
+        ))
+    }
+    #[test]
+    fn one_session_per_host_and_idle_reaper() {
+        let pool = Pool::default();
+        let workers: Vec<_> = (0..8)
+            .map(|n| {
+                let pool = pool.clone();
+                thread::spawn(move || {
+                    let response = dispatch(
+                        &pool,
+                        "local",
+                        &json!({"n":n}),
+                        Duration::from_millis(300),
+                        echo,
+                    )
+                    .unwrap();
+                    assert_eq!(response[1], n);
+                    response[0].as_u64().unwrap() as u32
+                })
+            })
+            .collect();
+        let ids: Vec<_> = workers.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(ids.iter().all(|x| x == &ids[0]));
+        for _ in 0..100 {
+            if pool.lock().unwrap().is_empty() && !children().lock().unwrap().contains_key(&ids[0])
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("idle worker was not removed")
+    }
+    #[test]
+    fn timeout_covers_blocked_stdin_and_stdout() {
+        let start = Instant::now();
+        let result = run(
+            local("import time; time.sleep(30)"),
+            vec![42; 1024 * 1024],
+            Duration::from_millis(300),
+        );
+        assert!(result.unwrap_err().contains("超时"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    #[test]
+    fn stream_timeout_includes_write_and_releases_process() {
+        let mut pipe = Pipe::spawn(local("import time; time.sleep(30)")).unwrap();
+        let id = pipe._child.0;
+        let result = pipe.call(&json!({"n":"x".repeat(262144)}), Duration::from_millis(200));
+        assert!(result.unwrap_err().contains("超时"));
+        drop(pipe);
+        assert!(!children().lock().unwrap().contains_key(&id));
+    }
+    #[test]
+    fn joins_large_pipes_without_deadlock() {
+        let data = vec![1; 1024 * 1024];
+        let out=run(local("import sys; sys.stderr.write('x'*1000000);sys.stdout.buffer.write(sys.stdin.buffer.read())"),data.clone(),Duration::from_secs(5)).unwrap();
+        assert_eq!(out.len(), data.len());
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn shutdown_stops_all_helpers() {
+        // Use our own test executable so the global shutdown state cannot race
+        // with the other tests in the suite.
+        if std::env::var_os("WORKBENCH_SHUTDOWN_TEST").is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "remote::tests::shutdown_stops_all_helpers"])
+                .env("WORKBENCH_SHUTDOWN_TEST", "1")
+                .creation_flags(0x08000000)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let first = echo("a").unwrap();
+        let other = echo("b").unwrap();
+        assert_eq!(children().lock().unwrap().len(), 2);
+        shutdown();
+        assert!(children().lock().unwrap().is_empty());
+        for pipe in [first, other] {
+            assert!(matches!(
+                pipe.lines.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        }
+        assert!(echo("c").is_err());
+    }
 }

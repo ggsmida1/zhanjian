@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     os::windows::process::CommandExt,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -50,7 +50,7 @@ fn request(q: Value) -> Result<Value, String> {
             .trim()));
     }
     let script = include_str!("host.py");
-    let mut cmd = if host.is_empty() {
+    let cmd = if host.is_empty() {
         let mut c = Command::new("python.exe");
         c.args(["-I", "-c", script]);
         c
@@ -75,22 +75,8 @@ fn request(q: Value) -> Result<Value, String> {
         ]);
         c
     };
-    let mut child = cmd
-        .creation_flags(0x08000000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(error)?;
-    let mut stdin = child.stdin.take().unwrap();
-    thread::spawn(move || {
-        let _ = stdin.write_all(q.to_string().as_bytes());
-    });
-    let out = child.wait_with_output().map_err(error)?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-    }
-    let data: Value = serde_json::from_slice(&out.stdout)
+    let out = remote::run(cmd, q.to_string().into_bytes(), Duration::from_secs(75))?;
+    let data: Value = serde_json::from_slice(&out)
         .map_err(|_| "主机没有返回有效结果，请检查 Python 3 和 SSH 配置".to_string())?;
     if let Some(e) = data["error"].as_str() {
         return Err(e.to_owned());
@@ -104,7 +90,7 @@ async fn api(q: Value) -> Result<Value, String> {
         .map_err(error)?
 }
 struct Session {
-    write: Box<dyn Write + Send>,
+    write: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     stop: Arc<AtomicBool>,
@@ -138,7 +124,7 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             .map_err(error)?;
         read = Box::new(port.try_clone().map_err(error)?);
         Session {
-            write: Box::new(port),
+            write: Arc::new(Mutex::new(Box::new(port))),
             master: None,
             child: None,
             stop: stop.clone(),
@@ -163,16 +149,26 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             c
         };
         cmd.env("TERM", "xterm-256color");
-        let child = pair.slave.spawn_command(cmd).map_err(error)?;
         read = pair.master.try_clone_reader().map_err(error)?;
+        let write = pair.master.take_writer().map_err(error)?;
+        let child = pair.slave.spawn_command(cmd).map_err(error)?;
         Session {
-            write: pair.master.take_writer().map_err(error)?,
+            write: Arc::new(Mutex::new(write)),
             master: Some(pair.master),
             child: Some(child),
             stop: stop.clone(),
         }
     };
-    store.lock().unwrap().insert(id.clone(), session);
+    {
+        let mut map = store.lock().unwrap();
+        if remote::closing() {
+            return Err("工作台正在退出".into());
+        }
+        if map.contains_key(&id) {
+            return Err("重复的会话编号".into());
+        }
+        map.insert(id.clone(), session);
+    }
     thread::spawn(move || {
         let mut buf = [0; 16384];
         while !stop.load(Ordering::Acquire) {
@@ -187,9 +183,15 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
                 Err(_) => break,
             }
         }
-        if !stop.load(Ordering::Acquire) {
-            store.lock().unwrap().remove(&id);
-        }
+        let ended = {
+            let mut map = store.lock().unwrap();
+            if !stop.load(Ordering::Acquire) {
+                map.remove(&id)
+            } else {
+                None
+            }
+        };
+        drop(ended);
         let _ = ch.send(String::new());
     });
     Ok(())
@@ -217,12 +219,23 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
         let id = q["id"].as_str().ok_or("缺少会话")?;
         let mut map = store.lock().unwrap();
         if q["op"] == "close" {
-            map.remove(id);
+            let session = map.remove(id);
+            drop(map);
+            drop(session);
             return Ok(Value::Null);
         }
         let s = map.get_mut(id).ok_or("连接已断开")?;
         if let Some(t) = q["text"].as_str() {
-            s.write.write_all(t.as_bytes()).map_err(error)?;
+            // An SSH peer can stop reading indefinitely. Never hold the session
+            // registry while waiting for that peer or for another writer.
+            let writer = s.write.clone();
+            let stop = s.stop.clone();
+            drop(map);
+            let mut out = writer.lock().unwrap();
+            if stop.load(Ordering::Acquire) {
+                return Err("连接已关闭".into());
+            }
+            out.write_all(t.as_bytes()).map_err(error)?;
         } else if let Some(m) = &s.master {
             m.resize(size(&q)).map_err(error)?;
         }
@@ -232,7 +245,10 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
     .map_err(error)?
 }
 #[tauri::command]
-fn quit(app: tauri::AppHandle) {
+fn quit(app: tauri::AppHandle, state: tauri::State<'_, Store>) {
+    remote::shutdown();
+    let sessions = std::mem::take(&mut *state.lock().unwrap());
+    drop(sessions);
     app.exit(0)
 }
 #[tauri::command]
@@ -240,9 +256,20 @@ fn connected(state: tauri::State<'_, Store>) -> usize {
     state.lock().unwrap().len()
 }
 fn main() {
-    tauri::Builder::default().manage(Store::default()).on_window_event(|window,event|{
- if let tauri::WindowEvent::CloseRequested{api,..}=event{
-    if let Some(web)=window.get_webview_window("main"){ if web.eval("window.requestExit ? window.requestExit() : window.__TAURI__.core.invoke('quit')").is_ok(){api.prevent_close();}}
- }
-}).invoke_handler(tauri::generate_handler![api,connect,io,quit,connected]).run(tauri::generate_context!()).expect("Workbench");
+    const EXIT_SCRIPT: &str =
+        "window.requestExit ? window.requestExit() : window.__TAURI__.core.invoke('quit')";
+    tauri::Builder::default()
+        .manage(Store::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(web) = window.get_webview_window("main") {
+                    if web.eval(EXIT_SCRIPT).is_ok() {
+                        api.prevent_close();
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![api, connect, io, quit, connected])
+        .run(tauri::generate_context!())
+        .expect("Workbench");
 }
