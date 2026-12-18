@@ -68,9 +68,9 @@ const $ = (id) => document.getElementById(id),
   bytes = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
 let toastTimer, formHandler;
 const dialog = $("dialog");
-function notify(e) {
+function notify(e, background = false) {
   let t = String(e?.message || e).slice(0, 500);
-  if (dialog.open && $("message")) {
+  if (!background && dialog.open && $("message")) {
     $("message").textContent = t;
     return;
   }
@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.9") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.10") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -651,6 +651,8 @@ async function save() {
     text: f.m.getValue(monaco.editor.EndOfLinePreference.TextDefined, true),
   };
   if (f.busy) return;
+  const source = address(x) + " / " + f.path;
+  let wrote = false;
   f.busy = true;
   try {
     while (f.pending) {
@@ -659,6 +661,7 @@ async function save() {
       f.writing = next.version;
       if (next.version === f.saved) continue;
       f.hash = await api(x, "save", f.path, { hash: f.hash, text: next.text });
+      wrote = true;
       f.saved = next.version;
       f.dirty = f.m.getAlternativeVersionId() !== f.saved;
       if (x === w) {
@@ -667,13 +670,14 @@ async function save() {
       }
       x.git = null;
     }
-    notify((f.dirty ? "已保存上一版，仍有未保存修改 · " : "已保存 · ") + f.title);
-    if (x === w && side === "git") scan();
-    else {
-      x.git = null;
-      if (x === w) footer();
-    }
+    notify((f.dirty ? "已保存上一版，仍有未保存修改 · " : "已保存 · ") + source, true);
+  } catch (e) {
+    notify("保存失败 · " + source + "\n" + String(e?.message || e), true);
   } finally {
+    if (wrote && x === w) {
+      if (side === "git") scan();
+      else footer();
+    }
     f.pending = null;
     f.writing = null;
     f.busy = false;
