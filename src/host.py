@@ -260,9 +260,17 @@ def search(root, q, cancelled=None):
     def finish(reason=''):
         if reason == 'cancelled':
             result.clear()
+        elif not content and not by_path:
+            # Stable partition across visited directories, including a hit
+            # at the truncation boundary. Do not scan ahead for more hits.
+            result.sort(key=lambda row: row[0].rsplit('/', 1)[-1].lower() != term)
         if skipped and not reason:
             reason = 'io'
-        return dict(items=result, partial=bool(reason), reason=reason, skipped=skipped)
+        return dict(items=result[:200], partial=bool(reason), reason=reason, skipped=skipped)
+
+    def file_order(entry):
+        name = entry.name.lower()
+        return (not content and not by_path and name != term, name, entry.name)
 
     # Close the directory before descending. Keep DirEntry's cached file
     # attributes instead of calling Path.stat several times per file.
@@ -334,16 +342,16 @@ def search(root, q, cancelled=None):
             return finish(reason)
         dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
         pending.extend((d.path, prefix+d.name+'/') for d in dirs)
-        files.sort(key=lambda e: (e.name.lower(), e.name))
+        files.sort(key=file_order)
         for entry in files:
             reason = stop_reason()
             if reason:
                 return finish(reason)
             rel = prefix + entry.name
             if not content:
-                if len(result) == 200:
-                    return finish('limit')
                 result.append([rel, 1, ''])
+                if len(result) > 200:
+                    return finish('limit')
                 continue
             try:
                 size = entry.stat(follow_symlinks=False).st_size
@@ -395,7 +403,13 @@ def search(root, q, cancelled=None):
                     if len(result) == 200:
                         return finish('limit')
                     start = max(0, at - min(56, max(0, 160-len(term))))
-                    result.append([rel, i, line[start:start+160].strip()])
+                    preview = line[start:start+160]
+                    # The UI finds the literal query again in this snippet.
+                    if not term[0].isspace():
+                        preview = preview.lstrip()
+                    if not term[-1].isspace():
+                        preview = preview.rstrip()
+                    result.append([rel, i, preview])
     # The final entry may also have stalled in stat/open or failed to decode.
     return finish(stop_reason() or '')
 

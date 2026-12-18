@@ -95,6 +95,57 @@ class Directory(unittest.TestCase):
         self.assertEqual(result['reason'], 'limit')
         self.assertEqual(len(result['items']), 200)
 
+    def test_exact_filename_precedes_partial_names_before_truncation(self):
+        folder = self.root / '相机 驱动'
+        folder.mkdir()
+        names = [f'rk{i:03}_sensor.c' for i in range(200)]
+        for name in names + ['Sensor.c']:
+            (folder / name).touch()
+        result = self.query('SENSOR.C', False)
+        self.assertEqual(result['reason'], 'limit')
+        self.assertEqual(len(result['items']), 200)
+        self.assertEqual(result['items'][0], ['相机 驱动/Sensor.c', 1, ''])
+        self.assertEqual([row[0] for row in result['items'][1:]],
+                         ['相机 驱动/' + name for name in names[:-1]])
+        (folder / names[-1]).unlink()
+        self.assertFalse(self.query('sensor.c', False)['partial'])
+        self.assertEqual(self.query('sensor', False)['items'][0][0], '相机 驱动/' + names[0])
+        # The 201st item can be the first file in a new directory.
+        (folder / 'driver').mkdir()
+        (folder / 'Sensor.c').rename(folder / 'driver' / 'Sensor.c')
+        (folder / names[-1]).touch()
+        result = self.query('sensor.c', False)
+        self.assertEqual(result['reason'], 'limit')
+        self.assertEqual(len(result['items']), 200)
+        self.assertEqual(result['items'][0][0], '相机 驱动/driver/Sensor.c')
+
+    def test_preview_keeps_literal_whitespace_in_the_first_hit(self):
+        path = self.root / '板 卡.dts'
+        for term, line in [(' probe ', '    PROBE   '), ('  ', '   '),
+                           (' 使能', '\t 使能 = 1;'), ('使能 ', '使能 '),
+                           (' i\u0307 ', ' İ '), (' 传感器 ', 'x' * 65535 + ' 传感器 ')]:
+            with self.subTest(term=term):
+                path.write_bytes(('header\r\n' + line).encode())
+                result = self.query(term)
+                self.assertEqual(len(result['items']), 1)
+                name, number, preview = result['items'][0]
+                self.assertEqual((name, number), (path.name, 2))
+                self.assertIn(term, preview.lower())
+                self.assertLessEqual(len(preview), 160)
+
+    def test_exact_name_in_subtree_precedes_nearby_names_already_seen(self):
+        for rel in ['sensor.c.bak', 'arch/old_sensor.c', 'drivers/media/Sensor.c',
+                    'vendor/芯片 A/sensor.c', 'vendor/芯片 A/test_sensor.c']:
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'sensor.c')
+        self.assertEqual([hit[0] for hit in self.query('sensor.c', False)['items']], [
+            'drivers/media/Sensor.c', 'vendor/芯片 A/sensor.c', 'sensor.c.bak',
+            'arch/old_sensor.c', 'vendor/芯片 A/test_sensor.c'])
+        self.assertEqual(self.query('sensor.c')['items'][0][0], 'sensor.c.bak')
+        self.assertEqual(self.query(r'芯片 A\sensor.c', False)['items'],
+                         [['vendor/芯片 A/sensor.c', 1, '']])
+
     def test_relative_paths_and_content_separators(self):
         for folder in ['drivers/media', 'vendor/media', 'drivers/out', 'drivers/media/camera']:
             path = self.root / folder
@@ -186,6 +237,21 @@ class Directory(unittest.TestCase):
         self.assertEqual(items[0][:2], ['test.c', 2])
         self.assertIn('needle', items[0][2])
         self.assertLessEqual(len(items[0][2]), 160)
+
+    def test_utf8_search_handles_short_read_inside_a_multibyte_hit(self):
+        import io
+        term = '相机 传感器'
+        path = self.root / '驱动 配置.dts'
+        data = b'//\r\n' + b'a' * (65535 - 4) + (term + term + '\r\n\r' + term).encode()
+        path.write_bytes(data)
+
+        class ShortRead(io.BytesIO):
+            def read(self, size):
+                return super().read(min(size, 65536))
+
+        with patch.object(host, 'open', return_value=ShortRead(data), create=True):
+            self.assertEqual(self.query(term)['items'], [
+                [path.name, 2, 'a' * 56 + term + term], [path.name, 4, term]])
 
     def test_search_unbuffered_short_read_and_append(self):
         import io

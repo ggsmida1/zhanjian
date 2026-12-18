@@ -605,6 +605,17 @@ textarea {
   padding: 5px;
   border-radius: 6px;
 }
+/* Always leave room for the current path, action row and a retry message. */
+form:has(#picker) #message {
+  max-height: 3.2em;
+  overflow: auto;
+}
+@media (max-height: 740px) {
+  dialog:has(#picker) { padding: 14px 18px; max-height: calc(100vh - 58px); }
+  form:has(#picker) { gap: 8px; margin-top: 10px; }
+  form:has(#folders) .aliasGroup { max-height: 34px; }
+  #folders { max-height: clamp(60px, 100vh - 370px, 34vh); margin: 7px 0; }
+}
 #folders svg,
 [aria-expanded="true"] > svg {
   color: var(--accent);

@@ -58,6 +58,49 @@ class Pages(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ls(limit=1, dirsOnly='false')
 
+    def test_picker_anchor_restores_parent_page_and_allows_paging_both_ways(self):
+        target = '板 卡 😀'
+        for name in ['a', 'b', 'c', target, '韩']:
+            (self.root / name).mkdir()
+        (self.root / target / 'hidden.c').touch()
+        query = dict(op='ls', root=str(self.root), dirsOnly=True, limit=2)
+        cache = {}
+        first = host.handle(query, cache)
+        # The picker changes root on descent, unlike a tree expansion.
+        child = host.handle(dict(query, root=str(self.root / target)), cache)
+        self.assertEqual(child['total'], 0)
+        parent = dict(query, revision=first['revision'])
+        with patch.object(host.os, 'scandir', wraps=host.os.scandir) as scan:
+            page = host.handle(dict(parent, anchor=target), cache)
+            self.assertEqual(page['offset'], 4)
+            self.assertEqual(page['items'], [[target, True], ['空', True]])
+            self.assertEqual(page['total'], 7)
+            self.assertEqual(host.handle(dict(parent, offset=2), cache)['items'],
+                             [['c', True], ['zDir', True]])
+            self.assertEqual(host.handle(dict(parent, offset=6), cache)['items'], [['韩', True]])
+            scan.assert_not_called()
+        # A new connection has no cached snapshot. Anchoring must still work.
+        self.assertEqual(host.handle(dict(parent, anchor=target), {}), page)
+        self.assertEqual(host.handle(dict(query, anchor=target)), page)
+
+    def test_picker_anchor_relocates_after_churn_and_rejects_missing_directory(self):
+        query = dict(op='ls', root=str(self.root), dirsOnly=True, limit=2, anchor='空')
+        first = host.handle(query, {})
+        self.assertEqual(first['offset'], 0)
+        original = dict(query, revision=first['revision'])
+        (self.root / 'new.c').touch()
+        self.assertEqual(host.handle(original, {}), first)
+        (self.root / 'before').mkdir()
+        with self.assertRaisesRegex(ValueError, '变化'):
+            host.handle(original, {})
+        shifted = host.handle(query, {})
+        self.assertEqual(shifted['offset'], 2)
+        self.assertEqual(shifted['items'], [['空', True]])
+        (self.root / '空').rename(self.root / 'renamed')
+        (self.root / '空').touch()
+        with self.assertRaisesRegex(ValueError, '找不到'):
+            host.handle(query, {})
+
     def test_paged_matches_legacy(self):
         full = self.ls()
         self.assertEqual(set(full), {'root', 'items'})

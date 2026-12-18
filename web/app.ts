@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.8") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.9") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -239,8 +239,22 @@ function home() {
       "<hr><p><kbd>Ctrl O</kbd>　打开工程　　 <kbd>Ctrl P</kbd>　搜索　　 <kbd>Ctrl B</kbd>　侧栏</p></article>",
   );
 }
+// Keep the same controls mounted while a background task starts or polls.
+function updateTaskBadge() {
+  const t = tasks.find(t => t.state === "失败" && !t.seen) || tasks[0];
+  const button = $("top").querySelector('[data-action="task"]');
+  button.hidden = !t;
+  if (!t) return;
+  const failed = t.state === "失败";
+  button.className = failed ? "bad" : "on";
+  button.dataset.value = t.id;
+  button.title = address(t);
+  button.setAttribute("aria-label", button.title);
+  const text = project(t) + " · " + t.state;
+  if (button.textContent !== text)
+    button.innerHTML = ICONS[failed ? "CircleAlert" : "Clock"] + '<span class="ellipsis">' + esc(text) + '</span>';
+}
 function head() {
-  const t = tasks.find((t) => t.state === "失败" && !t.seen) || tasks[0];
   html(
     "top",
     ICONS.Layers +
@@ -257,16 +271,7 @@ function head() {
           "</span>"
         : "") +
       fill +
-      (t
-        ? btn(
-            "task",
-            project(t) + " · " + t.state,
-            t.state === "失败" ? "CircleAlert" : "Clock",
-            t.state === "失败" ? "bad" : "on",
-            address(t),
-            t.id,
-          )
-        : "") +
+      btn("task") +
       btn("tasks", "", "ListFilter", "", "任务记录") +
       btn("search", "", "Search", "", "搜索 Ctrl+P · 上次结果 Ctrl+Shift+F · 下一条 F4 · 上一条 Shift+F4") +
       btn("theme", "", dark ? "Sun" : "Moon", "", "主题") +
@@ -278,6 +283,7 @@ function head() {
         "侧栏 Ctrl+B",
       ),
   );
+  updateTaskBadge();
   footer();
 }
 function footer() {
@@ -516,15 +522,17 @@ function openForm(remote) {
     "打开 SSH 工程",
     '<div id=aliases class=aliasGroup></div><div class=line><input id=host name=host required placeholder="SSH 别名或 user@host" aria-label="SSH 主机">' +
       btn("connectHost", "连接", "Server", "on") +
-      "</div><div id=picker></div><small>使用系统 OpenSSH 免交互登录。可选择已配置的别名，或手动输入 user@host。</small>",
+      "</div><div id=picker></div><small>使用系统 OpenSSH 免交互登录。↑ ↓ 选择目录，→ 进入，← 返回上级。</small>",
     "",
     null,
   );
-  const state = (picker = { seq: 0, host: "", current: null });
+  $("message").setAttribute("role", "status");
+  const state = (picker = { seq: 0, host: "", current: null, positions: new Map() });
   const reset = () => {
     state.seq++;
     state.loading = null;
     state.current = null;
+    state.positions.clear();
     html("picker", "");
     $("message").textContent = "";
   };
@@ -562,25 +570,65 @@ async function browseHost(path, mode = "browse", offset = 0) {
   if (state.loading === key) return;
   state.loading = key;
   const seq = ++state.seq;
-  if (host !== state.host) state.current = null;
+  if (host !== state.host || path === "~") {
+    state.current = null;
+    state.positions.clear();
+  }
   state.host = host;
   $("message").textContent = "";
   const current = state.current;
   const stale = () => state !== picker || state.seq !== seq || !dialog.open;
+  const folders = $("folders"), scroll = folders?.scrollTop, focus = document.activeElement;
+  const canFocus = () => document.activeElement === document.body ||
+    (document.activeElement === focus && focus.matches("[data-action=alias], [data-action=connectHost], #host"));
   const previous = mode !== "browse" ? Array.from($("picker").childNodes) : [];
+  const restore = () => {
+    $("picker").replaceChildren(...previous);
+    if (folders) folders.scrollTop = scroll;
+    if (document.activeElement === document.body && focus?.isConnected)
+      focus.focus({ preventScroll: true });
+  };
+  // Remember only the row within its parent, never the directory contents.
+  const child = current && folders?.querySelector(rowSelector("browseDir", path));
+  if (child) {
+    state.positions.delete(current.root);
+    state.positions.set(current.root, {
+      anchor: path.slice(path.lastIndexOf("/") + 1), revision: current.revision,
+      y: child.getBoundingClientRect().top - folders.getBoundingClientRect().top,
+    });
+    if (state.positions.size > 40) state.positions.delete(state.positions.keys().next().value);
+  }
+  const position = mode === "browse" && !child && state.positions.get(path);
   html("picker", cap((mode === "open" ? "正在打开 " : "正在读取 ") + host + " · " + path + " …"));
   try {
     const target = { host, root: path };
     if (mode === "open") {
       // A directory-only page is never a valid file tree, even on page one.
       if (await enter(target, stale)) dialog.close();
-      else if (!stale()) $("picker").replaceChildren(...previous);
+      else if (!stale()) restore();
       return;
     }
-    const data = await api(target, "ls", "", {
-      limit: directoryPage, dirsOnly: true,
-      ...(mode === "page" ? {offset, revision: current.revision} : {}),
+    const readPage = (options = {}) => api(target, "ls", "", {
+      limit: directoryPage, dirsOnly: true, ...options,
     });
+    let data, missing = false;
+    if (position) {
+      const {anchor, revision} = position;
+      try {
+        try {
+          data = await readPage({anchor, revision});
+        } catch (e) {
+          if (stale()) return;
+          if (!revision || !String(e).includes("目录已变化")) throw e;
+          data = await readPage({anchor});
+        }
+      } catch (e) {
+        if (stale()) return;
+        if (!String(e).includes("找不到指定目录项")) throw e;
+        missing = true;
+        data = await readPage();
+      }
+    } else data = await readPage(mode === "page" ? {offset, revision: current.revision} : {});
     if (stale()) return;
     state.current = data;
     const dirs = data.items.filter((x) => x[1]);
@@ -619,6 +667,12 @@ async function browseHost(path, mode = "browse", offset = 0) {
         btn("useFolder", "打开当前目录", "FolderOpen", "primary") +
         "</div>",
     );
+    const list = $("folders");
+    const row = position && list.querySelector(rowSelector("browseDir", join(data.root === "/" ? "" : data.root, position.anchor)));
+    if (position) state.positions.delete(path);
+    if (missing) notify("原子目录已移走或更名，已返回第一页。");
+    if (row) list.scrollTop = row.getBoundingClientRect().top - list.getBoundingClientRect().top - position.y;
+    folderKeys(list, row || list.querySelector("button"), parent, canFocus());
     $("jumpPath").onkeydown = (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -633,7 +687,7 @@ async function browseHost(path, mode = "browse", offset = 0) {
     };
   } catch (e) {
     if (stale()) return;
-    if (previous.length) $("picker").replaceChildren(...previous);
+    if (previous.length) restore();
     else html(
       "picker",
       "<div class=line>" +
@@ -650,6 +704,7 @@ async function browseHost(path, mode = "browse", offset = 0) {
           : "") +
         "</div>",
     );
+    if (!previous.length && canFocus()) $("picker").querySelector("button")?.focus();
     notify(
       String(e).includes("Permission denied") && !String(e).includes("Errno 13")
         ? "SSH 登录失败，请选正确的主机别名并检查免交互登录。"
@@ -657,6 +712,37 @@ async function browseHost(path, mode = "browse", offset = 0) {
     );
   } finally {
     if (state.seq === seq) state.loading = null;
+  }
+}
+// One Tab stop for the page. Browsing a row never opens the project itself.
+function folderKeys(list, initial, parent, moveFocus) {
+  const rows = list.querySelectorAll("button");
+  for (const row of rows) row.tabIndex = row === initial ? 0 : -1;
+  let selected = initial;
+  list.onfocusin = ({target}) => {
+    if (target === selected || !target.matches("button")) return;
+    if (selected) selected.tabIndex = -1;
+    selected = target;
+    selected.tabIndex = 0;
+  };
+  list.onkeydown = (e) => {
+    if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const row = e.target;
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (!e.repeat) browseHost(e.key === "ArrowLeft" ? parent : row.dataset.value);
+      return;
+    }
+    const next = { ArrowDown: row.nextElementSibling, ArrowUp: row.previousElementSibling,
+      Home: rows[0], End: rows[rows.length - 1] };
+    if (!Object.hasOwn(next, e.key)) return;
+    e.preventDefault();
+    next[e.key]?.focus();
+  };
+  if (moveFocus) {
+    const target = initial || $("jumpPath");
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: "nearest"});
   }
 }
 function projects() {
@@ -1713,6 +1799,7 @@ function build() {
       if (x.tabs.some((f) => f.busy)) throw Error("文件正在保存，请稍后编译");
       if (x.tabs.some((f) => f.dirty))
         throw Error("当前工程有未保存文件，请先保存");
+      const origin = dialog.querySelector("form");
       const id = await api(x, "start", "", { command: d.command });
       let t = {
         host: x.host,
@@ -1728,8 +1815,12 @@ function build() {
       };
       tasks.unshift(t);
       persist();
-      active = t;
-      tool("build");
+      // A dismissed launch still belongs in task history, without switching panels.
+      if (dialog.open && origin.isConnected && w === x) {
+        active = t;
+        tool("build");
+      }
+      updateTaskBadge();
       poll(t);
     },
   );
@@ -1737,7 +1828,7 @@ function build() {
 function append(t, text, flush = false) {
   const trimmed = t.trimmed;
   bufferLog(t, text, flush);
-  if (!trimmed && t.trimmed && logTarget === t) bar();
+  if (!trimmed && t.trimmed && logTarget === t) updateLogBar();
   if (logTarget === t && follow && !t.frame)
     t.frame = requestAnimationFrame(() => {
       t.frame = 0;
@@ -1777,8 +1868,8 @@ async function poll(t) {
   }
   t.busy = false;
   persist();
-  head();
-  if (mode === "build" && active === t) bar();
+  updateTaskBadge();
+  if (mode === "build" && active === t) updateLogBar();
   if (!t.finished && delay) t.timer = setTimeout(() => poll(t), delay);
 }
 async function jump(line) {
@@ -1889,56 +1980,18 @@ function bar() {
         (shell ? btn("endShell", "", "Unplug", "", "结束当前会话") : "")
       : mode === "serial"
         ? serial
-          ? "<strong>" +
-            esc(
-              serial.port +
-                " · " +
-                serial.name +
-                "　" +
-                serial.baud +
-                (serial.closed ? "　已断开" : ""),
-            ) +
-            "</strong>" +
-            btn("unplug", "断开", "Unplug")
+          ? '<strong id="logState"></strong>' + btn("unplug", "断开", "Unplug")
           : btn("ports", "连接设备", "Usb")
         : active
-          ? '<span class=ellipsis title="' +
-            esc(active.error || address(active)) +
-            '">' +
-            esc(
-              project(active) +
-                " · " +
-                active.time +
-                " · " +
-                active.state +
-                (active.code != null ? " (" + active.code + ")" : ""),
-            ) +
-            "</span>" +
-            (active.first ? btn("first", "首错", "ArrowUpRight", "bad") : "") +
-            btn("build", "", "Plus", "", "新任务")
+          ? '<span id="logState" class="ellipsis"></span>' +
+            btn("first", "首错", "ArrowUpRight", "bad") +
+            btn("build", "", "Plus", "", "新任务") + btn("poll", "重连", "RefreshCw", "bad")
           : "";
-  if (mode === "build" && active?.error)
-    b += btn("poll", "重连", "RefreshCw", "bad", active.error);
-  if (mode !== "shell" && logTarget) {
-    let t = logTarget;
-    b +=
-      (t.trimmed ? '<small role="status" class="bad">日志已截断</small>' : "") +
-      fill +
-      '<input aria-label="过滤日志" id=filter placeholder="筛选日志" value="' +
-      esc(filter) +
-      '">' +
-      btn(
-        "pause",
-        "",
-        follow ? "Pause" : "Play",
-        "",
-        follow ? "暂停跟随" : "恢复跟随",
-      ) +
-      btn("export", "", "Download", "", t.trimmed ? "仅导出保留的日志" : "另存当前缓冲区");
+  if (logTarget) {
+    b += '<small id="logTrim" role="status" class="bad">日志已截断</small>' + fill +
+      '<input aria-label="过滤日志" id=filter placeholder="筛选日志" value="' + esc(filter) + '">' +
+      btn("pause") + btn("export", "", "Download");
   } else b += fill;
-  let old = $("filter"),
-    pos = old?.selectionStart,
-    focused = old && document.activeElement === old;
   html(
     "bar",
     b +
@@ -1946,10 +1999,39 @@ function bar() {
       btn("hide", "", "X", "", "隐藏面板"),
   );
   if (mode === "shell") revealSession();
-  if (focused && $("filter")) {
-    $("filter").focus();
-    $("filter").setSelectionRange(pos, pos);
+  else if (logTarget) updateLogBar();
+}
+// Polling and disconnects must keep the actual filter and buttons alive, even
+// while a modal temporarily owns focus. This also preserves IME and selection.
+function updateLogBar() {
+  const t = logTarget;
+  if (!t) return;
+  const button = action => $("bar").querySelector('[data-action="' + action + '"]');
+  const label = (el, title) => {
+    el.title = title;
+    el.setAttribute("aria-label", title);
+  };
+  const state = $("logState");
+  if (t.serial) {
+    state.textContent = t.port + " · " + t.name + "　" + t.baud + (t.closed ? "　已断开" : "");
+  } else {
+    state.title = t.error || address(t);
+    state.textContent = project(t) + " · " + t.time + " · " + t.state + (t.code != null ? " (" + t.code + ")" : "");
+    button("first").hidden = !t.first;
+    const retry = button("poll");
+    if (!t.error && document.activeElement === retry) $("filter").focus();
+    retry.hidden = !t.error;
+    if (t.error) label(retry, t.error);
   }
+  hide("logTrim", !t.trimmed);
+  label(button("export"), t.trimmed ? "仅导出保留的日志" : "另存当前缓冲区");
+  const pause = button("pause"), title = follow ? "暂停跟随" : "恢复跟随";
+  if (pause.title !== title) {
+    label(pause, title);
+    pause.innerHTML = ICONS[follow ? "Pause" : "Play"];
+  }
+  if ($("bar").contains(document.activeElement))
+    document.activeElement.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 function relog() {
   const t = logTarget;
@@ -1994,7 +2076,7 @@ $("log").addEventListener("scroll", draw);
 $("log").addEventListener("wheel", (e) => {
   if (e.deltaY < 0 && follow) {
     follow = false;
-    bar();
+    updateLogBar();
   }
 });
 document.addEventListener("input", (e) => {
@@ -2154,8 +2236,8 @@ async function ports() {
           append(s, dec.decode(), true);
           s.closed = true;
           if (serial === s) {
-            notify("串口已断开，历史数据仍可导出");
-            bar();
+            notify("串口已断开，历史数据仍可导出", true);
+            if (logTarget === s) updateLogBar();
           }
           return;
         }
@@ -2435,7 +2517,7 @@ async function action(a, v = "") {
   if (a === "pause") {
     follow = !follow;
     if (follow) relog();
-    bar();
+    updateLogBar();
     return;
   }
   if (a === "export") {
@@ -2697,10 +2779,12 @@ window.requestExit = async () => {
   const dirty = [...workspaces.values()].flatMap((x) =>
     x.tabs.filter((f) => f.dirty).map((f) => address(x) + " / " + f.path),
   );
-  if (!dirty.length && !connected && !serial) return invoke("quit");
+  const liveShell = sessions.some(s => !s.closed);
+  if (!dirty.length && !connected && !serial && !liveShell) return invoke("quit");
   form(
     "退出工作台？",
     dirty.map((t) => cap("未保存 · " + t)).join("") +
+      (sessions.some(s => !s.closed && s.status === "连接中") ? cap("终端正在连接，尚未发送的输入会丢失。") : "") +
       "<p>退出会丢弃未保存的修改，关闭终端和串口。独立构建会尝试继续运行。</p>",
     "确认退出",
     () => invoke("quit"),

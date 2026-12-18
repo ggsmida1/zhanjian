@@ -73,7 +73,7 @@ function installMock() {
     }
     switch (q.op) {
       case "aliases":
-        return ["lab-a", "lab-b"];
+        return mock.aliases || ["lab-a", "lab-b"];
       case "ls":
         if (mock.paged && q.host && q.path === "board") {
           const revision = mock.paged;
@@ -94,10 +94,14 @@ function installMock() {
         }
         if (mock.folderRev && q.host === "lab-a" && ["~", "/home"].includes(q.root)) {
           const revision = mock.folderRev;
+          if (q.offset && (!q.revision || q.anchor != null)) throw Error("无效的目录分页参数");
           if (q.revision && q.revision !== revision) throw Error("目录已变化，请刷新后重试");
-          const entries = Array.from({length:503}, (_, i) => [revision + i, true]);
+          const entries = Array.from({length:503}, (_, i) => [(mock.folderPrefix || revision) + i, true]);
+          if (mock.prepend) entries.unshift(...Array.from({length:mock.prepend}, (_, i) => ["added" + i, true]));
           if (!q.dirsOnly) entries.push(["hidden.c", false]);
-          const offset = q.offset ?? 0;
+          const index = q.anchor == null ? 0 : entries.findIndex(([name]) => name === q.anchor);
+          if (index < 0) throw Error("找不到指定目录项，请刷新后重试");
+          const offset = q.offset || Math.floor(index / q.limit) * q.limit;
           return {root:"/home", items:entries.slice(offset, offset+(q.limit ?? entries.length)),
             total:entries.length, offset, revision};
         }
@@ -129,6 +133,10 @@ function installMock() {
             ],
           };
         return { root: q.root, items: [["driver.c", false]] };
+      case "start": return "test-task";
+      case "poll":
+        if (mock.pollOffline) throw Error("offline");
+        return { offset: 3, chunk: btoa("ok\n"), code: 0 };
       case "read":
         if (mock.deleted === q.path) throw Error("文件不存在");
         return {
@@ -697,6 +705,84 @@ async function largePicker(t) {
     .map(q => [q.root, q.limit, !!q.dirsOnly, q.offset ?? 0, q.revision ?? ""]));
   return ui;
 }
+for (const [width, height] of [[860, 560], [1320, 850]]) {
+  for (const fail of [false, true]) {
+    test("picker restores the visible keyboard row after " + (fail ? "failed entry " : "going up ") + width, async t => {
+      const {p, get, click, hold, waiting, release, requests} = await largePicker(t);
+      await p.setViewportSize({width, height});
+      await click("folderPage", "250");
+      const path = "/home/board437", child = get("browseDir", path);
+      await child.evaluate(el => el.scrollIntoView({block: "center"}));
+      assert.ok(await p.locator("#folders").evaluate(el => el.scrollTop > 0));
+      if (fail) await p.evaluate(path => mock.failPath = path, path);
+      await hold("child", {op: "ls", root: path, dirsOnly: true});
+      await child.press("Enter");
+      await waiting("child");
+      await release("child");
+      if (fail) assert.match(await p.innerText("#message"), /模拟目录失败/);
+      else assert.equal(await p.inputValue("#jumpPath"), path);
+      await get("browseDir", "/home").press("Enter");
+      await p.locator("#folders button").first().waitFor();
+      assert.equal(await p.inputValue("#jumpPath"), "/home");
+      assert.equal(await p.innerText("#message"), "");
+      assert.equal(await p.evaluate(() => document.activeElement.dataset.value), path);
+      assert.ok(await child.evaluate(el => {
+        const row = el.getBoundingClientRect(), list = el.closest("#folders").getBoundingClientRect();
+        const dialog = el.closest("dialog").getBoundingClientRect();
+        return row.top >= Math.max(list.top, dialog.top) && row.bottom <= Math.min(list.bottom, dialog.bottom);
+      }));
+      await p.keyboard.press("Enter");
+      assert.equal(await p.inputValue("#jumpPath"), path);
+      assert.ok((await requests()).every(q => q[2]));
+      await click("useFolder");
+      await get("file", "a.c").waitFor();
+      assert.deepEqual((await requests()).filter(q => !q[2]), [[path, 250, false, 0, ""]]);
+    });
+  }
+  test("picker late page cannot replace a newer selection on the same host " + width, async t => {
+    const {p, click, hold, waiting, release, requests} = await largePicker(t);
+    await p.setViewportSize({width, height});
+    await hold("page", {op: "ls", offset: 250});
+    await click("folderPage", "250");
+    await waiting("page");
+    await click("alias", "lab-a");
+    await click("browseDir", "/home/board2");
+    await p.locator("#jumpPath").focus();
+    await release("page");
+    assert.equal(await p.inputValue("#jumpPath"), "/home/board2");
+    assert.equal(await p.evaluate(() => document.activeElement.id), "jumpPath");
+    assert.ok((await requests()).every(q => q[2]));
+    await click("useFolder");
+    assert.deepEqual((await requests()).filter(q => !q[2]), [["/home/board2", 250, false, 0, ""]]);
+  });
+}
+
+for (const [width,height] of [[860,560],[1320,850]]) {
+  for(const [action, value] of [['folderPage','500'],['useFolder'],['refreshFolders']]) {
+    test('picker recover position after '+action+' failure at '+width, async t=>{
+      const {p,click,get,hold,waiting,release,requests}=await largePicker(t);
+      await p.setViewportSize({width,height}); await click('folderPage','250');
+      await get('browseDir','/home/board437').evaluate(el=>el.scrollIntoView({block:'center'}));
+      const scrollTop=await p.locator('#folders').evaluate(el=>el.scrollTop);
+      await p.evaluate(()=>mock.failPath='/home'); await hold('slow',{op:'ls',root:'/home'});
+      await get(action,value).press('Enter'); await waiting('slow'); await release('slow');
+      assert.match(await p.innerText('#message'),/模拟目录失败/);
+      assert.equal(await p.inputValue('#jumpPath'),'/home');
+      assert.equal(await p.locator('#folders').evaluate(el=>el.scrollTop),scrollTop);
+      assert.ok(await get(action,value).evaluate(el=>el===document.activeElement));
+      assert.equal((await requests()).filter(q=>!q[2]).length,action==='useFolder'?1:0);
+    });
+  }
+  test('picker failure does not steal focus moved to host at '+width, async t=>{
+    const {p,click,get,hold,waiting,release,requests}=await largePicker(t);
+    await p.setViewportSize({width,height}); await click('folderPage','250');
+    await p.evaluate(()=>mock.failPath='/home'); await hold('slow',{op:'ls',root:'/home'});
+    await click('folderPage','500'); await waiting('slow'); await p.locator('#host').focus(); await release('slow');
+    assert.equal(await p.evaluate(()=>document.activeElement.id),'host');
+    assert.ok((await requests()).every(q=>q[2]));
+  });
+}
+
 test("picker pages directories on demand and opens a fresh tree with files", async t => {
   const {p, get, click, requests} = await largePicker(t);
   assert.deepEqual(await requests(), [["~",250,true,0,""]]);
@@ -1376,6 +1462,103 @@ async function startSerial(ui) {
   await p.locator("dialog button[type=submit]").click();
   await waiting("connect");
 }
+
+test('background serial disconnect keeps the terminal tab focused across cancelled exit', async t => {
+  const ui = await app(t), {p, click, release, get} = ui;
+  await startSerial(ui); await release('connect');
+  await click('shell'); await release('connect');
+  await click('newShell'); await release('connect');
+  await get('session','0').focus();
+  await p.evaluate(() => window.requestExit());
+  assert.match(await p.innerText('dialog'), /退出工作台/);
+  await p.evaluate(() => mock.channels[0].onmessage(''));
+  await p.keyboard.press('Escape');
+  assert.ok(await get('session','0').evaluate(el => el === document.activeElement));
+  await p.keyboard.press('Enter'); await p.keyboard.type('x');
+  assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.connections[1].id),'x']]);
+  await click('serial');
+  assert.match(await p.innerText('#bar'), /已断开/);
+});
+
+test('serial disconnect leaves an unrelated exit dialog intact', async t => {
+  const ui = await app(t), {p, release} = ui;
+  await startSerial(ui); await release('connect');
+  await p.evaluate(() => window.requestExit());
+  await p.evaluate(() => mock.channels[0].onmessage(''));
+  assert.equal(await p.innerText('dialog #message'), '');
+  await p.keyboard.press('Escape');
+  assert.match(await p.innerText('#bar'), /已断开/);
+  assert.equal(await p.evaluate(() => !!mock.quit), false);
+});
+
+async function pendingTask(ui, delay = 'poll') {
+  const {p, click, hold, waiting} = ui;
+  await hold(delay,{op:delay});
+  await click('build');
+  await p.fill('dialog [name=command]', 'fixture');
+  await p.locator('dialog [type=submit]').click();
+  await waiting(delay);
+}
+
+for (const source of ['serial','build']) {
+  test(source + ' status update preserves log filter selection and node', async t => {
+    const ui = await app(t), {p, open, release} = ui;
+    await p.setViewportSize({width:860,height:560});
+    if (source === 'serial') { await startSerial(ui); await release('connect'); }
+    else { await open(); await pendingTask(ui); }
+    await p.fill('#filter','abcdef');
+    await p.evaluate(() => {
+      mock.field = document.activeElement;
+      mock.field.setSelectionRange(1,5,'backward');
+    });
+    if (source === 'serial') await p.evaluate(() => mock.channels[0].onmessage(''));
+    else await release('poll');
+    await p.keyboard.type('x');
+    assert.equal(await p.inputValue('#filter'),'axf');
+    assert.ok(await p.evaluate(() => mock.field === document.activeElement));
+  });
+}
+
+test('build status keeps the pause control ready for Enter', async t => {
+  const ui = await app(t), {p, open, get, release} = ui;
+  await open(); await pendingTask(ui);
+  await get('pause').focus(); await release('poll');
+  await p.keyboard.press('Enter');
+  assert.match(await get('pause').getAttribute('title'), /恢复/);
+  assert.ok(await get('pause').evaluate(el => el === document.activeElement));
+});
+
+for (const moved of [false, true]) {
+  test('build reconnect keeps keyboard focus ' + (moved ? 'on the new target' : 'near the removed control'), async t => {
+    const ui = await app(t), {p, open, get, hold, waiting, release} = ui;
+    await open(); await pendingTask(ui);
+    await p.evaluate(() => mock.pollOffline = true);
+    await release('poll');
+    await get('poll').focus(); await p.keyboard.press('Enter');
+    assert.ok(await get('poll').evaluate(el => el === document.activeElement));
+    await p.evaluate(() => mock.pollOffline = false);
+    await hold('retry', {op:'poll'}); await p.keyboard.press('Enter'); await waiting('retry');
+    if (moved) await get('pause').focus();
+    await release('retry');
+    assert.equal(await get('poll').count(),0);
+    const target = moved ? get('pause') : p.locator('#filter');
+    assert.ok(await target.evaluate(el => el === document.activeElement));
+  });
+}
+
+test('late build startup leaves the current project terminal active', async t => {
+  const ui = await app(t), {p, click, open, release} = ui;
+  await open(); await pendingTask(ui,'start');
+  await p.keyboard.press('Escape'); await open('/boardB');
+  await click('shell'); await release('connect'); await p.keyboard.type('x');
+  await release('start'); await p.keyboard.type('y');
+  const id = await p.evaluate(()=>mock.connections[0].id);
+  assert.deepEqual(await p.evaluate(()=>mock.keys),[[id,'x'],[id,'y']]);
+  assert.ok(await p.isVisible('#terms'));
+  await click('task','test-task');
+  assert.match(await p.innerText('#bar'),/boardA.*成功/);
+  assert.match(await p.innerText('#log'),/ok/);
+});
 
 test("serial draft keeps Chinese text and line ending across zoom, hide and terminal selection", async t => {
   const ui = await app(t), { p, click, release } = ui;
@@ -3289,3 +3472,109 @@ test('modified shortcut chords cannot silently save a draft', async t => {
   await p.keyboard.press('Control+s');
   assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'save').length), 1);
 });
+
+test('pending terminal startup requires an exit choice before dropping input', async t => {
+  const {p, open, click, waiting, release} = await app(t);
+  await open(); await click('shell'); await waiting('connect');
+  await p.keyboard.type('x'); await p.evaluate(()=>window.requestExit());
+  assert.equal(await p.evaluate(()=>!!mock.quit), false);
+  await p.keyboard.press('Escape'); await release('connect'); await p.keyboard.type('y');
+  const id = await p.evaluate(()=>mock.connections[0].id);
+  assert.deepEqual(await p.evaluate(()=>mock.keys),[[id,'x'],[id,'y']]);
+});
+
+
+test('project button retains keyboard focus while polling a task', async t => {
+  const ui = await app(t), {get, open, release} = ui;
+  await open(); await pendingTask(ui);
+  assert.match(await get('task').innerText(), /启动中/);
+  await get('projects').focus(); await release('poll');
+  assert.ok(await get('projects').evaluate(el => el === document.activeElement));
+  assert.match(await get('task').innerText(), /成功/);
+});
+
+for (const change of ['reordered', 'removed', 'focus', 'switched', 'failure']) {
+  test('picker revalidates parent item on return after ' + change, async t => {
+    const {p, click, get, hold, waiting, release, requests} = await largePicker(t);
+    await click('folderPage', '250');
+    const path = '/home/board437';
+    await click('browseDir', path);
+    if (change === 'removed') await p.evaluate(() => mock.folderRev = 'new');
+    if (change === 'reordered' || change === 'switched')
+      await p.evaluate(() => Object.assign(mock, {folderPrefix:'board', folderRev:'rev2', prepend:100}));
+    if (change === 'failure') await p.evaluate(() => mock.failPath = '/home');
+    await hold('up', {op:'ls', root:'/home'});
+    await click('browseDir','/home'); await waiting('up');
+    if (change === 'focus') await p.locator('#host').focus();
+    if (change === 'switched') await click('alias', 'lab-b');
+    await release('up');
+    const parentCalls = await p.evaluate(() => mock.calls.filter(q => q.root === '/home' && q.op === 'ls').slice(1)
+      .map(q => [q.anchor ?? null, q.revision ?? null, q.offset ?? null]));
+    const expected = [['board437', 'board', null]];
+    if (['reordered','removed'].includes(change)) expected.push(['board437', null, null]);
+    if (change === 'removed') expected.push([null,null,null]);
+    assert.deepEqual(parentCalls, expected);
+    if (change === 'switched') {
+      assert.equal(await p.inputValue('#jumpPath'), '/second');
+      await click('alias','lab-a');
+      assert.equal(await p.locator('#folders button').first().innerText(),'added0');
+    } else if (change === 'failure') {
+      assert.match(await p.innerText('#message'), /模拟目录失败/);
+      await click('browseDir','/home');
+      assert.ok(await get('browseDir', path).evaluate(el => el === document.activeElement));
+    } else if (change === 'removed') {
+      assert.ok(await get('browseDir','/home/new0').isVisible());
+      assert.match(await p.innerText('#message'), /第一页/);
+    } else if (change === 'focus') {
+      assert.ok(await p.locator('#host').evaluate(el => el === document.activeElement));
+    } else {
+      assert.match(await p.innerText('#picker'), /501.*603/);
+      assert.ok(await get('browseDir', path).evaluate(el => el === document.activeElement));
+    }
+    assert.ok((await requests()).every(q => q[2]));
+  });
+}
+
+for (const [width, height] of [[860, 560], [1320, 850]]) {
+  test('picker keyboard route with many aliases at ' + width, async t => {
+    const {p, click, get, hold, waiting, release} = await app(t);
+    await p.setViewportSize({width, height});
+    await p.evaluate(() => Object.assign(mock, {folderRev:'board',
+      aliases:['lab-a', ...Array.from({length:99}, (_, i) => 'android-builder-' + i)]}));
+    await click('remote');
+    await get('alias','lab-a').press('Enter');
+    const check = async name => {
+      assert.equal(await p.evaluate(() => document.activeElement.dataset.value), '/home/board'+name);
+      assert.ok(await p.evaluate(() => {
+        const rect = selector => document.querySelector(selector).getBoundingClientRect();
+        const row = document.activeElement.getBoundingClientRect(), list = rect('#folders');
+        return row.top >= Math.max(list.top,rect('dialog').top) && row.bottom <= list.bottom &&
+          rect('[data-action=useFolder]').bottom <= rect('dialog').bottom;
+      }));
+    };
+    await check(0);
+    for (const [key, index] of [['ArrowDown',1],['End',249],['ArrowUp',248],['Home',0]]) {
+      await p.keyboard.press(key); await check(index);
+    }
+    await p.keyboard.press('Tab');
+    assert.ok(await get('folderPage','250').evaluate(el => el === document.activeElement));
+    await p.keyboard.press('Enter'); await check(250);
+    await p.keyboard.press('ArrowRight');
+    assert.equal(await p.inputValue('#jumpPath'), '/home/board250');
+    await p.keyboard.press('ArrowLeft'); await check(250);
+    await p.evaluate(() => mock.failPath = '/home');
+    await hold('open',{op:'ls',root:'/home'});
+    await get('useFolder').press('Enter'); await waiting('open');
+    await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await release('open');
+    assert.match(await p.innerText('#message'), /模拟目录失败/);
+    assert.ok(await p.evaluate(() => {
+      const dialog = document.querySelector('dialog').getBoundingClientRect();
+      return document.activeElement.dataset.action === 'useFolder' &&
+        [document.activeElement,document.querySelector('#message')].every(el => {
+          const r = el.getBoundingClientRect(); return r.top >= dialog.top && r.bottom <= dialog.bottom;
+        });
+    }));
+    assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'ls' && !q.dirsOnly).length),1);
+  });
+}
