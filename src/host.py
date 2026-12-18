@@ -97,6 +97,44 @@ def readonly(p, meta):
             or (hasattr(os, 'geteuid') and meta.st_uid != os.geteuid()))
 
 
+def read_reply(p, meta):
+    data = read(p)
+    return dict(text=data.decode('utf8'), hash=file_version(data, meta), link=p.is_symlink(),
+                readonly=readonly(p, meta))
+
+
+def exact_read(root, name, scope):
+    if not isinstance(name, str) or not isinstance(scope, str) or (scope and not name.startswith(scope + '/')):
+        raise ValueError('路径不在当前搜索范围内')
+    parts = name.split('/')
+    for i, part in enumerate(parts):
+        if part in ('', '.', '..') or '\\' in part or '\x00' in part or re.match('[a-zA-Z]:', part):
+            raise ValueError('请输入工程相对文件路径')
+        if os.name == 'nt':
+            device = part.partition('.')[0].rstrip(' ').upper()
+            if (part.rstrip(' .') != part or re.search(r'[<>:"|?*\x00-\x1f]', part) or
+                    re.fullmatch(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]', device)):
+                raise ValueError('Windows 路径无效')
+        if os.path.normcase(part) in (METADATA if i == len(parts) - 1 else SKIP):
+            raise ValueError('路径属于搜索忽略项')
+    # Inspect each parent without following links before touching its child.
+    p = root
+    for i, part in enumerate(parts):
+        p = p / part
+        meta = p.lstat()
+        if stat.S_ISLNK(meta.st_mode) or (os.name == 'nt' and
+                meta.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError('直接打开不支持链接')
+        if i < len(parts) - 1 and not stat.S_ISDIR(meta.st_mode):
+            raise ValueError('路径中包含非目录项')
+    if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+        raise ValueError('仅支持非链接普通文件')
+    # Windows Path equality ignores case. Compare the actual spelling instead.
+    if str(p.resolve(strict=True)) != str(p):
+        raise ValueError('请核对路径大小写')
+    return read_reply(p, meta)
+
+
 def save(p, q):
     meta = p.lstat()
     data = q['text'].encode()
@@ -247,6 +285,7 @@ def search(root, q, cancelled=None):
     # A cleaned './name' gets the same filtering and ranking as 'name'.
     by_path = not content and '/' in term
     original_term = term
+    typed_name = term.rsplit('/', 1)[-1] if by_path else term
     term = term.lower()
     result = []
     skipped = 0
@@ -283,9 +322,12 @@ def search(root, q, cancelled=None):
 
     def file_order(entry):
         name = entry.name.lower()
-        if by_path:
-            return (path_order(prefix + entry.name), name, entry.name)
-        return (not content and name != term, name, entry.name)
+        if content:
+            return (name, entry.name)
+        rank = path_order(prefix + entry.name) if by_path else name != term
+        # Within one directory startup.S and startup.s can be different files,
+        # even when the pasted parent directory uses a different spelling.
+        return (rank, name, entry.name != typed_name, entry.name)
 
     def collect_names():
         # Files have passed the entry checks. No further I/O is needed, even
@@ -671,14 +713,20 @@ def handle(q, cache=None, cancelled=None):
     root = root.resolve()
     if op == 'terminalDir':
         return terminal_dir(root, q.get('path', ''))
+    if op == 'read' and q.get('exactPath') is True:
+        try:
+            return exact_read(root, q.get('path'), q.get('scope', ''))
+        except UnicodeDecodeError as exc:
+            raise ValueError('仅支持 UTF-8 文本，可按回车搜索') from exc
+        except (OSError, RuntimeError) as exc:
+            raise ValueError('文件不存在或无法访问，可按回车搜索') from exc
+        except ValueError as exc:
+            raise ValueError(f'{exc}，可按回车搜索') from exc
     p = child(root, q.get('path', ''))
     if op == 'ls':
         return directory(root, p, q, cache)
     if op == 'read':
-        meta = p.lstat()
-        data = read(p)
-        return dict(text=data.decode('utf8'), hash=file_version(data, meta), link=p.is_symlink(),
-                    readonly=readonly(p, meta))
+        return read_reply(p, p.lstat())
     if op == 'save':
         return save(p,q)
     if op == 'repos':

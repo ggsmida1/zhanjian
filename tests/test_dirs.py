@@ -16,6 +16,89 @@ class Directory(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def exact(self, path, scope=''):
+        return host.handle(dict(op='read', root=str(self.root), path=path, scope=scope, exactPath=True))
+
+    def test_exact_read_no_enumeration_and_unchanged_stream_reply(self):
+        name = '板 卡/Drivers/Startup.S'
+        target = self.root / name
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'\xef\xbb\xbfstart\r\n')
+        normal = dict(op='read', root=str(self.root), path=name)
+        expected = host.handle(normal)
+        with patch.object(os, 'scandir', side_effect=AssertionError('scanned siblings')), \
+                patch.object(os, 'listdir', side_effect=AssertionError('listed siblings')), \
+                patch.object(host, 'search', side_effect=AssertionError('started a search')):
+            for scope in ['', '板 卡', '板 卡/Drivers']:
+                self.assertEqual(self.exact(name, scope), expected)
+        scoped = dict(normal, exactPath=True, scope='板 卡')
+        data = b''.join((json.dumps(q) + '\n').encode() for q in
+                        [scoped, dict(scoped, scope='板'), normal, scoped])
+        proc = subprocess.run([sys.executable, '-I', '-S', host.__file__, 'stream'], input=data,
+                              capture_output=True, timeout=5, check=True)
+        lines = proc.stdout.splitlines()
+        self.assertTrue(all(line.startswith(b'WB:') for line in lines))
+        first, invalid, ordinary, last = [json.loads(line[3:]) for line in lines]
+        self.assertIn('回车搜索', invalid['error'])
+        self.assertEqual([first, ordinary, last], [{'data': expected}] * 3)
+
+    def test_exact_read_checks_path_and_scope_before_descent(self):
+        bad = ['', '.', '..', '/src/test.c', 'x//y', 'x/', 'x/./y', 'x/../y', 'D:/tmp',
+               'x/C:tmp', 'x\\y', 'x\x00y', '.git', 'x/.repo', None, False, []]
+        bad += ['src/' + part + '/a.c' for part in host.SKIP]
+        if os.name == 'nt':
+            bad += ['a:stream', 'x/foo.c:stream', 'NUL', 'aux.h', 'cOnIn$.log', 'COM¹.c',
+                    'src/LPT3/a.c', 'foo ./a', 'x/abc ', 'x/.GIT/test', 'x/OUT/test']
+        with patch.object(Path, 'lstat', side_effect=AssertionError('invalid lookup')), \
+                patch.object(host, 'child', side_effect=AssertionError('resolved before checks')):
+            for name in bad:
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, '回车搜索'):
+                    self.exact(name)
+            for scope in ['src/a.c', 'src/', 'sr', 'Src', '../src', 'other', None, False, []]:
+                with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, '回车搜索'):
+                    self.exact('src/a.c', scope)
+
+    def test_exact_read_only_boolean_true_and_real_spelling(self):
+        folder = self.root / 'Board'
+        folder.mkdir()
+        (folder / 'Makefile').write_bytes(b'valid')
+        for value in [False, 'true', 1, None]:
+            query = dict(op='read', root=str(self.root), path='Board/./Makefile',
+                         scope='unrelated', exactPath=value)
+            self.assertEqual(host.handle(query)['text'], 'valid')
+        with patch.object(host, 'read', side_effect=AssertionError('read invalid file')):
+            for path in ['Board', 'Board/Makefile/x', 'Board/missing', 'board/Makefile', 'Board/makefile']:
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, '回车搜索'):
+                    self.exact(path)
+
+    def test_exact_read_rejects_links_and_preserves_read_limits(self):
+        folder = self.root / 'drivers'
+        folder.mkdir()
+        file = folder / 'a.c'
+        file.write_bytes(b'a')
+        link = self.root / 'alias'
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(folder), str(link))
+        else:
+            link.symlink_to(folder, target_is_directory=True)
+            (self.root / 'link.c').symlink_to(file)
+            os.mkfifo(self.root / 'fifo')
+        other = self.root / 'hard.c'
+        os.link(file, other)
+        bad = ['alias/a.c', 'hard.c'] + ([] if os.name == 'nt' else ['link.c', 'fifo'])
+        with patch.object(host, 'read', side_effect=AssertionError('followed link')):
+            for path in bad:
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, '回车搜索'):
+                    self.exact(path)
+        other.unlink()
+        file.write_bytes(b'x' * host.LIMIT)
+        self.assertEqual(len(self.exact('drivers/a.c')['text']), host.LIMIT)
+        for data, why in [(b'b\x00', '二进制'), (b'\xff', 'UTF-8'), (b'x' * (host.LIMIT + 1), '4 MiB')]:
+            file.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, why + '.*回车搜索'):
+                self.exact('drivers/a.c')
+
     def test_terminal_cwd_read_only_and_literal(self):
         path = "驱动 目录/board's $(demo); &"
         folder = self.root / path
@@ -200,6 +283,26 @@ class Directory(unittest.TestCase):
                     self.assertEqual([r[0] for r in reply['items'][:2]],
                                      [prefix + 'sensor.c', prefix + 'Sensor.c'])
                     self.assertEqual([c.args[0] for c in scans.call_args_list[1:]], [wanted, other])
+
+    def test_same_directory_prefers_pasted_filename_case_when_parent_case_differs(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        # Linux can have both assembly sources in the same directory.
+        (self.root / 'board').mkdir()
+        names = ['startup.S', 'startup.s'] + [f'startup.s.{i:03}' for i in range(201)]
+        rows = [SimpleNamespace(name=name, is_symlink=lambda: False,
+                                is_dir=lambda **kw: False, is_file=lambda **kw: True,
+                                stat=lambda **kw: SimpleNamespace(st_file_attributes=0)) for name in names]
+        for wanted in ['startup.s', 'startup.S']:
+            for prefix in ['', './', 'BOARD/', '.\\BOARD\\']:
+                term = prefix + wanted
+                with self.subTest(term=term), patch.object(os, 'scandir', return_value=nullcontext(rows)):
+                    reply = host.search(self.root, dict(term=term, scope='board'))
+                    self.assertEqual(reply['reason'], 'limit')
+                    self.assertEqual(len(reply['items']), 200)
+                    self.assertEqual(reply['items'][0], ['board/' + wanted, 1, ''])
+                    self.assertEqual({r[0] for r in reply['items'][:2]}, {'board/startup.S', 'board/startup.s'})
 
     def test_scoped_path_precedes_copies_before_truncation(self):
         scope = 'vendor/板 卡'

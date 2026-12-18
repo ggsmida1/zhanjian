@@ -12,7 +12,7 @@ class Workbench(unittest.TestCase):
   self.tmp.cleanup()
  def call(self,op,path='',**opts):
   q={'root':str(self.root),'op':op,'path':path,**opts}
-  res=sp.run([sys.executable,'-I','-c',script.read_text(encoding='utf-8-sig')],env=self.env,input=json.dumps(q).encode(),capture_output=True,check=True)
+  res=sp.run([sys.executable,'-I',str(script)],env=self.env,input=json.dumps(q).encode(),capture_output=True,check=True)
   obj=json.loads(res.stdout)
   if 'error' in obj:raise ValueError(obj['error'])
   return obj['data']

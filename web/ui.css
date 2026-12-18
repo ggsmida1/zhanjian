@@ -507,6 +507,7 @@ textarea {
   display: none;
 }
 #searchState {
+  overflow-wrap: anywhere;
   color: var(--sub);
   font-size: 12px;
 }

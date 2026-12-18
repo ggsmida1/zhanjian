@@ -3090,6 +3090,55 @@ for (const route of ['stay', 'folder', 'return', 'project', 'find', 'find one', 
   assert.deepEqual(text.split('\n').slice(1), [types[0] + ' line2;', types[1] + ' line3;', '']);
   if (route !== 'stay' && route !== 'reopen') assert.match(await p.innerText('#toast'), /Ctrl\+H/);
 });
+for (const route of ['same', 'other', 'folder', 'history']) test('same model scope / ' + route, async t => {
+  const ui = await app(t), {p, open, click, get} = ui;
+  const path = route === 'folder' ? 'src/driver.c' : 'a.c';
+  await open();
+  await p.evaluate(() => mock.longFile = '// file\nint line2;\n' + '// padding\n'.repeat(197) + 'int line200;\n');
+  if (route === 'folder') await click('dir', 'src');
+  await click('file', path);
+  const capture = () => p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    return {model: ed.getModel().id, line: ed.getPosition().lineNumber,
+      text: [2, 200].map(i => ed.getModel().getLineContent(i))};
+  });
+  if (route === 'history') {
+    await searchFor(ui, [[path, 200, '']]);
+    await searchFor(ui, [[path, 2, '']]);
+  } else await p.keyboard.press('ArrowDown');
+  await p.keyboard.press('Home');
+  for (let i = 0; i < 3; i++) await p.keyboard.press('Shift+ArrowRight');
+  await p.keyboard.press('Control+h');
+  await p.locator('.find-widget .replace-part textarea').fill('float');
+  await p.keyboard.press('Alt+l');
+  const start = await capture();
+  if (route === 'history') await click('back');
+  else {
+    if (route === 'folder') {
+      await get('dir', 'src').hover();
+      await click('findIn', 'src');
+    } else await p.keyboard.press('Control+p');
+    await p.evaluate(path => mock.hits = [[path, 2, 'int line2;'], [path, 200, 'int line200;']], path);
+    await p.selectOption('dialog [name=type]', 'body');
+    await p.fill('dialog [name=term]', 'int');
+    await p.keyboard.press('Enter');
+    await get('result', '1').waitFor();
+    if (route !== 'same') await p.keyboard.press('ArrowDown');
+    await p.keyboard.press(route === 'folder' ? 'Control+Enter' : 'Enter');
+  }
+  const before = await capture();
+  assert.equal(before.model, start.model);
+  assert.equal(before.line, route === 'same' ? 2 : 200);
+  await p.keyboard.press('Control+Alt+Enter');
+  const expected = ['float line2;', 'int line200;'];
+  assert.deepEqual((await capture()).text, route === 'same' ? expected : start.text);
+  if (route === 'other') {
+    // Explicit reopening keeps the old scope bounded instead of widening it.
+    await p.keyboard.press('Control+h');
+    await p.keyboard.press('Control+Alt+Enter');
+    assert.deepEqual((await capture()).text, expected);
+  }
+});
 test("reveal current file expands only its ancestors, including paged entries", async (t) => {
   const ui = await app(t), { p, click, open, get } = ui;
   await open();
@@ -4281,6 +4330,53 @@ test('a delayed content hit cannot change the newer selected match or notice', a
   }), 'probe');
 });
 
+test('direct path opens a location with one SSH read and keeps search and draft', async t => {
+  const {p, click, get, current} = await remoteFileTree(t);
+  const term=p.locator('dialog [name=term]');
+  await click('file','a.c');await p.keyboard.type('draft');
+  await click('search');await term.fill('driver');await term.press('Enter');await get('result','0').waitFor();await term.press('Escape');
+  await p.keyboard.press('Control+p');await term.fill('/boardA/src/driver.c:3:5');await term.press('Alt+Enter');
+  assert.equal(await current(),'src/driver.c');assert.match(await p.innerText('#status'),/行 3，列 5/);
+  await p.keyboard.press('Control+Shift+f');assert.equal(await term.inputValue(),'driver');await term.press('Escape');
+  await p.keyboard.press('Alt+ArrowLeft');assert.equal(await current(),'a.c');
+  await p.keyboard.press('Control+p');await term.fill('./a.c:1:2');await term.press('Alt+Enter');
+  assert.match(await p.textContent('#status'),/未保存.*行 1，列 2/);
+  assert.match(await p.evaluate(()=>monaco.editor.getEditors()[0].getValue()),/^draft/);
+  assert.deepEqual(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search'||q.op==='read').map(q=>[q.op,q.path,!!q.exactPath])),
+    [['read','a.c',false],['search','',false],['read','src/driver.c',true]]);
+});
+test('direct path keeps scope and rejects unrelated roots before reading', async t => {
+  const {p, open, click, get, current} = await app(t);await open('D:\board');
+  await get('dir','src').hover();await click('findIn','src');const term=p.locator('dialog [name=term]');
+  for(const value of ['D:/board2/src/driver.c','D:/board/other/a.c:2','../driver.c','out/a.c']) {
+    await term.fill(value);await term.press('Alt+Enter');assert.ok(await p.innerText('#message'));
+  }
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>['search','read'].includes(q.op)).length),0);
+  await term.fill('driver.c:2');await click('directFile');assert.equal(await current(),'src/driver.c');
+  assert.deepEqual(await p.evaluate(()=>mock.calls.filter(q=>q.op==='read').map(q=>[q.scope,q.path,q.exactPath])),[['src','src/driver.c',true]]);
+});
+for(const event of ['edit','close','submit']) test('direct path ignores late reads after '+event, async t => {
+  const {p,click,get,current,hold,waiting,release}=await remoteFileTree(t);await click('file','a.c');
+  const term=p.locator('dialog [name=term]');await p.keyboard.press('Control+p');await term.fill('b.c');
+  await hold('read',{op:'read',path:'b.c'});await term.press('Alt+Enter');
+  assert.equal(await p.evaluate(()=>mock.calls.at(-1).op),'read');await waiting('read');
+  await term.press('Alt+Enter');assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.path==='b.c').length),1);
+  if(event==='close'){await term.press('Escape');await p.keyboard.type('keep');}
+  if(event==='edit')await term.fill('c.c');
+  if(event==='submit'){await term.press('Enter');await get('result','0').waitFor();}
+  await release('read');assert.equal(await current(),'a.c');
+  if(event==='close')assert.match(await p.evaluate(()=>monaco.editor.getEditors()[0].getValue()),/^keep/);
+  if(event==='edit')assert.equal(await term.inputValue(),'c.c');
+  if(event==='submit')assert.ok(await get('result','0').isVisible());
+});
+test('direct path failure keeps input and allows ordinary search', async t => {
+  const {p,open,click,get}=await app(t);await open();await click('search');
+  const term=p.locator('dialog [name=term]');await p.evaluate(()=>mock.deleted='bad.c');
+  await term.fill('bad.c:2');await term.press('Alt+Enter');assert.match(await p.innerText('#message'),/不存在/);
+  assert.equal(await term.inputValue(),'bad.c:2');assert.ok(await term.evaluate(el=>el===document.activeElement));
+  await term.press('Enter');await get('result','0').waitFor();assert.equal(await p.evaluate(()=>mock.calls.at(-1).term),'bad.c');
+  await p.selectOption('dialog [name=type]','body');assert.ok(await get('directFile').isHidden());
+});
 test('pasted location in a path preserves history, results and draft navigation', async t => {
   const {p,open,click,get,current} = await app(t);
   await open('C:\\work dir\\板'); await click('file','a.c');

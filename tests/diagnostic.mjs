@@ -1,4 +1,4 @@
-import { diagnostic, fileQuery } from "../web/diagnostic.mjs";
+import { diagnostic, fileQuery, directQuery } from "../web/diagnostic.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 test("space in clang path and ninja prefix", () => {
@@ -24,6 +24,17 @@ test("file query enforces the SSH root and selected directory boundaries", () =>
     assert.throws(() => fileQuery(term, "/board"), /当前工程/);
   }
   assert.throws(() => fileQuery("/board/src2/a.c:1", "/board", "src"), /当前目录/);
+});
+test("direct opening normalizes only known prefixes and preserves explicit limits", () => {
+  for(const value of ["./driver.c:2:6", "src/driver.c:2:6", "/board/src/driver.c:2:6"]) {
+    assert.deepEqual(directQuery(value, "/board", "src"), {path:"src/driver.c",line:2,column:6});
+  }
+  assert.equal(directQuery('"E:\\BSP\\test dir\\Makefile"', "e:/bsp").path, "test dir/Makefile");
+  assert.equal(directQuery("/Makefile", "/").path, "Makefile");
+  assert.equal(directQuery("src\\driver.c", "E:\\board", "src").path, "src/driver.c");
+  for(const bad of ["", "./", "../b.c", "src//a.c", "src/.git/HEAD", "src/target/x", "b.c:0", "e:/board2/b.c", "E:/board/SRC/b.c:2"]) {
+    assert.throws(() => directQuery(bad,"E:/board","src"));
+  }
 });
 test("file query preserves literal names, quotes and invalid coordinates", () => {
   assert.deepEqual(fileQuery('"a.c:2:3"', "/"), {term:"a.c:2:3"});

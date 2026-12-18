@@ -1,5 +1,5 @@
 import { bufferLog, exportLog } from "./log.mjs";
-import { diagnostic as diag, fileQuery } from "./diagnostic.mjs";
+import { diagnostic as diag, fileQuery, directQuery } from "./diagnostic.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 import "monaco-editor/esm/vs/basic-languages/cpp/cpp.contribution.js";
 import "monaco-editor/esm/vs/basic-languages/python/python.contribution.js";
@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.16") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.17") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -357,6 +357,15 @@ const findState = CommonFindController.get(ed).getState();
 ed.onWillChangeModel(() => {
   if (findState.isReplaceRevealed) findState.change({isReplaceRevealed: false}, false);
 });
+function checkReplacementScope() {
+  if (!findState.isReplaceRevealed || !findState.searchScope) return;
+  // Decorations track edits and multiline boundaries, unlike the initial selection.
+  const selection = ed.getSelection();
+  if (ed.getLineDecorations(selection.startLineNumber)?.some(d =>
+    d.options.className === "findScope" && d.range.containsRange(selection))) return;
+  findState.change({isReplaceRevealed: false}, false);
+  notify("已跳出原替换范围，替换栏已收起。原范围仍保留，请核对后再替换。");
+}
 // Monaco also enables both replace shortcuts when only Find is visible.
 $("editor").addEventListener("keydown", e => {
   if (!e.ctrlKey || e.metaKey || !findState.isRevealed || findState.isReplaceRevealed) return;
@@ -506,6 +515,7 @@ function showFile(f, line = 0, column = 1, result = null) {
       resultToast = toastTimer;
     }
     f.searchPosition = result?.position;
+    checkReplacementScope();
   }
   ed.focus();
   footer();
@@ -1782,6 +1792,43 @@ function search(scope = "", resume = false) {
   const resumeButton = dialog.querySelector("[data-action=resumeSearch]");
   const submit = dialog.querySelector("[type=submit]");
   resumeButton.hidden = !x.lastSearch;
+  const direct = document.createElement("button");
+  direct.type = "button";
+  direct.dataset.action = "directFile";
+  direct.textContent = "按路径打开　Alt+回车";
+  direct.title = "按完整路径打开文件，无需搜索。限定目录时可输入相对该目录的路径";
+  submit.parentElement.prepend(direct);
+  direct.onclick = async () => {
+    if (direct.disabled || direct.hidden || w !== x || !dialog.open) return;
+    input.focus();
+    let target;
+    try { target = directQuery(input.value, x.root, scope); }
+    catch (error) { notify(error); return; }
+    reset();
+    submit.disabled = false;
+    direct.disabled = true;
+    const token = generation;
+    const current = () => token === generation && box.isConnected && dialog.open && x === w;
+    const { path, line, column } = target;
+    state.textContent = "正在打开 · " + path;
+    let loaded;
+    try {
+      // Preserve an existing draft. A new read only commits while this exact
+      // dialog and query are current, even if Esc is followed by another Ctrl+P.
+      loaded = x.tabs.some(f => f.path === path) ? null :
+        await api(x, "read", path, { exactPath: true, scope });
+    } catch (error) {
+      if (current()) {
+        state.textContent = "";
+        direct.disabled = false;
+        notify(error);
+      }
+      return;
+    }
+    if (!current()) return;
+    dialog.close();
+    await openFile(path, { line, column, track: true, loaded, result: { location: !!line } }).catch(notify);
+  };
   function render(snapshot, restored) {
     const {term, content, response: r, location} = snapshot;
     const destination = location ? " · " + location.line + ":" + location.column : "";
@@ -1811,6 +1858,7 @@ function search(scope = "", resume = false) {
   function reset() {
     cancelActiveSearch();
     generation++;
+    direct.disabled = false;
     selected = -1;
     box.snapshot = null;
     resumeButton.hidden = !x.lastSearch;
@@ -1841,6 +1889,7 @@ function search(scope = "", resume = false) {
   input.oninput = changed;
   const searchType = dialog.querySelector("[name=type]");
   function updateHint() {
+    direct.hidden = searchType.value !== "name";
     input.placeholder = searchType.value === "body" ? "输入关键词后回车" : "输入文件名或路径，如 src/main.c:42:5";
   }
   searchType.onchange = () => { changed(); updateHint(); };
@@ -1851,7 +1900,13 @@ function search(scope = "", resume = false) {
     input.focus();
   };
   input.onkeydown = (e) => {
-    if (e.isComposing || e.keyCode === 229 || selected < 0) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter" && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !direct.hidden) {
+      e.preventDefault();
+      if (!e.repeat) direct.click();
+      return;
+    }
+    if (selected < 0) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       select(Math.max(0, Math.min(box.children.length - 1, selected + (e.key === "ArrowDown" ? 1 : -1))));
@@ -2752,6 +2807,7 @@ async function action(a, v = "") {
       }
       ed.restoreViewState(b.view);
       if (!unchanged) clearStaleSelection();
+      checkReplacementScope();
       // Only a successfully restored view from this exact search can reposition F4.
       f.searchPosition = b.searchPosition;
       if (b.searchPosition && b.searchPosition.id === w.lastSearch?.id) {

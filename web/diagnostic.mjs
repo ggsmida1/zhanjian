@@ -4,7 +4,12 @@ export function fileQuery(input, root, scope = "") {
   if (/^".+"$/.test(input)) return { term: input.slice(1, -1) };
   const match = /^((?:[a-zA-Z]:)?[^:\r\n]+\.[\w+]+):([1-9]\d{0,8})(?::([1-9]\d{0,8}))?:?$/.exec(input);
   if (!match) return { term: input };
-  let term = match[1].replaceAll("\\", "/");
+  const term = projectPath(match[1], root, scope);
+  return { term, line: Number(match[2]), column: Number(match[3] || 1) };
+}
+
+function projectPath(value, root, scope) {
+  let term = value.replaceAll("\\", "/");
   const windows = /^(?:[a-z]:|[\\/]{2})/i.test(root);
   const same = (a, b) => windows ? a.toLowerCase() === b.toLowerCase() : a === b;
   if (/^(?:[a-z]:|\/)/i.test(term)) {
@@ -15,7 +20,26 @@ export function fileQuery(input, root, scope = "") {
     if (scope && !same(term.slice(0, scope.length + 1), scope + "/"))
       throw Error("路径不在当前目录范围内，可选择整个工程后重试");
   }
-  return { term, line: Number(match[2]), column: Number(match[3] || 1) };
+  return term;
+}
+
+export function directQuery(input, root, scope = "") {
+  const q = fileQuery(input, root, scope);
+  const relative = q.line ? q.term : projectPath(q.term, root, scope);
+  let path = relative.replace(/^(?:\.\/)+/, "");
+  if (scope && !path.startsWith(scope + "/")) {
+    if (/^(?:[a-z]:|[\\/])/i.test(input.replace(/^"/, "")))
+      throw Error("请核对目录大小写，或按回车搜索");
+    path = scope + "/" + path;
+  }
+  const parts = path.split("/");
+  if (parts.some(p => !p || p === "." || p === ".." || /[:\x00-\x1f]/.test(p)))
+    throw Error("请填写完整文件路径，或按回车搜索");
+  const ignore = [".git", ".repo", "out", "target", "node_modules", "__pycache__"];
+  const windows = /^(?:[a-z]:|[\\/]{2})/i.test(root);
+  if (parts.slice(0,-1).some(p => ignore.includes(windows ? p.toLowerCase() : p)))
+    throw Error("该目录已被搜索忽略，请从文件树打开");
+  return { path, line: q.line, column: q.column };
 }
 
 export function diagnostic(line) {
