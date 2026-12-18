@@ -1,4 +1,4 @@
-"""One JSON request per invocation. Runs in the source host's Python 3."""
+"""JSON request helper for the source host's Python 3."""
 import base64
 import hashlib
 import io
@@ -155,8 +155,8 @@ def changes(p):
 
 
 def input_closed():
-    # One search per pipe. No further bytes follow the JSON line. Closing
-    # the writer signals cancellation, including before Python starts.
+    # One search at a time. The caller waits for a reply before sending
+    # another line, so readability during a search signals cancellation.
     fd = sys.stdin.fileno()
     if os.name == 'nt':
         import _winapi
@@ -655,5 +655,8 @@ if __name__ == '__main__':
             print('WB:' + respond(raw, True, cache), flush=True)
     elif sys.argv[1:] == ['search']:
         print(respond(sys.stdin.buffer.readline(), cancelled=input_closed), flush=True)
+    elif sys.argv[1:] == ['search-stream']:
+        for raw in sys.stdin.buffer:
+            print('WB:' + respond(raw, cancelled=input_closed), flush=True)
     else:
         print(respond(sys.stdin.buffer.read()))

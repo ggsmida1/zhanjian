@@ -88,6 +88,9 @@ pub fn closing() -> bool {
 }
 pub fn shutdown() {
     CLOSING.store(true, Ordering::Release);
+    if let Some(pool) = SEARCH_POOL.get() {
+        pool.lock().unwrap().take();
+    }
     let open = std::mem::take(&mut *children().lock().unwrap());
     for child in open.into_values() {
         terminate(child)
@@ -219,11 +222,197 @@ impl Search {
         if q["op"] != "search" || search_id(q) != Some(&self.id) {
             return Err("搜索参数无效".into());
         }
+        if !host.is_empty() {
+            return self.remote(
+                q,
+                SEARCH_POOL.get_or_init(Default::default),
+                Duration::from_secs(60),
+                Duration::from_secs(75),
+                command_for,
+            );
+        }
         let mut data = HELPER.to_vec();
         serde_json::to_writer(&mut data, q).map_err(error)?;
         data.push(b'\n');
         let cmd = command_for(host, HELPER.len(), "search");
         super::unpack(run_inner(cmd, data, Duration::from_secs(75), Some(self))?)
+    }
+}
+
+// Searches have their own single worker. A slow scan cannot delay ls/read.
+// The budget includes queueing, helper startup and one stale-pipe recovery.
+type SearchPool = Arc<Mutex<Option<mpsc::SyncSender<SearchJob>>>>;
+static SEARCH_POOL: OnceLock<SearchPool> = OnceLock::new();
+type SearchCommand = fn(&str, usize, &str) -> Command;
+struct SearchJob {
+    q: Value,
+    flag: Arc<AtomicBool>,
+    deadline: Instant,
+    reply: mpsc::Sender<Result<Value, String>>,
+}
+const SEARCH_TIMEOUT: &str = "搜索请求超时，请检查连接";
+const SEARCH_POLL: Duration = Duration::from_millis(25);
+impl Search {
+    fn remote(
+        &self,
+        q: &Value,
+        pool: &SearchPool,
+        idle: Duration,
+        budget: Duration,
+        command: SearchCommand,
+    ) -> Result<Value, String> {
+        if q["op"] != "search" || search_id(q) != Some(&self.id) {
+            return Err("搜索参数无效".into());
+        }
+        let host = q["host"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("缺少 SSH 主机")?;
+        valid(host)?;
+        let deadline = Instant::now() + budget;
+        let (reply, result) = mpsc::channel();
+        let job = SearchJob {
+            q: q.clone(),
+            flag: self.flag.clone(),
+            deadline,
+            reply,
+        };
+        let mut slot = pool.lock().unwrap();
+        if closing() {
+            return Err("工作台正在退出".into());
+        }
+        let sender = slot.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::sync_channel(16);
+            let pool = pool.clone();
+            thread::spawn(move || search_worker(pool, rx, idle, command));
+            tx
+        });
+        sender
+            .try_send(job)
+            .map_err(|_| "搜索请求过多，请稍后重试")?;
+        drop(slot);
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(SEARCH_TIMEOUT)?;
+            match result.recv_timeout(left.min(SEARCH_POLL)) {
+                Ok(value) => return value,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.cancelled() => return Ok(Value::Null),
+                Err(mpsc::RecvTimeoutError::Timeout) if !closing() => continue,
+                Err(_) if Instant::now() >= deadline => return Err(SEARCH_TIMEOUT.into()),
+                Err(_) => return Err("搜索请求已关闭".into()),
+            }
+        }
+    }
+}
+fn search_worker(
+    pool: SearchPool,
+    rx: mpsc::Receiver<SearchJob>,
+    idle: Duration,
+    command: SearchCommand,
+) {
+    let mut pipe = None;
+    let mut host = String::new();
+    let mut expiry = Instant::now();
+    loop {
+        let job = match rx.recv_timeout(expiry.saturating_duration_since(Instant::now())) {
+            Ok(job) => job,
+            Err(_) => {
+                // Reap the idle child before a replacement worker can start.
+                // A request during teardown is still accepted by this queue.
+                pipe = None;
+                // Pair removal with enqueue so a late arrival cannot be stranded.
+                let mut slot = pool.lock().unwrap();
+                match rx.try_recv() {
+                    Ok(job) => job,
+                    Err(_) => {
+                        slot.take();
+                        return;
+                    }
+                }
+            }
+        };
+        if closing() {
+            return;
+        }
+        if job.flag.load(Ordering::Acquire) || Instant::now() >= job.deadline {
+            continue;
+        }
+        let requested = job.q["host"].as_str().unwrap();
+        if requested != host || Instant::now() >= expiry {
+            pipe = None;
+            host = requested.to_owned();
+        }
+        let result = job.send(&mut pipe, requested, command);
+        expiry = if pipe.is_some() {
+            Instant::now() + idle
+        } else {
+            Instant::now()
+        };
+        let _ = job.reply.send(result);
+    }
+}
+impl SearchJob {
+    fn send(
+        &self,
+        cached: &mut Option<Pipe>,
+        host: &str,
+        command: SearchCommand,
+    ) -> Result<Value, String> {
+        loop {
+            if closing() {
+                return Err("工作台正在退出".into());
+            }
+            if self.flag.load(Ordering::Acquire) {
+                return Ok(Value::Null);
+            }
+            if Instant::now() >= self.deadline {
+                return Err(SEARCH_TIMEOUT.into());
+            }
+            let reused = cached.is_some();
+            let mut pipe = match cached.take() {
+                Some(p) => p,
+                None => {
+                    let p = Pipe::spawn(command(host, HELPER.len(), "search-stream"))?;
+                    p.requests.send(HELPER.to_vec()).map_err(error)?;
+                    p
+                }
+            };
+            if closing() {
+                return Err("工作台正在退出".into());
+            }
+            if self.flag.load(Ordering::Acquire) {
+                return Ok(Value::Null);
+            }
+            let left = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(SEARCH_TIMEOUT)?;
+            let response = pipe.call_inner(&self.q, left, Some(&self.flag));
+            if self.flag.load(Ordering::Acquire) {
+                // Close stdin so Python can detect EOF. The writer may itself
+                // be blocked in SSH, so always reap the tracked child promptly.
+                drop(pipe.requests);
+                if response.is_err() {
+                    let left = self.deadline.saturating_duration_since(Instant::now());
+                    let _ = pipe
+                        .lines
+                        .recv_timeout(left.min(Duration::from_millis(450)));
+                }
+                return Ok(Value::Null);
+            }
+            match response {
+                Ok(v) => {
+                    *cached = Some(pipe);
+                    return match v["error"].as_str() {
+                        Some(e) => Err(e.into()),
+                        None => Ok(v["data"].clone()),
+                    };
+                }
+                Err(_) if reused => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -420,10 +609,44 @@ impl Pipe {
         })
     }
     fn call(&mut self, q: &Value, timeout: Duration) -> Result<Value, String> {
+        self.call_inner(q, timeout, None)
+    }
+    fn call_inner(
+        &mut self,
+        q: &Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + timeout;
         let mut data = serde_json::to_vec(q).map_err(error)?;
         data.push(b'\n');
+        if let Some(flag) = cancel {
+            if flag.load(Ordering::Acquire) {
+                return Err("搜索已取消".into());
+            }
+            if Instant::now() >= deadline {
+                return Err(SEARCH_TIMEOUT.into());
+            }
+        }
         self.requests.send(data).map_err(error)?;
-        match self.lines.recv_timeout(timeout) {
+        let result = loop {
+            let wait = if let Some(flag) = cancel {
+                if flag.load(Ordering::Acquire) {
+                    return Err("搜索已取消".into());
+                }
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(SEARCH_TIMEOUT)?
+                    .min(SEARCH_POLL)
+            } else {
+                timeout
+            };
+            match self.lines.recv_timeout(wait) {
+                Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_some() => continue,
+                other => break other,
+            }
+        };
+        match result {
             Ok(line) => {
                 let reply: Value = serde_json::from_str(&line[3..]).map_err(error)?;
                 match (reply.get("data"), reply.get("error")) {
@@ -808,6 +1031,184 @@ mod tests {
         command.args(["-I", "-u", "-c", code]);
         command
     }
+    fn fake_search(host: &str, len: usize, mode: &str) -> Command {
+        let mut cmd = local(
+            r#"import sys,os,json,time
+host,size,mode=sys.argv[1:]
+assert mode=='search-stream'
+print('example SSH welcome banner')
+if host=='blocked':
+    open(os.environ['WB_READY'],'x').close()
+    time.sleep(30)
+assert len(sys.stdin.buffer.read(int(size)))==int(size)
+for raw in sys.stdin.buffer:
+    q=json.loads(raw)
+    assert q['host']==host and q['op']=='search'
+    if q['term']=='wait':
+        open(q['mark'],'x').close()
+        assert sys.stdin.buffer.read()==b''
+        open(q['mark']+'.eof','x').close()
+    if q['term']=='hang': time.sleep(30)
+    if q['term']=='error':
+        print('WB:'+json.dumps({'error':'bad scope'}))
+        continue
+    print('WB:'+json.dumps({'data':[os.getpid(),host,q['term']]}))
+    if q['term']=='exit': break
+"#,
+        );
+        cmd.args([host, &len.to_string(), mode]);
+        if host == "blocked" {
+            cmd.env("WB_READY", search_mark(host));
+        }
+        cmd
+    }
+    fn search_mark(host: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("wb-search-{}-{host}", std::process::id()))
+    }
+    fn wait_for_search(check: impl Fn() -> bool) {
+        for _ in 0..250 {
+            if check() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("search helper did not reach expected state");
+    }
+
+    fn mock_search(
+        pool: &SearchPool,
+        host: &str,
+        term: &str,
+        budget: Duration,
+    ) -> Result<Value, String> {
+        let mut q = json!({"op":"search","host":host,"searchId":format!("ssh-{host}-{term}"),"term":term,"mark":search_mark(host)});
+        if host == "blocked" {
+            q["body"] = json!("x".repeat(1024 * 1024));
+        }
+        Search::register(&q)
+            .unwrap()
+            .remote(&q, pool, Duration::from_secs(1), budget, fake_search)
+    }
+
+    #[test]
+    fn ssh_search_stream_matches_host_and_honors_eof() {
+        let mut p = Pipe::spawn(command_for("", HELPER.len(), "search-stream")).unwrap();
+        p.requests.send(HELPER.to_vec()).unwrap();
+        let q =
+            json!({"op":"search","root":env!("CARGO_MANIFEST_DIR"),"scope":"src","term":"host.py"});
+        let budget = Duration::from_secs(5);
+        for term in ["host.py", "remote.rs"] {
+            let mut q = q.clone();
+            q["term"] = json!(term);
+            let reply = p.call(&q, budget).unwrap();
+            assert_eq!(reply["data"]["items"][0][0], format!("src/{term}"));
+        }
+        let p = Pipe::spawn(command_for("", HELPER.len(), "search-stream")).unwrap();
+        let mut bytes = HELPER.to_vec();
+        serde_json::to_writer(&mut bytes, &q).unwrap();
+        bytes.push(b'\n');
+        p.requests.send(bytes).unwrap();
+        drop(p.requests);
+        let reply = p.lines.recv_timeout(budget).unwrap();
+        let value: Value = serde_json::from_str(&reply[3..]).unwrap();
+        assert_eq!(value["data"]["reason"], "cancelled");
+        assert!(matches!(
+            p.lines.recv_timeout(budget),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn ssh_search_reuses_one_host() {
+        let pool = SearchPool::default();
+        for op in ["save", "ls", "start", "read", "poll"] {
+            let q = json!({"op":op,"host":"mock-a","searchId":"denied"});
+            let denied = Search::register(&q).unwrap().remote(
+                &q,
+                &pool,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                fake_search,
+            );
+            assert!(denied.unwrap_err().contains("搜索参数"));
+            assert!(pool.lock().unwrap().is_none());
+        }
+        let call = |host: &str, term: &str| {
+            mock_search(&pool, host, term, Duration::from_secs(6)).unwrap()
+        };
+        let first = call("mock-a", "camera");
+        assert_eq!(
+            mock_search(&pool, "mock-a", "error", Duration::from_secs(5)).unwrap_err(),
+            "bad scope"
+        );
+        let second = call("mock-a", "驱动");
+        assert_eq!(second, json!([first[0], "mock-a", "驱动"]));
+        let other = call("mock-b", "exit");
+        assert_eq!(other[1], "mock-b");
+        assert!(!children()
+            .lock()
+            .unwrap()
+            .contains_key(&(first[0].as_u64().unwrap() as u32)));
+        let next = call("mock-b", "recover");
+        assert_ne!(other[0], next[0]);
+        assert_eq!(next[2], "recover");
+        let id = next[0].as_u64().unwrap() as u32;
+        wait_for_search(|| {
+            pool.lock().unwrap().is_none() && !children().lock().unwrap().contains_key(&id)
+        });
+    }
+
+    #[test]
+    fn ssh_search_cancels_active_and_queued_requests() {
+        for host in ["reading", "blocked"] {
+            let pool = SearchPool::default();
+            let active = pool.clone();
+            let mark = search_mark(host);
+            let worker =
+                thread::spawn(move || mock_search(&active, host, "wait", Duration::from_secs(8)));
+            wait_for_search(|| mark.exists());
+            let queued = pool.clone();
+            let waiting = thread::spawn(move || {
+                mock_search(&queued, "other", "queued", Duration::from_secs(8))
+            });
+            wait_for_search(|| {
+                searches()
+                    .lock()
+                    .unwrap()
+                    .live
+                    .contains_key("ssh-other-queued")
+            });
+            cancel_search(&json!({"searchId":"ssh-other-queued"}));
+            assert!(waiting.join().unwrap().unwrap().is_null());
+            let started = Instant::now();
+            cancel_search(&json!({"searchId":format!("ssh-{host}-wait")}));
+            assert!(worker.join().unwrap().unwrap().is_null());
+            if host == "reading" {
+                wait_for_search(|| mark.with_extension("eof").exists());
+                std::fs::remove_file(mark.with_extension("eof")).unwrap();
+            }
+            let next = mock_search(&pool, "other", "next", Duration::from_secs(5)).unwrap();
+            assert_eq!(next[2], "next");
+            eprintln!("{host} cancel and restart: {:?}", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(3));
+            std::fs::remove_file(mark).unwrap();
+        }
+    }
+
+    #[test]
+    fn ssh_search_stalled_warm_pipe_uses_one_budget() {
+        let pool = SearchPool::default();
+        let first = mock_search(&pool, "budget", "first", Duration::from_secs(5)).unwrap();
+        let id = first[0].as_u64().unwrap() as u32;
+        let now = Instant::now();
+        assert!(
+            mock_search(&pool, "budget", "hang", Duration::from_millis(200))
+                .unwrap_err()
+                .contains("超时")
+        );
+        assert!(now.elapsed() < Duration::from_secs(2));
+        wait_for_search(|| !children().lock().unwrap().contains_key(&id));
+    }
     fn echo(_: &str) -> Result<Pipe, String> {
         Pipe::spawn(local(
             r#"import sys, json, os
@@ -1124,7 +1525,18 @@ for line in sys.stdin:
         let first = echo("a").unwrap();
         let other = echo("b").unwrap();
         assert_eq!(children().lock().unwrap().len(), 3);
+        let pool = SEARCH_POOL.get_or_init(Default::default);
+        mock_search(pool, "shutdown", "ready", Duration::from_secs(5)).unwrap();
+        assert_eq!(children().lock().unwrap().len(), 4);
+        let mark = search_mark("shutdown");
+        let active =
+            thread::spawn(move || mock_search(pool, "shutdown", "wait", Duration::from_secs(5)));
+        wait_for_search(|| mark.exists());
         shutdown();
+        assert!(active.join().unwrap().is_err());
+        assert!(pool.lock().unwrap().is_none());
+        std::fs::remove_file(mark).unwrap();
+        assert!(mock_search(pool, "shutdown", "new", Duration::from_secs(5)).is_err());
         assert!(children().lock().unwrap().is_empty());
         for pipe in [first, other] {
             assert!(matches!(

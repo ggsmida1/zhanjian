@@ -1,6 +1,6 @@
 [package]
 name="workbench"
-version="0.2.11"
+version="0.2.12"
 edition="2021"
 [build-dependencies]
 tauri-build="2"

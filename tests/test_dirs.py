@@ -586,6 +586,51 @@ class Directory(unittest.TestCase):
         self.assertEqual(run()['items'], [['needle.c', 1, '']])
         self.assertEqual(run('search'), dict(items=[], partial=True, reason='cancelled', skipped=0))
 
+    def test_search_stream_reuses_buffered_input_and_recovers_after_errors(self):
+        from concurrent.futures import ThreadPoolExecutor
+        (self.root / '测试.c').write_bytes(b'needle')
+        q = dict(op='search', root=str(self.root), term='needle', content=True)
+        # The SSH bootstrap and first request share a buffered pipe.
+        source = Path(host.__file__).read_bytes()
+        bootstrap = f'import sys;exec(sys.stdin.buffer.read({len(source)}))'
+        cmd = [sys.executable, '-I', '-c', bootstrap, 'search-stream']
+        with ThreadPoolExecutor(1) as reader, subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            def request(query, prefix=b''):
+                raw = query if isinstance(query, bytes) else json.dumps(query, ensure_ascii=False).encode()
+                proc.stdin.write(prefix + raw + b'\n')
+                proc.stdin.flush()
+                line = reader.submit(proc.stdout.readline).result(timeout=5)
+                self.assertTrue(line.startswith(b'WB:') and line.endswith(b'\n'), line)
+                return json.loads(line[3:])
+            try:
+                self.assertEqual(request(q, source), {'data': host.handle(q)})
+                for op in ['ls', 'read', 'save', 'start']:
+                    self.assertEqual(request(dict(q, op=op)), {'error': '只读搜索通道'})
+                self.assertIn('error', request(b'{'))
+                self.assertIn('error', request(dict(q, term='')))
+                (self.root / '新.c').touch()
+                second = dict(q, term='新', content=False)
+                self.assertEqual(request(second), {'data': host.handle(second)})
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(proc.stdout.read(), b'')
+                self.assertEqual(proc.stderr.read(), b'')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_search_stream_eof_cancels_unfinished_request_and_exits(self):
+        (self.root / 'needle.c').touch()
+        raw = json.dumps(dict(op='search', root=str(self.root), term='needle')).encode()
+        cmd = [sys.executable, '-I', '-u', host.__file__, 'search-stream']
+        # Without a newline, the request can only be read once EOF is visible.
+        proc = subprocess.run(cmd, input=raw, capture_output=True, timeout=5, check=True)
+        self.assertEqual(proc.stderr, b'')
+        self.assertTrue(proc.stdout.startswith(b'WB:'))
+        self.assertEqual(json.loads(proc.stdout[3:]), {
+            'data': dict(items=[], partial=True, reason='cancelled', skipped=0)})
+
     def test_search_cancel_during_file_scan_discards_partial_results(self):
         (self.root / 'a.c').write_bytes(b'needle')
         (self.root / 'b.c').write_bytes(b'x\n' * 800 + b'needle')
