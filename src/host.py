@@ -233,19 +233,21 @@ def content_lines(text, term):
 
 
 def search(root, q, cancelled=None):
-    term = q['term'].lower()
+    term = q['term']
     content = q.get('content')
     if not content and ('/' in term or '\\' in term):
         term = term.replace('\\', '/')
         # Clean pasted relative fragments only. Keep '..' literal and the
         # last component intact, including a trailing slash or hidden name.
-        if not term.startswith('/') and not re.match(r'^[a-z]:', term):
+        if not term.startswith('/') and not re.match(r'^[a-zA-Z]:', term):
             *folders, name = term.split('/')
             term = '/'.join([p for p in folders if p not in ('', '.')] + [name])
     if not term:
         raise ValueError('请输入搜索内容')
     # A cleaned './name' gets the same filtering and ranking as 'name'.
     by_path = not content and '/' in term
+    original_term = term
+    term = term.lower()
     result = []
     skipped = 0
     deadline = time.monotonic() + 10
@@ -262,11 +264,15 @@ def search(root, q, cancelled=None):
         if now > deadline:
             return 'timeout'
 
+    def path_order(rel):
+        rank, spelling = targets.get(rel.lower(), (2, None))
+        return rank, rel != spelling
+
     def finish(reason=''):
         if reason == 'cancelled':
             result.clear()
         elif by_path:
-            result.sort(key=lambda row: targets.get(row[0].lower(), 2))
+            result.sort(key=lambda row: path_order(row[0]))
         elif not content:
             # Stable partition across visited directories, including a hit
             # at the truncation boundary. Do not scan ahead for more hits.
@@ -278,7 +284,7 @@ def search(root, q, cancelled=None):
     def file_order(entry):
         name = entry.name.lower()
         if by_path:
-            return (targets.get(lower_prefix + name, 2), name, entry.name)
+            return (path_order(prefix + entry.name), name, entry.name)
         return (not content and name != term, name, entry.name)
 
     def collect_names():
@@ -350,7 +356,7 @@ def search(root, q, cancelled=None):
     # A pasted path can be relative to either the project or the scope.
     # Follow only eligible entries returned by scandir, never the query.
     if by_path:
-        targets = {prefix.lower() + term: 1, term: 0}
+        targets = {prefix.lower() + term: (1, prefix + original_term), term: (0, original_term)}
     preferred = []
     pending = [(str(folder), prefix)]
     while pending or preferred:
@@ -395,26 +401,30 @@ def search(root, q, cancelled=None):
             if reason == 'timeout' and not content:
                 collect_names()
             return finish(reason)
-        dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
         if by_path:
             # Promote at most one branch per next component. A parent can
             # already contain 201 matches; never visit unrelated subtrees
             # once full, even when an exact path has yet to be checked.
-            parts = set()
-            for target in targets:
+            parts = {}
+            for target, (_, spelling) in targets.items():
                 if target.startswith(lower_prefix):
                     part, _, rest = target[len(lower_prefix):].partition('/')
                     if rest:
-                        parts.add(part)
+                        # Prefer the spelling pasted by the user among
+                        # case-sensitive siblings, then fall back as before.
+                        parts[part] = spelling.split('/')[prefix.count('/')]
+            spellings = set(parts.values())
+            dirs.sort(key=lambda e: (e.name.lower(), e.name in spellings, e.name), reverse=True)
             for d in dirs:
                 child_dir = (d.path, prefix+d.name+'/')
                 name = d.name.lower()
                 if name in parts:
                     preferred.append(child_dir)
-                    parts.remove(name)
+                    del parts[name]
                 elif len(result) <= 200:
                     pending.append(child_dir)
         else:
+            dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
             pending.extend((d.path, prefix+d.name+'/') for d in dirs)
         if not content:
             collect_names()

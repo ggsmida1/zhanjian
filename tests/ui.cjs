@@ -2809,6 +2809,49 @@ test('slow file status names the project and clears after a failed history read'
   assert.match(await p.textContent('#toast'), /无法恢复预览.*a\.c/);
   assert.equal(await current(),'b.c');
 });
+for (const folder of ['', 'src']) test('SSH file opens survive a refresh between press and release in ' + (folder || 'root'), async t => {
+  const {p, click, hold, waiting, release, get} = await remoteFileTree(t);
+  const path = folder ? 'src/driver.c' : 'b.c';
+  if (folder) await click('dir',folder);
+  await hold('refresh', {op:'ls',path:folder});
+  await click('refresh'); await waiting('refresh');
+  const row = get('file',path);
+  await row.hover();
+  await p.mouse.down();
+  await release('refresh');
+  await p.mouse.up();
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').map(q => q.path)), [path]);
+  assert.equal(await p.locator('.tab.on [data-action=tab]').getAttribute('title'), path);
+});
+
+test('SSH file opens keep a preview pressed while an older read and refresh finish', async t => {
+  const {p, click, hold, waiting, release, get, current} = await remoteFileTree(t);
+  await hold('older', {op:'read',path:'a.c'});
+  await click('file','a.c'); await waiting('older');
+  await hold('refresh', {op:'ls',path:''});
+  await click('refresh'); await waiting('refresh');
+  await get('file','b.c').hover();
+  await get('previewFile','b.c').hover();
+  await p.mouse.down();
+  await release('older'); await release('refresh');
+  await p.mouse.up();
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'read').map(q => q.path)), ['a.c','b.c']);
+  assert.equal(await current(), 'b.c');
+  assert.equal(await get('pinTab').count(), 1);
+});
+for (const change of ['removed','dragged away']) test('SSH file opens ignore a refreshed row when ' + change, async t => {
+  const {p, click, hold, waiting, release, get} = await remoteFileTree(t);
+  await hold('refresh', {op:'ls',path:''});
+  await click('refresh'); await waiting('refresh');
+  await get('file','b.c').hover();
+  await p.mouse.down();
+  if (change === 'removed') await p.evaluate(() => mock.missing = true);
+  await release('refresh');
+  if (change === 'dragged away') await get('file','a.c').hover();
+  await p.mouse.up();
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === 'read')), []);
+});
+
 test('SSH file opens skip stale clicks across same-host projects while directories are slow', async t => {
   const {p, click, hold, waiting, release, current, get} = await remoteFileTree(t, ['/boardB','/boardA']);
   await hold('dir', {op:'ls',root:'/boardA',path:'src'});
@@ -3002,6 +3045,50 @@ for (const entry of ['F4', 'Ctrl+P', 'idle']) test('slow preview with editor fin
   assert.equal(await p.locator('.dirtyMark').count(), 0);
   assert.equal(await current(), 'a.c');
   assert.equal(await query.inputValue(), entry === 'F4' ? 'cd' : 'abcd');
+});
+for (const route of ['stay', 'folder', 'return', 'project', 'find', 'find one', 'reopen']) test('replace scope / ' + route, async t => {
+  const {p, open, click, get, current} = await app(t);
+  await open();
+  await click('file', 'a.c');
+  await p.keyboard.press('ArrowDown');
+  await p.keyboard.press('Home');
+  for (let i = 0; i < 3; i++) await p.keyboard.press('Shift+ArrowRight');
+  const findOnly = route.startsWith('find');
+  await p.keyboard.press(findOnly ? 'Control+f' : 'Control+h');
+  const field = p.locator('.find-widget :focus');
+  await field.waitFor();
+  if (!findOnly) {
+    await field.fill('float');
+    await p.keyboard.press('Alt+l');
+  }
+  if (route === 'folder') {
+    await get('dir','src').hover();
+    await click('findIn','src');
+    await p.fill('dialog [name=term]', 'driver');
+    await p.keyboard.press('Enter');
+    await click('result', '0');
+    assert.equal(await current(), 'src/driver.c');
+  } else if (route === 'return' || route === 'project') {
+    await open('/boardB');
+    await click('file', 'a.c');
+    if (route === 'return') await click('back');
+    assert.match(await p.innerText('#crumb'), route === 'return' ? /boardA/ : /boardB/);
+  }
+  if (route === 'reopen') {
+    await click('file', 'b.c');
+    await p.keyboard.press('Control+h');
+    await p.locator('.find-widget .find-part textarea').fill('int');
+    await p.locator('.find-widget .replace-part textarea').fill('long');
+  }
+  if (!findOnly && route !== 'stay' && route !== 'reopen') {
+    assert.equal(await p.locator('.find-widget .find-part textarea').inputValue(), 'int');
+    assert.ok(await p.locator('.find-widget .replace-part textarea').isHidden());
+  }
+  await p.keyboard.press(route === 'find one' ? 'Control+Shift+Digit1' : 'Control+Alt+Enter');
+  const text = await p.evaluate(()=>monaco.editor.getEditors()[0].getValue());
+  const types = { stay: ['float', 'int'], reopen: ['long', 'long'] }[route] || ['int', 'int'];
+  assert.deepEqual(text.split('\n').slice(1), [types[0] + ' line2;', types[1] + ' line3;', '']);
+  if (route !== 'stay' && route !== 'reopen') assert.match(await p.innerText('#toast'), /Ctrl\+H/);
 });
 test("reveal current file expands only its ancestors, including paged entries", async (t) => {
   const ui = await app(t), { p, click, open, get } = ui;
@@ -4194,6 +4281,44 @@ test('a delayed content hit cannot change the newer selected match or notice', a
   }), 'probe');
 });
 
+test('pasted location in a path preserves history, results and draft navigation', async t => {
+  const {p,open,click,get,current} = await app(t);
+  await open('C:\\work dir\\板'); await click('file','a.c');
+  await p.keyboard.press('Control+End');await p.keyboard.type('draft');
+  await p.evaluate(()=>mock.hits=[['src/camera driver.c',1,''],['dir/src/camera driver.c',1,'']]);
+  const input = p.locator('dialog [name=term]'), pos = () => p.innerText('#status');
+  const pasted = 'c:\\work dir\\板\\src\\camera driver.c:2:6';
+  await p.keyboard.press('Control+p'); await input.fill(pasted); await input.press('Enter');
+  await get('result','0').waitFor();
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').at(-1).term),'src/camera driver.c');
+  assert.match(await get('result','0').innerText(),/2:6/);
+  await input.press('Control+Enter');assert.equal(await current(),'src/camera driver.c');
+  assert.match(await pos(),/行 2，列 6/);await p.keyboard.press('F4');
+  assert.equal(await current(),'dir/src/camera driver.c');assert.match(await pos(),/行 2，列 6/);
+  await p.keyboard.press('Alt+ArrowLeft');await p.keyboard.press('Control+Shift+f');
+  assert.equal(await input.inputValue(),pasted);assert.equal(await get('result','0').getAttribute('aria-selected'),'true');
+  await input.press('Escape');await p.keyboard.press('Alt+ArrowLeft');assert.equal(await current(),'a.c');
+  assert.match(await pos(),/未保存/);assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==='search').length),1);
+});
+test('pasted location keeps literal queries and blocks unrelated absolute paths', async t => {
+  const {p,open,click,get} = await app(t);await open();await click('search');
+  const input=p.locator('dialog [name=term]'), searches=()=>p.evaluate(()=>mock.calls.filter(q=>q.op==='search').map(q=>q.term));
+  await input.fill('/boardAB/src/a.c:2');await input.press('Enter');
+  assert.match(await p.innerText('#message'),/当前工程/);assert.deepEqual(await searches(),[]);
+  for (const query of ['"test.c:2"','chip:3','a.c:0','a.c:1:0','a.c:bad','a.c:123456789123']) {
+    await input.fill(query);await input.press('Enter');await get('result','0').waitFor();
+    assert.equal((await searches()).at(-1),query.replaceAll('"',''));
+  }
+  await p.selectOption('dialog [name=type]','body');await input.fill('src/main.c:2:3');await input.press('Enter');
+  await get('result','0').waitFor();assert.equal((await searches()).at(-1),'src/main.c:2:3');
+});
+test('pasted location warns when position exceeds the active model', async t => {
+  const {p,open,click,get} = await app(t);await open();await click('search');
+  const input=p.locator('dialog [name=term]');
+  await input.fill('src/driver.c:900:15');await input.press('Enter');await get('result','0').waitFor();
+  await input.press('Enter');assert.match(await p.innerText('#status'),/行 4，列 1/);
+  assert.match(await p.innerText('#toast'),/900:15.*4:1/);
+});
 test('result cursor follows back and forward in the same search, even on the same line number in another file', async t => {
   const ui = await app(t), {p, open, current, get} = ui;
   await open(); await searchFor(ui, [['a.c',1,''], ['a.c',2,''], ['b.c',2,''], ['c.c',3,'']]);

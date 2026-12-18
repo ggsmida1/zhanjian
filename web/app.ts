@@ -1,12 +1,12 @@
 import { bufferLog, exportLog } from "./log.mjs";
-import { diagnostic as diag } from "./diagnostic.mjs";
+import { diagnostic as diag, fileQuery } from "./diagnostic.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 import "monaco-editor/esm/vs/basic-languages/cpp/cpp.contribution.js";
 import "monaco-editor/esm/vs/basic-languages/python/python.contribution.js";
 import "monaco-editor/esm/vs/basic-languages/shell/shell.contribution.js";
 import "monaco-editor/esm/vs/basic-languages/java/java.contribution.js";
 import "monaco-editor/esm/vs/basic-languages/typescript/typescript.contribution.js";
-import "monaco-editor/esm/vs/editor/contrib/find/browser/findController.js";
+import { CommonFindController } from "monaco-editor/esm/vs/editor/contrib/find/browser/findController.js";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.15") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.16") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -351,6 +351,23 @@ for (const type of ["keydown", "input", "paste", "compositionstart", "pointerdow
   }, true);
 }
 ed.onDidChangeModelContent(nextTabRequest);
+// Monaco drops the selection scope on a model switch. Keep Find available,
+// but require reopening Replace before it can edit the whole new file.
+const findState = CommonFindController.get(ed).getState();
+ed.onWillChangeModel(() => {
+  if (findState.isReplaceRevealed) findState.change({isReplaceRevealed: false}, false);
+});
+// Monaco also enables both replace shortcuts when only Find is visible.
+$("editor").addEventListener("keydown", e => {
+  if (!e.ctrlKey || e.metaKey || !findState.isRevealed || findState.isReplaceRevealed) return;
+  const replace = e.altKey && !e.shiftKey && e.key === "Enter" ||
+    e.shiftKey && !e.altKey && e.code === "Digit1";
+  if (replace) {
+    e.preventDefault();
+    e.stopPropagation();
+    notify("请先按 Ctrl+H 打开替换，核对替换内容和范围");
+  }
+}, true);
 // An explicit selection, even without edits, establishes the next typing target.
 ed.onDidChangeCursorSelection(e => { if (e.source === "keyboard") nextTabRequest(); });
 // Ctrl+F can take focus during a read. A dialog may also restore find focus
@@ -466,22 +483,25 @@ function showFile(f, line = 0, column = 1, result = null) {
     // The snippet may be trimmed, truncated or older than this draft.
     const hit = result?.term && line <= f.m.getLineCount()
       ? matchOffsets(f.m.getLineContent(line), result.term) : null;
+    const target = f.m.validatePosition({ lineNumber: line, column });
+    const limit = ed.getOption(monaco.editor.EditorOption.stopRenderingLineAfter);
+    if (limit >= 0 && (hit ? hit.right : target.column) > limit && !ed.getLayoutInfo().isViewportWrapping) {
+      f.wrapSearch = true;
+      ed.updateOptions({ wordWrap: "on" });
+    }
     if (hit) {
-      // On mixed-length sources Monaco may select beyond the rendered line.
-      const limit = ed.getOption(monaco.editor.EditorOption.stopRenderingLineAfter);
-      if (limit >= 0 && hit.right > limit && !ed.getLayoutInfo().isViewportWrapping) {
-        f.wrapSearch = true;
-        ed.updateOptions({ wordWrap: "on" });
-      }
       const selection = new monaco.Selection(line, hit.right + 1, line, hit.left + 1);
       ed.setSelection(selection);
       ed.revealRangeInCenter(selection);
     } else {
-      ed.setPosition({ lineNumber: line, column });
-      ed.revealLineInCenter(ed.getPosition().lineNumber);
+      ed.setPosition(target);
+      ed.revealPositionInCenter(target);
     }
     if (result?.term && !hit) notify("该行已找不到关键词，请重新搜索");
-    else if (result?.notice) {
+    else if (result?.location && (line !== target.lineNumber || column !== target.column)) {
+      notify("位置 " + line + ":" + column + " 超出文件范围，已定位到 " + target.lineNumber + ":" + target.column);
+      resultToast = toastTimer;
+    } else if (result?.notice) {
       notify(result.notice);
       resultToast = toastTimer;
     }
@@ -797,6 +817,29 @@ async function browseHost(path, mode = "browse", offset = 0) {
 }
 // Match only names already rendered in this list. Moving focus never reads a directory.
 nameKeys($("list"), '[data-action=dir], [data-action=file]');
+// A refresh can replace the pressed row and move its neighbours before mouseup.
+// Recover only that lost click, on the same file and within its original bounds.
+let treePress;
+$("list").addEventListener("pointerdown", e => {
+  const row = e.target.closest('[data-action=file], [data-action=previewFile]');
+  treePress = row && e.button === 0 && e.isPrimary && {
+    row, rect: row.getBoundingClientRect(), id: e.pointerId, project: w,
+  };
+});
+function clearTreePress() { treePress = null; }
+window.addEventListener("blur", clearTreePress);
+document.addEventListener("pointercancel", clearTreePress, true);
+document.addEventListener("keydown", clearTreePress, true);
+$("list").addEventListener("wheel", clearTreePress, {passive: true});
+document.addEventListener("pointerup", e => {
+  const press = treePress;
+  if (!press || e.pointerId !== press.id) return;
+  clearTreePress();
+  const {row, rect, project} = press;
+  if (row.isConnected || w !== project || side !== "tree" || dialog.open || !$("list").contains(e.target) ||
+      e.clientX < rect.left || e.clientX >= rect.right || e.clientY < rect.top || e.clientY >= rect.bottom) return;
+  $("list").querySelector(rowSelector(row.dataset.action, row.dataset.value))?.click();
+}, true);
 const nameHint = '<small class="grow ellipsis nameHint" style="text-align:center" role="status"></small>';
 function nameKeys(list, selector = "button") {
   let query = "", missed = false, timer, hint;
@@ -1648,9 +1691,10 @@ function openResult(snapshot, index, preview, notice = "") {
   // Advance before I/O so a missing file can be passed with one more keystroke.
   snapshot.selected = index;
   const [path, line] = snapshot.response.items[index];
-  const result = { term: snapshot.content ? snapshot.term : "", notice,
+  const location = snapshot.location;
+  const result = { term: snapshot.content ? snapshot.term : "", notice, location,
     position: { id: snapshot.id, index } };
-  return openFile(path, { line, track: true, preview, result });
+  return openFile(path, { line: location?.line ?? line, column: location?.column, track: true, preview, result });
 }
 async function stepResult(delta) {
   const snapshot = w?.lastSearch;
@@ -1697,7 +1741,8 @@ function search(scope = "", resume = false) {
         state.textContent = "正在搜索…";
         const content = d.type === "body";
         const id = uid();
-        const request = api(x, "search", "", { searchId: id, term: d.term, content, scope });
+        const query = content ? { term: d.term } : fileQuery(d.term, x.root, scope);
+        const request = api(x, "search", "", { searchId: id, term: query.term, content, scope });
         const finished = () => {
           clearTimeout(job.timer);
           if (activeSearch === job) activeSearch = null;
@@ -1721,7 +1766,8 @@ function search(scope = "", resume = false) {
           state.textContent = "搜索已取消";
           return false;
         }
-        x.lastSearch = { id: Symbol(), term: d.term, content, scope, response: r, selected: 0 };
+        x.lastSearch = { id: Symbol(), term: d.term, content, scope, response: r, selected: 0,
+          location: query.line ? { line: query.line, column: query.column } : null };
         render(x.lastSearch, false);
       } catch (e) {
         if (current()) {
@@ -1737,7 +1783,8 @@ function search(scope = "", resume = false) {
   const submit = dialog.querySelector("[type=submit]");
   resumeButton.hidden = !x.lastSearch;
   function render(snapshot, restored) {
-    const {term, content, response: r} = snapshot;
+    const {term, content, response: r, location} = snapshot;
+    const destination = location ? " · " + location.line + ":" + location.column : "";
     resumeButton.hidden = true;
     submit.textContent = "重新搜索";
     const notes = [];
@@ -1754,7 +1801,7 @@ function search(scope = "", resume = false) {
     box.innerHTML = r.items.map(([path, line, snippet], i) =>
       '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
       '" data-action=result data-value="' + i + '" title="' + esc(path) + '">' + ICONS.FileCode2 +
-      '<span class=double><strong>' + esc(base(path)) + (content ? " · " + line : "") + '</strong>' +
+      '<span class=double><strong>' + esc(base(path)) + (content ? " · " + line : destination) + '</strong>' +
       (content ? '<code>' + previewMatch(snippet, term) + '</code>' : '') + '<small>' + esc(path) + '</small></span></button>'
     ).join("");
     box.scrollTop = 0;
@@ -1792,7 +1839,11 @@ function search(scope = "", resume = false) {
     dialog.querySelector("[type=submit]").disabled = false;
   };
   input.oninput = changed;
-  dialog.querySelector("[name=type]").onchange = changed;
+  const searchType = dialog.querySelector("[name=type]");
+  function updateHint() {
+    input.placeholder = searchType.value === "body" ? "输入关键词后回车" : "输入文件名或路径，如 src/main.c:42:5";
+  }
+  searchType.onchange = () => { changed(); updateHint(); };
   if (scope) $("scope").querySelector("button").onclick = () => {
     scope = "";
     $("scope").remove();
@@ -1814,7 +1865,8 @@ function search(scope = "", resume = false) {
     input.value = previous.term;
     dialog.querySelector("[name=type]").value = previous.content ? "body" : "name";
     render(previous, true);
-  } else if (resume) dialog.querySelector("[name=type]").value = "body";
+  } else if (resume) searchType.value = "body";
+  updateHint();
   input.focus();
 }
 function gitView() {

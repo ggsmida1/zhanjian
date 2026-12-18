@@ -1,4 +1,4 @@
-import { diagnostic } from "../web/diagnostic.mjs";
+import { diagnostic, fileQuery } from "../web/diagnostic.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 test("space in clang path and ninja prefix", () => {
@@ -10,4 +10,24 @@ test("MSVC location", () => {
 test("warning containing error is not the first error", () => {
   assert.deepEqual(diagnostic("error.c:4: warning: error code"), {path:"error.c",line:4,column:1,error:false});
   assert.equal(diagnostic("ninja: build stopped"),null);
+});
+test("file query keeps spaces and Unicode, and resolves Windows roots case-insensitively", () => {
+  assert.deepEqual(fileQuery("e:\\BSP\\驱动 程序\\camera driver.cpp:82:5:", "E:/bsp/", "驱动 程序"),
+    {term:"驱动 程序/camera driver.cpp", line:82, column:5});
+  assert.deepEqual(fileQuery("D:/main.c:1", "d:\\"), {term:"main.c", line:1, column:1});
+  assert.deepEqual(fileQuery("src\\a.h:8:", "D:/bsp"), {term:"src/a.h", line:8, column:1});
+});
+test("file query enforces the SSH root and selected directory boundaries", () => {
+  assert.deepEqual(fileQuery("/src/a.c:4:6", "/", "src"), {term:"src/a.c", line:4, column:6});
+  assert.deepEqual(fileQuery("/board/src/a.c:4", "/board", "src"), {term:"src/a.c", line:4, column:1});
+  for (const term of ["/Board/a.c:1", "/board2/a.c:2", "/board/../a.c:3", "D:/board/a.c:1"]) {
+    assert.throws(() => fileQuery(term, "/board"), /当前工程/);
+  }
+  assert.throws(() => fileQuery("/board/src2/a.c:1", "/board", "src"), /当前目录/);
+});
+test("file query preserves literal names, quotes and invalid coordinates", () => {
+  assert.deepEqual(fileQuery('"a.c:2:3"', "/"), {term:"a.c:2:3"});
+  for (const term of ["Makefile:1", "a.c:0", "a.c:-2", "a.c:2:0", "a.h:1000000000", "a.c:1:2:3", "a.c:1: warning"]) {
+    assert.deepEqual(fileQuery(term, "/"), {term});
+  }
 });

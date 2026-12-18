@@ -169,6 +169,38 @@ class Directory(unittest.TestCase):
         self.assertTrue(all(row[0].startswith('archive/') for row in scoped['items']))
         self.assertEqual(len(scoped['items']), 200)
 
+    def test_pasted_path_prefers_original_case_before_truncation(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        # Simulate case-sensitive siblings even on a Windows test machine.
+        scope = 'vendor'
+        (self.root / scope).mkdir()
+
+        def entry(name, directory=False):
+            return SimpleNamespace(name=name, path=name, is_symlink=lambda: False,
+                                   is_dir=lambda **kw: directory, is_file=lambda **kw: not directory,
+                                   stat=lambda **kw: SimpleNamespace(st_file_attributes=0))
+
+        def scan(path):
+            if path == other:
+                return nullcontext(entry(f'sensor.c.{i:03}') for i in range(201))
+            if path == wanted:
+                return nullcontext([entry('Sensor.c'), entry('sensor.c')])
+            return nullcontext([entry('Drivers', True), entry('drivers', True)])
+
+        for wanted, other in [('Drivers', 'drivers'), ('drivers', 'Drivers')]:
+            for folder, term in [('', rf'.\{wanted}\sensor.c'), (scope, wanted + '//./sensor.c'),
+                                 (scope, 'vendor/' + wanted + '/sensor.c')]:
+                with self.subTest(folder=folder, term=term), patch.object(os, 'scandir', side_effect=scan) as scans:
+                    reply = host.handle(dict(op='search', root=str(self.root), term=term, scope=folder))
+                    self.assertEqual(reply['reason'], 'limit')
+                    self.assertEqual(len(reply['items']), 200)
+                    prefix = (folder + '/' if folder else '') + wanted + '/'
+                    self.assertEqual([r[0] for r in reply['items'][:2]],
+                                     [prefix + 'sensor.c', prefix + 'Sensor.c'])
+                    self.assertEqual([c.args[0] for c in scans.call_args_list[1:]], [wanted, other])
+
     def test_scoped_path_precedes_copies_before_truncation(self):
         scope = 'vendor/板 卡'
         path = 'drivers/相机 A/Sensor.c'
