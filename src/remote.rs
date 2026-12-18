@@ -50,11 +50,11 @@ fn children() -> &'static Mutex<HashMap<u32, Child>> {
     CHILDREN.get_or_init(Default::default)
 }
 impl Tracked {
-    fn add(mut child: Child) -> Result<Self, String> {
+    fn add(child: Child) -> Result<Self, String> {
         let mut map = children().lock().unwrap();
         if CLOSING.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(map);
+            terminate(child);
             return Err("工作台正在退出".into());
         }
         let id = child.id();
@@ -328,6 +328,11 @@ fn command_for(host: &str, len: usize, mode: &str) -> Command {
     );
     if host.is_empty() {
         let mut cmd = Command::new("python.exe");
+        // The local stream uses only the standard library. Skip site hooks
+        // that can print to stdout or alter the long-lived interpreter.
+        if mode == "stream" {
+            cmd.arg("-S");
+        }
         cmd.args(["-I", "-u", "-c", &bootstrap]);
         if !mode.is_empty() {
             cmd.arg(mode);
@@ -424,7 +429,7 @@ impl Pipe {
                 match (reply.get("data"), reply.get("error")) {
                     (Some(data), None) if !data.is_null() => Ok(reply),
                     (None, Some(Value::String(_))) => Ok(reply),
-                    _ => Err("SSH 目录响应格式不正确，请重试".into()),
+                    _ => Err("只读请求响应格式不正确，请重试".into()),
                 }
             }
             Err(_) => {
@@ -432,7 +437,7 @@ impl Pipe {
                     .trim()
                     .to_owned();
                 Err(if msg.is_empty() {
-                    "SSH 目录连接中断或超时，请重试".into()
+                    "只读请求中断或超时，请重试".into()
                 } else {
                     msg
                 })
@@ -510,11 +515,14 @@ impl Queue {
 type Pool = Arc<Mutex<HashMap<String, Queue>>>;
 static POOL: OnceLock<Pool> = OnceLock::new();
 pub fn fetch(host: &str, q: &Value) -> Result<Value, String> {
+    // The empty key is reserved for one local helper across all roots.
+    // Named SSH hosts keep their own queues and longer idle lifetime.
+    let idle = Duration::from_secs(if host.is_empty() { 60 } else { 300 });
     dispatch(
         POOL.get_or_init(Default::default),
         host,
         q,
-        Duration::from_secs(300),
+        idle,
         Pipe::start,
     )
 }
@@ -528,13 +536,15 @@ fn dispatch(
     // The worker may replay once after a stale transport. No mutation ever
     // belongs on this queue, even if a future caller skips the outer check.
     if !matches!(q["op"].as_str(), Some("ls" | "read" | "terminalDir")) {
-        return Err("SSH 目录连接仅支持只读操作".into());
+        return Err("此通道仅支持只读操作".into());
     }
     // Tree expansions and previews can already have waited in the UI queue.
-    let timeout = |q: &Value| if q["op"] == "read" {
-        "文件读取超时，请重试"
-    } else {
-        "目录查询超时，请重试"
+    let timeout = |q: &Value| {
+        if q["op"] == "read" {
+            "文件读取超时，请重试"
+        } else {
+            "目录查询超时，请重试"
+        }
     };
     let message = timeout(q);
     let waited = if matches!(q["op"].as_str(), Some("ls" | "read")) {
@@ -548,9 +558,9 @@ fn dispatch(
     }
     let deadline = Instant::now() + remaining;
     let (tx, rx) = mpsc::channel();
-    let mut map = pool.lock().unwrap();
     let key = host.to_owned();
     let mut job = (q.clone(), tx, deadline);
+    let mut map = pool.lock().unwrap();
     if let Some(queue) = map.get_mut(&key) {
         match queue.push(job) {
             Ok(()) => {
@@ -725,6 +735,48 @@ for line in sys.stdin:
         ))
     }
     #[test]
+    fn local_read_requests_use_the_queue_without_routing_search_or_writes() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        for (op, path) in [("ls", "src"), ("read", "src/host.py")] {
+            let expired = json!({"op":op,"root":root,"path":path,"queueWaitMs":25000});
+            assert!(matches!(crate::request(expired), Err(e) if e.contains("超时")));
+        }
+        let query = json!({"op":"search","root":root,"scope":"src","term":"host.py"});
+        assert_eq!(crate::request(query).unwrap()["items"][0][0], "src/host.py");
+        for op in ["search", "save", "start", "poll"] {
+            assert!(fetch("", &json!({"op":op})).unwrap_err().contains("只读"));
+        }
+    }
+
+    #[test]
+    fn local_and_named_workers_do_not_share_a_pipe() {
+        let pool = Pool::default();
+        let call = |host: &str, n: i32| {
+            dispatch(
+                &pool,
+                host,
+                &json!({"op":"ls","n":n}),
+                Duration::from_secs(5),
+                echo,
+            )
+            .unwrap()
+        };
+        let local = call("", 0);
+        let named = call("local", 1);
+        assert_ne!(local[0], named[0]);
+        assert_eq!(call("", 2), json!([local[0], 2]));
+        assert_eq!(call("local", 3), json!([named[0], 3]));
+    }
+
+    #[test]
+    fn local_stream_ignores_python_startup_customizations() {
+        let cmd = helper_command("", HELPER.len(), true);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.iter().any(|s| *s == "-I"));
+        assert!(args.iter().any(|s| *s == "-S"));
+    }
+
+    #[test]
     fn helper_accepts_large_source_and_multiple_requests() {
         let mut source = HELPER.to_vec();
         source.resize(source.len() + 65536, b' ');
@@ -869,9 +921,25 @@ for line in sys.stdin:
             assert!(status.success());
             return;
         }
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut local_id = None;
+        for (op, path) in [
+            ("ls", "src"),
+            ("read", "src/host.py"),
+            ("terminalDir", "src"),
+        ] {
+            let q = json!({"op":op,"root":root,"path":path});
+            let reply = crate::request(q.clone()).unwrap();
+            let expected = crate::unpack(run_helper("", &q).unwrap()).unwrap();
+            assert_eq!(reply, expected);
+            let map = children().lock().unwrap();
+            assert_eq!(map.len(), 1);
+            let id = *map.keys().next().unwrap();
+            assert_eq!(*local_id.get_or_insert(id), id);
+        }
         let first = echo("a").unwrap();
         let other = echo("b").unwrap();
-        assert_eq!(children().lock().unwrap().len(), 2);
+        assert_eq!(children().lock().unwrap().len(), 3);
         shutdown();
         assert!(children().lock().unwrap().is_empty());
         for pipe in [first, other] {

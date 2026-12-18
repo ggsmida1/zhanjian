@@ -146,6 +146,28 @@ class Directory(unittest.TestCase):
         self.assertEqual(self.query(r'芯片 A\sensor.c', False)['items'],
                          [['vendor/芯片 A/sensor.c', 1, '']])
 
+    def test_pasted_path_precedes_similar_paths_before_truncation(self):
+        real = 'drivers/相机 A/Sensor.c'
+        target = self.root / real
+        target.parent.mkdir(parents=True)
+        target.touch()
+        alias = self.root / 'archive' / target.parent.relative_to(self.root)
+        alias.mkdir(parents=True)
+        for i in range(201):
+            (alias / f'sensor.c.{i:03}').touch()
+        term = r'DRIVERS\相机 A\sensor.c'
+        with patch.object(os, 'scandir', wraps=os.scandir) as scans:
+            result = self.query(term, False)
+        self.assertEqual(result['reason'], 'limit')
+        self.assertEqual(len(result['items']), 200)
+        self.assertEqual(result['items'][0], [real, 1, ''])
+        self.assertEqual(result['items'][1][0], 'archive/drivers/相机 A/sensor.c.000')
+        self.assertEqual(scans.call_count, 6)
+        # Scope still bounds traversal even if another subtree is a closer match.
+        scoped = host.handle(dict(op='search', root=str(self.root), term=term, scope='archive'))
+        self.assertTrue(all(row[0].startswith('archive/') for row in scoped['items']))
+        self.assertEqual(len(scoped['items']), 200)
+
     def test_relative_paths_and_content_separators(self):
         for folder in ['drivers/media', 'vendor/media', 'drivers/out', 'drivers/media/camera']:
             path = self.root / folder

@@ -341,6 +341,13 @@ def search(root, q, cancelled=None):
         if reason:
             return finish(reason)
         dirs.sort(key=lambda e: (e.name.lower(), e.name), reverse=True)
+        # Visit the branch of a pasted project path before similarly named
+        # copies can fill the result limit. Only reorder eligible entries.
+        if by_path and term.startswith(prefix.lower()):
+            part, _, rest = term[len(prefix.lower()):].partition('/')
+            if rest:
+                # The stack pops the last directory first.
+                dirs.sort(key=lambda d: d.name.lower() == part)
         pending.extend((d.path, prefix+d.name+'/') for d in dirs)
         files.sort(key=file_order)
         for entry in files:

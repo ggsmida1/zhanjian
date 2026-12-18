@@ -39,7 +39,7 @@ fn request(q: Value) -> Result<Value, String> {
     if q["op"] == "aliases" {
         return Ok(remote::aliases());
     }
-    if !host.is_empty() && matches!(q["op"].as_str(), Some("ls" | "read" | "terminalDir")) {
+    if matches!(q["op"].as_str(), Some("ls" | "read" | "terminalDir")) {
         return remote::fetch(host, &q);
     }
 
@@ -81,6 +81,7 @@ struct Session {
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     stop: Arc<AtomicBool>,
+    serial_released: Option<std::sync::mpsc::Receiver<()>>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -91,6 +92,64 @@ impl Drop for Session {
     }
 }
 type Store = Arc<Mutex<HashMap<String, Session>>>;
+// A COM port is exclusive. Each handle keeps the channel alive until after
+// its destructor runs, including a writer still borrowed by another IPC call.
+struct SerialHandle<T> {
+    inner: T,
+    _lease: std::sync::mpsc::Sender<()>,
+}
+impl<T: Read> Read for SerialHandle<T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl<T: Write> Write for SerialHandle<T> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+fn serial_session(
+    reader: impl Read + Send + 'static,
+    writer: impl Write + Send + 'static,
+    stop: Arc<AtomicBool>,
+) -> (Session, Box<dyn Read + Send>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = SerialHandle {
+        inner: reader,
+        _lease: tx.clone(),
+    };
+    let writer = SerialHandle {
+        inner: writer,
+        _lease: tx,
+    };
+    let session = Session {
+        write: Arc::new(Mutex::new(Box::new(writer))),
+        master: None,
+        child: None,
+        stop,
+        serial_released: Some(rx),
+    };
+    (session, Box::new(reader))
+}
+fn close_session(store: &Store, id: &str, timeout: Duration) -> Result<(), String> {
+    // Only explicit close waits, on the blocking pool and outside the registry.
+    let session = store.lock().unwrap().remove(id);
+    let Some(mut s) = session else { return Ok(()) };
+    if let Some(rx) = &s.serial_released {
+        s.stop.store(true, Ordering::Release);
+        s.write = Arc::new(Mutex::new(Box::new(std::io::sink())));
+        if rx.recv_timeout(timeout) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // Preserve only the stopped session and its receiver for a retry.
+            store.lock().unwrap().entry(id.to_owned()).or_insert(s);
+            return Err("串口仍在释放，请稍后重试".into());
+        }
+    }
+    Ok(())
+}
+
 fn size(q: &Value) -> PtySize {
     PtySize {
         rows: q["rows"].as_u64().unwrap_or(30).clamp(2, 500) as u16,
@@ -131,13 +190,10 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             .timeout(Duration::from_millis(60))
             .open()
             .map_err(error)?;
-        read = Box::new(port.try_clone().map_err(error)?);
-        Session {
-            write: Arc::new(Mutex::new(Box::new(port))),
-            master: None,
-            child: None,
-            stop: stop.clone(),
-        }
+        let (session, reader) =
+            serial_session(port.try_clone().map_err(error)?, port, stop.clone());
+        read = reader;
+        session
     } else {
         let host = q["host"].as_str().unwrap_or("");
         valid(host)?;
@@ -163,6 +219,7 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             write: Arc::new(Mutex::new(write)),
             master: Some(pair.master),
             child: Some(killer),
+            serial_released: None,
             stop: stop.clone(),
         }
     };
@@ -206,6 +263,7 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
                 Err(_) => break,
             }
         }
+        drop(read);
         let ended = {
             let mut map = store.lock().unwrap();
             if map
@@ -243,13 +301,11 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
                 .map_err(error);
         }
         let id = q["id"].as_str().ok_or("缺少会话")?;
-        let mut map = store.lock().unwrap();
         if q["op"] == "close" {
-            let session = map.remove(id);
-            drop(map);
-            drop(session);
+            close_session(&store, id, Duration::from_millis(500))?;
             return Ok(Value::Null);
         }
+        let mut map = store.lock().unwrap();
         let s = map.get_mut(id).ok_or("连接已断开")?;
         if let Some(t) = q["text"].as_str() {
             // An SSH peer can stop reading indefinitely. Never hold the session
@@ -303,7 +359,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::{sync::mpsc, time::Instant};
 
     #[test]
     fn search_ipc_handles_early_cancel_and_legacy_calls() {
@@ -330,29 +386,197 @@ mod tests {
     }
 
     #[test]
+    fn serial_close_releases_both_exclusive_handles_before_reopen() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+        let path = std::env::temp_dir().join(format!("wb-exclusive-{}", std::process::id()));
+        let mut file = OpenOptions::new();
+        file.read(true).write(true).share_mode(0);
+        for hold_reader in [true, false] {
+            let writer = file.create_new(true).open(&path).unwrap();
+            file.create_new(false);
+            let stop = Arc::new(AtomicBool::new(false));
+            let (session, reader) =
+                serial_session(writer.try_clone().unwrap(), writer, stop.clone());
+            let in_flight = session.write.clone();
+            let store = Store::default();
+            store.lock().unwrap().insert("s".into(), session);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let other = store.clone();
+            let close = thread::spawn(move || {
+                tx.send(close_session(&other, "s", Duration::from_secs(2)))
+                    .unwrap();
+            });
+            let start = Instant::now();
+            while !stop.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::yield_now();
+            }
+            assert!(store.try_lock().unwrap().is_empty());
+            let held: Box<dyn Send> = if hold_reader {
+                drop(in_flight);
+                Box::new(reader)
+            } else {
+                drop(reader);
+                Box::new(in_flight)
+            };
+            let early = rx.recv_timeout(Duration::from_millis(25));
+            let busy = file.open(&path).unwrap_err().raw_os_error();
+            drop(held);
+            close.join().unwrap();
+            drop(file.open(&path).unwrap());
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(busy, Some(32));
+            assert_eq!(
+                early,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                "reader={hold_reader} busy={busy:?}"
+            );
+            rx.recv().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn serial_close_reports_a_stalled_handle_without_holding_the_registry() {
+        let store = Store::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (session, reader) = serial_session(std::io::empty(), std::io::sink(), stop.clone());
+        store.lock().unwrap().insert("s".into(), session);
+        assert!(close_session(&store, "s", Duration::ZERO).is_err());
+        assert!(stop.load(Ordering::Acquire));
+        assert!(store.try_lock().unwrap().contains_key("s"));
+        assert!(close_session(&store, "s", Duration::ZERO).is_err());
+        drop(reader);
+        close_session(&store, "s", Duration::ZERO).unwrap();
+        assert!(store.try_lock().unwrap().is_empty());
+    }
+
+    // A headless test has no xterm.js to answer ConPTY's startup probes.
+    // Keep partial escape sequences across IPC chunks, per terminal.
+    #[derive(Default)]
+    struct Screen {
+        output: Vec<u8>,
+        cursor: bool,
+        attributes: bool,
+        prompt: bool,
+    }
+    impl Screen {
+        fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+            let mut reply = Vec::new();
+            for &byte in chunk {
+                self.output.push(byte);
+                if self.prompt {
+                    continue;
+                }
+                if self.output.ends_with(b"\x1b[6n") {
+                    self.cursor = true;
+                    reply.extend_from_slice(b"\x1b[1;1R");
+                } else if self.output.ends_with(b"\x1b[c") || self.output.ends_with(b"\x1b[0c") {
+                    self.attributes = true;
+                    reply.extend_from_slice(b"\x1b[?1;2c");
+                } else if self.output.ends_with(b"PS ") {
+                    self.prompt = true;
+                }
+            }
+            reply
+        }
+    }
+
+    #[test]
+    fn conpty_startup_queries_survive_chunk_boundaries() {
+        let stream = b"\x1b[1t\x1b[6n\x1b[c\x1b[?1004hPS C:\\> ";
+        for split in 0..=stream.len() {
+            let mut screen = Screen::default();
+            let mut reply = screen.feed(&stream[..split]);
+            reply.extend(screen.feed(&stream[split..]));
+            assert_eq!(reply, b"\x1b[1;1R\x1b[?1;2c");
+            assert!(screen.prompt && screen.cursor && screen.attributes);
+            assert_eq!(screen.output, stream);
+        }
+    }
+
+    type Event = (&'static str, Vec<u8>);
+    fn open_shell(q: Value, id: &'static str, store: &Store, tx: mpsc::Sender<Event>) {
+        let channel = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                let _ = tx.send((id, STANDARD.decode(s.trim_matches('"')).unwrap()));
+            }
+            Ok(())
+        });
+        open(q, channel, store.clone()).unwrap();
+    }
+
+    // Keep writes off the reader thread and release the registry lock first.
+    fn shell_event(
+        store: &Store,
+        rx: &mpsc::Receiver<Event>,
+        screens: &mut HashMap<&'static str, Screen>,
+        deadline: Instant,
+        phase: &str,
+    ) -> (&'static str, bool) {
+        let (id, chunk) = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(mpsc::RecvTimeoutError::Timeout)
+            .and_then(|remaining| rx.recv_timeout(remaining))
+            .unwrap_or_else(|error| {
+                let sessions = std::mem::take(&mut *store.lock().unwrap());
+                for (id, screen) in screens.iter() {
+                    let tail = &screen.output[screen.output.len().saturating_sub(160)..];
+                    eprintln!(
+                        "{id} master={:?} cursor={} attributes={} prompt={} bytes={} tail={:?}",
+                        sessions.get(*id).map(|s| s.master.is_some()),
+                        screen.cursor,
+                        screen.attributes,
+                        screen.prompt,
+                        screen.output.len(),
+                        String::from_utf8_lossy(tail)
+                    );
+                }
+                panic!("{phase} {error:?}, registered {}", sessions.len());
+            });
+        let reply = screens.get_mut(id).unwrap().feed(&chunk);
+        if !reply.is_empty() {
+            let writer = store.lock().unwrap().get(id).map(|s| s.write.clone());
+            if let Some(writer) = writer {
+                writer.lock().unwrap().write_all(&reply).unwrap();
+            }
+        }
+        (id, chunk.is_empty())
+    }
+
+    #[test]
     fn closing_one_shell_preserves_others_and_stops_readers() {
         let store = Store::default();
         let (tx, rx) = mpsc::channel();
         let root = std::env::temp_dir();
+        let mut screens = HashMap::new();
         for id in ["one", "two"] {
-            let tx = tx.clone();
-            let channel = Channel::new(move |body| {
-                if matches!(body, tauri::ipc::InvokeResponseBody::Json(s) if s == "\"\"") {
-                    let _ = tx.send(id);
-                }
-                Ok(())
-            });
-            open(json!({"id":id, "root":root}), channel, store.clone()).unwrap();
+            screens.insert(id, Screen::default());
+            open_shell(json!({"id":id, "root":root}), id, &store, tx.clone());
         }
         drop(tx);
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        // Closing while the host is still initializing measures its startup wait.
+        // Require both shells to be interactive before timing reader shutdown.
+        while screens.values().any(|s| !s.prompt) {
+            let (id, eof) = shell_event(&store, &rx, &mut screens, deadline, "startup");
+            assert!(!eof, "{id} exited during startup");
+        }
         for id in ["two", "one"] {
             let session = store.lock().unwrap().remove(id).unwrap();
             drop(session);
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), id);
+            let deadline = Instant::now() + timeout;
+            loop {
+                let (ended, eof) = shell_event(&store, &rx, &mut screens, deadline, id);
+                if eof {
+                    assert_eq!(ended, id);
+                    break;
+                }
+            }
         }
         assert!(store.lock().unwrap().is_empty());
         assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(5)),
+            rx.recv_timeout(timeout),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
     }
@@ -417,25 +641,28 @@ mod tests {
     fn shell_output(q: Value, command: &[u8]) -> String {
         let store = Store::default();
         let (tx, rx) = mpsc::channel();
-        let channel = Channel::new(move |body| {
-            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
-                let _ = tx.send(STANDARD.decode(s.trim_matches('"')).unwrap());
-            }
-            Ok(())
-        });
-        open(q, channel, store.clone()).unwrap();
-        let writer = store.lock().unwrap()["test"].write.clone();
-        writer.lock().unwrap().write_all(command).unwrap();
-        drop(writer);
-        let mut output = Vec::new();
-        while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(12)) {
-            if chunk.is_empty() {
+        open_shell(q, "test", &store, tx);
+        let mut screens = HashMap::from([("test", Screen::default())]);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut sent = false;
+        loop {
+            let phase = if sent {
+                "after command"
+            } else {
+                "waiting for prompt"
+            };
+            let (_, eof) = shell_event(&store, &rx, &mut screens, deadline, phase);
+            let screen = &screens["test"];
+            if eof {
+                assert!(sent, "shell exited before prompt");
                 assert!(store.lock().unwrap().is_empty());
-                return String::from_utf8_lossy(&output).into_owned();
+                return String::from_utf8_lossy(&screen.output).into_owned();
             }
-            output.extend(chunk);
+            if !sent && screen.prompt {
+                let writer = store.lock().unwrap()["test"].write.clone();
+                writer.lock().unwrap().write_all(command).unwrap();
+                sent = true;
+            }
         }
-        let sessions = std::mem::take(&mut *store.lock().unwrap());
-        panic!("no EOF after shell exit, registered {}", sessions.len());
     }
 }

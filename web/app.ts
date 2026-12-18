@@ -207,7 +207,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.2.9") +
+      (w ? "工程已打开" : "开发工作台　 /　0.2.10") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -714,17 +714,38 @@ async function browseHost(path, mode = "browse", offset = 0) {
     if (state.seq === seq) state.loading = null;
   }
 }
+// Match only names already rendered in this list. Moving focus never reads a directory.
+nameKeys($("list"), '[data-action=dir], [data-action=file]');
+function nameKeys(list, selector = "button") {
+  let query = "", last = 0;
+  list.addEventListener("focusout", () => { query = ""; });
+  list.addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey ||
+        !e.target.matches(selector) || e.key.length !== 1 || e.key === " ") return;
+    const now = performance.now();
+    const next = (now - last < 900 ? query : "") + e.key.toLowerCase();
+    last = now;
+    for (const row of list.querySelectorAll(selector)) {
+      if (row.textContent.toLowerCase().includes(next)) {
+        row.focus();
+        break;
+      }
+    }
+    query = next;
+  });
+}
 // One Tab stop for the page. Browsing a row never opens the project itself.
 function folderKeys(list, initial, parent, moveFocus) {
+  nameKeys(list);
   const rows = list.querySelectorAll("button");
   for (const row of rows) row.tabIndex = row === initial ? 0 : -1;
   let selected = initial;
-  list.onfocusin = ({target}) => {
+  list.addEventListener("focusin", ({target}) => {
     if (target === selected || !target.matches("button")) return;
     if (selected) selected.tabIndex = -1;
     selected = target;
     selected.tabIndex = 0;
-  };
+  });
   list.onkeydown = (e) => {
     if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     const row = e.target;
@@ -1053,6 +1074,31 @@ $("list").addEventListener("contextmenu", e => {
   e.preventDefault();
   row.focus({preventScroll:true});
   folderMenu(row);
+});
+// Only main rows participate. Tab still reaches the row's secondary commands.
+$("list").addEventListener("keydown", e => {
+  if (side !== "tree" || dialog.open || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+      e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !e.target.matches("button.row")) return;
+  const row = e.target;
+  let next;
+  if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+    const right = e.key === "ArrowRight";
+    if (row.dataset.action === "dir" && right !== (row.getAttribute("aria-expanded") === "true")) {
+      e.preventDefault();
+      if (!e.repeat) row.click();
+      return;
+    }
+    if (!right) next = row.closest(".treeChildren")?.previousElementSibling?.querySelector("button.row");
+    else if (row.dataset.action === "dir")
+      next = row.parentElement.nextElementSibling?.querySelector("button.row");
+  } else {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const rows = $("list").querySelectorAll("button.row");
+    const i = Array.prototype.indexOf.call(rows, row);
+    next = rows[{ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: rows.length - 1}[e.key]];
+  }
+  e.preventDefault();
+  next?.focus();
 });
 function treeBranch(path, depth) {
   const loading = w.pending.has(path) && w.pages.get(path)?.loading == null;
@@ -2013,7 +2059,7 @@ function updateLogBar() {
   };
   const state = $("logState");
   if (t.serial) {
-    state.textContent = t.port + " · " + t.name + "　" + t.baud + (t.closed ? "　已断开" : "");
+    state.textContent = t.port + " · " + t.name + "　" + t.baud + (t.closeFailed ? "　请重试断开" : t.closed ? "　已断开" : "");
   } else {
     state.title = t.error || address(t);
     state.textContent = project(t) + " · " + t.time + " · " + t.state + (t.code != null ? " (" + t.code + ")" : "");
@@ -2133,6 +2179,7 @@ async function newShell(cwd = "") {
     desc: cwd ? address(x) + " · 启动目录 " + cwd : address(x),
     no: ++shellCount,
     status: "连接中",
+    inputEpoch: 0,
   };
   // Retry only empty startup failures. Preserve any actual terminal output.
   for (const previous of sessions.filter(t =>
@@ -2145,12 +2192,15 @@ async function newShell(cwd = "") {
   term.open(el);
   tool("shell");
   const live = () => !s.closed && !s.closing && !s.removed;
-  const report = (e) => { if (live()) notify(e); };
+  const report = (e) => { if (live()) notify(e, true); };
   let ready;
   let writes = new Promise((resolve) => { ready = resolve; });
   term.onData((text) => {
-    if (live())
-      writes = writes.then(() => live() ? io(id, "write", { text }) : undefined).catch(report);
+    if (!live()) return;
+    const epoch = s.inputEpoch;
+    writes = writes.then(() => {
+      if (live() && epoch === s.inputEpoch) return io(id, "write", { text });
+    }).catch(report);
   });
   let emptyStartup = true;
   ch.onmessage = (data) => {
@@ -2170,7 +2220,10 @@ async function newShell(cwd = "") {
       q: { id, host: x.host, root: x.root, cwd, cols, rows },
       ch,
     });
-    if (s.removed || s.closing) return io(id, "close");
+    // A close sent before registration can miss the session. Wait for its
+    // outcome before cleaning up a late registration or resuming a failed close.
+    if (s.closing) await s.closing.catch(() => {});
+    if (s.removed) return io(id, "close").catch(e => notify(e, true));
     if (s.closed) return;
     emptyStartup = false;
     shellStatus(s, "");
@@ -2192,6 +2245,7 @@ async function newShell(cwd = "") {
   }
 }
 let shellCount = 0, portRequest = 0;
+const pendingSerial = new Map();
 async function ports() {
   const token = ++portRequest, tab = tabSeq, origin = dialog.querySelector("form");
   const current = () => token === portRequest && tab === tabSeq && !serial &&
@@ -2244,10 +2298,27 @@ async function ports() {
         append(s, dec.decode(bytes(data), { stream: true }));
       };
       const origin = dialog.querySelector("form");
-      await invoke("connect", { q: { id, port: s.port, baud: s.baud }, ch });
-      if (!origin.isConnected || !dialog.open || serial) {
+      // A dismissed connection may still own this port. Wait only for this
+      // port and skip any intervening forms that have since been dismissed.
+      const current = () => origin.isConnected && dialog.open && !serial;
+      const previous = pendingSerial.get(s.port);
+      const connecting = (async () => {
+        if (previous) {
+          notify("正在等待上一次连接释放串口…");
+          await previous.catch(() => {});
+          if (!current()) return false;
+          $("message").textContent = "";
+        }
+        await invoke("connect", { q: { id, port: s.port, baud: s.baud }, ch });
+        if (current()) return true;
         await io(id, "close").catch((e) => notify(e, true));
         return false;
+      })();
+      pendingSerial.set(s.port, connecting);
+      try {
+        if (!(await connecting)) return false;
+      } finally {
+        if (pendingSerial.get(s.port) === connecting) pendingSerial.delete(s.port);
       }
       serial = s;
       // Keep the draft, selection and line ending for this connection only.
@@ -2266,11 +2337,18 @@ async function ports() {
   );
 }
 let serialDraft = 0;
+$("send").addEventListener("keydown", e => {
+  if (e.key === "Enter" && e.repeat && e.target.closest('[data-action="send"]'))
+    e.preventDefault();
+});
 document.addEventListener("input", (event) => {
   if (event.target.id === "line") serialDraft++;
 });
 async function send() {
-  if (!serial || serial.closed) throw Error("串口未连接");
+  if (serial?.closeFailed) throw Error("串口状态未确认，请重试断开");
+  if (!serial || serial.closed || serial.closing) throw Error("串口未连接");
+  // Do not create a second confirmation holding a copy of an in-flight draft.
+  if (serial.sending) throw Error("上一条仍在发送，请稍后重试");
   const s = serial,
     input = $("line"),
     draft = serialDraft,
@@ -2279,7 +2357,7 @@ async function send() {
       value +
       { CRLF: "\r\n", LF: "\n", CR: "\r", 无: "" }[$("eol").value];
   const act = async () => {
-    if (serial !== s || s.closed || s.closing) throw Error("串口未连接");
+    if (serial !== s || s.closed || s.closing || s.closeFailed) throw Error("串口未连接");
     if (s.sending) throw Error("上一条仍在发送，请稍后重试");
     s.sending = true;
     try {
@@ -2296,7 +2374,7 @@ async function send() {
       "确认发送",
       act,
     );
-  await act();
+  await act().catch(e => notify(e, true));
 }
 function revealSession() {
   const bar = $("bar");
@@ -2465,6 +2543,10 @@ async function action(a, v = "") {
         s.closing = true;
         try {
           await io(s.id, "close");
+        } catch (error) {
+          s.closeFailed = true;
+          if (logTarget === s) updateLogBar();
+          throw error;
         } finally {
           s.closing = false;
         }
@@ -2599,7 +2681,9 @@ async function action(a, v = "") {
     return tool("shell");
   }
   if (a === "endShell") {
-    let s = shell;
+    const s = shell;
+    if (!s || s.removed) return;
+    if (s.closing) return notify("终端正在关闭，请稍候");
     return form(
       "结束终端会话？",
       "<p>" + esc(s.desc) + "<br>前台程序可能被中断。</p>",
@@ -2607,11 +2691,13 @@ async function action(a, v = "") {
       async () => {
         if (s.closing || s.removed) return false;
         const confirmation = dialog.querySelector("form");
-        s.closing = true;
+        // Confirming termination invalidates even input queued before startup.
+        s.inputEpoch++;
+        s.closing = io(s.id, "close");
         try {
-          await io(s.id, "close");
+          await s.closing;
         } finally {
-          s.closing = false;
+          s.closing = null;
         }
         const index = disposeShell(s);
         if (index < 0) return;
@@ -2716,8 +2802,9 @@ document.addEventListener(
       return;
     }
     if (e.key === "Enter" && e.target.id === "line") {
+      if (e.keyCode === 229) return;
       e.preventDefault();
-      send().catch(notify);
+      if (!e.repeat) send().catch(notify);
       return;
     }
     if (e.target.closest(".xterm") || e.metaKey || e.keyCode === 229) return;
@@ -2780,10 +2867,11 @@ window.requestExit = async () => {
     x.tabs.filter((f) => f.dirty).map((f) => address(x) + " / " + f.path),
   );
   const liveShell = sessions.some(s => !s.closed);
-  if (!dirty.length && !connected && !serial && !liveShell) return invoke("quit");
+  if (!dirty.length && !connected && !serial && !liveShell && !pendingSerial.size) return invoke("quit");
   form(
     "退出工作台？",
     dirty.map((t) => cap("未保存 · " + t)).join("") +
+      (pendingSerial.size ? cap("串口正在连接或释放，退出会中断连接。") : "") +
       (sessions.some(s => !s.closed && s.status === "连接中") ? cap("终端正在连接，尚未发送的输入会丢失。") : "") +
       "<p>退出会丢弃未保存的修改，关闭终端和串口。独立构建会尝试继续运行。</p>",
     "确认退出",

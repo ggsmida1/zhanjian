@@ -27,7 +27,7 @@ function installMock() {
     if (cmd === "connect") {
       (mock.channels ??= []).push(ch);
       (mock.connections ??= []).push(q);
-      const name = mock.connectByRoot ? 'connect'+q.root : 'connect';
+      const name = q.port === 'TEST-2' ? 'connect2' : mock.connectByRoot ? 'connect'+q.root : 'connect';
       await new Promise((ok) => (waiting[name] = ok));
       delete waiting[name];
       if (mock.failConnect) throw Error("模拟连接失败");
@@ -45,7 +45,7 @@ function installMock() {
           await new Promise(ok => waiting.ports = ok);
           delete waiting.ports;
         }
-        return ["TEST-1"];
+        return mock.extraPort ? ["TEST-1", "TEST-2"] : ["TEST-1"];
       }
       if (q.op === "write" && mock.holdWrite) {
         mock.holdWrite = false;
@@ -56,6 +56,8 @@ function installMock() {
         await new Promise((ok) => (waiting.close = ok));
         delete waiting.close;
       }
+      if (q.op === "write" && mock.failWrite) throw Error("模拟发送失败");
+      if (q.op === "close" && mock.failClose) throw Error("模拟断开失败");
       if (q.op === "write") (mock.keys ??= []).push([q.id, q.text]);
       if (q.op === "close" && window.mock.live === q.id)
         window.mock.live = null;
@@ -695,6 +697,59 @@ test("closing during terminal startup releases a late session", async (t) => {
   assert.equal(await p.evaluate(() => window.mock.live), null);
 });
 
+test("picker name fragment moves focus locally without entering a directory", async t => {
+  const {p, click, requests} = await largePicker(t);
+  await click("folderPage", "250");
+  const before = await requests();
+  await p.keyboard.type("437");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board437");
+  await p.keyboard.press("Tab");
+  await p.keyboard.press("Shift+Tab");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board437");
+  assert.deepEqual(await requests(), before);
+});
+test("tree name fragment skips action buttons and leaves folders closed", async t => {
+  const {p, open, click, get} = await app(t);
+  await open();
+  await p.evaluate(() => mock.deep = true);
+  await click("dir", "src");
+  await get("dir", "src/folder0").focus();
+  const reads = () => p.evaluate(() => mock.calls.filter(c => c.op === "ls" || c.op === "read"));
+  const before = await reads();
+  await p.keyboard.type("187");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "src/folder187");
+  assert.equal(await get("dir", "src/folder187").getAttribute("aria-expanded"), "false");
+  assert.deepEqual(await reads(), before);
+});
+test("picker name fragment leaves IME, shortcuts and path editing alone", async t => {
+  const {p, click, requests} = await largePicker(t);
+  await click("folderPage", "250");
+  const before = await requests();
+  for (const guard of [{isComposing:true}, {keyCode:229}, {altKey:true}, {ctrlKey:true}, {metaKey:true}]) {
+    await p.evaluate(guard => document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", {key:"4", bubbles:true, ...guard})), guard);
+    assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board250");
+  }
+  await p.locator("#jumpPath").focus();
+  await p.keyboard.press("End");
+  await p.keyboard.type("/437");
+  assert.equal(await p.inputValue("#jumpPath"), "/home/437");
+  assert.deepEqual(await requests(), before);
+});
+test("picker name fragment resets after cursor movement and focus changes", async t => {
+  const {p, click, requests} = await largePicker(t);
+  await click("folderPage", "250");
+  const before = await requests();
+  await p.keyboard.type("437");
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.type("299");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board299");
+  await p.locator("#host").focus();
+  await p.locator("#folders [tabindex='0']").focus();
+  await p.keyboard.type("418");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "/home/board418");
+  assert.deepEqual(await requests(), before);
+});
 async function largePicker(t) {
   const ui = await app(t);
   await ui.p.evaluate(() => mock.folderRev = "board");
@@ -1051,6 +1106,53 @@ async function largeTree(t) {
   await ui.get("moreFiles").waitFor();
   return ui;
 }
+
+test("tree arrow keys traverse main rows and paging without opening files", async t => {
+  const {p, get} = await largeTree(t);
+  const key = async (key, action, value) => {
+    await p.keyboard.press(key);
+    assert.deepEqual(await p.evaluate(() => [document.activeElement.dataset.action, document.activeElement.dataset.value]), [action, value]);
+  };
+  await get("dir", "src").focus();
+  await key("ArrowRight", "dir", "src/sub");
+  await key("ArrowDown", "file", "src/0.c");
+  await key("ArrowRight", "file", "src/0.c");
+  await key("ArrowLeft", "dir", "src");
+  await key("End", "file", "c.c");
+  for (const file of ["b.c", "a.c"]) await key("ArrowUp", "file", file);
+  await key("ArrowUp", "moreFiles", "src");
+  await key("ArrowUp", "file", "src/248.c");
+  await key("Home", "dir", "src");
+  await key("ArrowLeft", "dir", "src");
+  assert.equal(await get("dir","src").getAttribute("aria-expanded"), "false");
+  await key("ArrowDown", "file", "a.c");
+  assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === "read" || q.path === "src").map(q => q.op)), ["ls"]);
+});
+
+test("tree arrows avoid repeated SSH reads and leave IME and auxiliary actions alone", async t => {
+  const {p, get, hold, waiting, release, click} = await app(t);
+  await p.evaluate(() => {mock.tree = true; mock.paged = "a";});
+  await click("remote");await click("alias", "lab-a");await click("useFolder");
+  await hold("dirKeys", {op:"ls", path:"board"});
+  const dir = get("dir", "board");
+  await dir.focus();
+  const focus = () => p.evaluate(() => document.activeElement.dataset.value);
+  for (const extra of [{repeat:true}, {isComposing:true}, {keyCode:229}, {shiftKey:true}])
+    await dir.dispatchEvent("keydown", {key:"ArrowRight", ...extra});
+  assert.equal(await dir.getAttribute("aria-expanded"), "false");
+  await p.keyboard.press("ArrowRight");
+  assert.equal(await dir.getAttribute("aria-expanded"), "true");
+  await waiting("dirKeys");await p.keyboard.press("ArrowRight");assert.equal(await focus(), "board");
+  await p.keyboard.press("ArrowUp");assert.equal(await focus(), "src");
+  await release("dirKeys");await get("file", "board/a-0.c").waitFor();assert.equal(await focus(), "src");
+  await dir.press("ArrowRight");assert.equal(await focus(), "board/a-0.c");
+  await p.keyboard.press("End");assert.equal(await p.evaluate(()=>document.activeElement.dataset.action), "moreFiles");
+  await p.keyboard.press("ArrowLeft");assert.equal(await focus(), "board");
+  await get("findIn", "board").press("ArrowUp");
+  assert.equal(await p.evaluate(()=>document.activeElement.dataset.action), "findIn");
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "ls" && q.path === "board").length), 1);
+});
+
 test("tree branch expansion and collapse preserve sibling rows and the focused button", async t => {
   const {p, get, hold, waiting, release} = await largeTree(t);
   await hold("child", {op: "ls", path: "src/sub"});
@@ -1463,6 +1565,136 @@ async function startSerial(ui) {
   await waiting("connect");
 }
 
+
+test('serial retry waits for the dismissed connection to release the port', async t => {
+  const ui = await app(t), {p, click, release, waiting} = ui;
+  await startSerial(ui); await p.keyboard.press('Escape');
+  await p.evaluate(() => mock.holdClose = true);
+  await click('serial'); await p.locator('dialog [type=submit]').click();
+  assert.equal(await p.evaluate(() => mock.connections.length),1);
+  await release('connect'); await waiting('close');
+  assert.equal(await p.evaluate(() => mock.connections.length),1);
+  await release('close'); await release('connect');
+  await p.fill('#line','test'); await p.keyboard.press('Enter');
+  const [old, next] = await p.evaluate(() => mock.connections);
+  assert.deepEqual(await p.evaluate(() => mock.operations.filter(q => q.op === 'close').map(q => q.id)),[old.id]);
+  assert.deepEqual(await p.evaluate(() => mock.keys),[[next.id,'test\r\n']]);
+});
+
+test('serial retry after a failed start skips a cancelled intermediate request', async t => {
+  const ui = await app(t), {p, click, release} = ui;
+  await startSerial(ui);
+  for (const baud of ['9600','57600']) {
+    await p.keyboard.press('Escape'); await click('serial');
+    await p.fill('dialog [name=baud]',baud); await p.locator('dialog [type=submit]').click();
+  }
+  assert.equal(await p.evaluate(() => mock.connections.length),1);
+  await p.evaluate(() => mock.failConnect = true); await release('connect');
+  await p.evaluate(() => mock.failConnect = false); await release('connect');
+  assert.deepEqual(await p.evaluate(() => mock.connections.map(q => q.baud)),[115200,57600]);
+  assert.match(await p.innerText('#bar'),/57600/);
+});
+
+test('serial send cannot be re-confirmed after a pending write clears the draft', async t => {
+  const ui = await app(t), {p, click, release, open, waiting} = ui;
+  await startSerial(ui); await release('connect');
+  await open('/boardB'); await click('serial'); await p.fill('#line','once');
+  await p.evaluate(() => mock.holdWrite = true);
+  await click('send'); await p.locator('dialog [type=submit]').click(); await waiting('write');
+  await p.keyboard.press('Escape'); await click('send'); await release('write');
+  if (await p.isVisible('dialog')) await p.locator('dialog [type=submit]').click();
+  assert.deepEqual(await p.evaluate(() => mock.keys.map(([,text]) => text)),['once\r\n']);
+  assert.equal(await p.inputValue('#line'),'');
+});
+
+test('serial send ignores held Enter and IME processing while accepting deliberate blank lines', async t => {
+  const ui = await app(t), {p, release} = ui;
+  await startSerial(ui); await release('connect'); await p.fill('#line','first');
+  await p.keyboard.down('Enter'); await p.keyboard.down('Enter'); await p.keyboard.up('Enter');
+  await p.keyboard.press('Enter'); await p.fill('#line','输入法');
+  await p.dispatchEvent('#line','keydown',{key:'Enter',keyCode:229});
+  assert.deepEqual(await p.evaluate(() => mock.keys.map(([,text]) => text)),['first\r\n','\r\n']);
+  assert.equal(await p.inputValue('#line'),'输入法');
+});
+
+test('terminal startup during a failed close restores the original input target', async t => {
+  const {p, click, open, waiting, release, get} = await app(t);
+  await open(); await click('shell'); await waiting('connect'); await p.keyboard.type('x');
+  await p.evaluate(() => { mock.holdClose = true; mock.failClose = true; });
+  await click('endShell'); await p.locator('dialog [type=submit]').click(); await waiting('close');
+  await release('connect');
+  assert.equal(await p.evaluate(() => mock.operations.filter(q => q.op === 'close').length),1);
+  await release('close'); assert.match(await p.innerText('dialog #message'),/模拟断开失败/);
+  await p.keyboard.press('Escape'); await click('shell'); await p.keyboard.type('y');
+  assert.doesNotMatch(await get('session','0').innerText(),/连接中|正在关闭/);
+  const id = await p.evaluate(() => mock.connections[0].id);
+  assert.deepEqual(await p.evaluate(() => mock.keys),[[id,'y']]);
+});
+
+test('terminal write error never overwrites a later exit confirmation', async t => {
+  const {p, open, click, waiting, release} = await app(t);
+  await open(); await click('shell'); await release('connect');
+  await p.evaluate(() => { mock.holdWrite = true; mock.failWrite = true; });
+  await p.keyboard.type('x'); await waiting('write'); await p.evaluate(() => window.requestExit());
+  await release('write'); assert.equal(await p.innerText('dialog #message'),'');
+  assert.match(await p.textContent('#toast'),/模拟发送失败/);
+  await p.keyboard.press('Escape'); await p.evaluate(() => mock.failWrite = false); await p.keyboard.type('y');
+  assert.deepEqual(await p.evaluate(() => mock.keys.map(([,text]) => text)),['y']);
+});
+
+test('serial write error keeps the exit confirmation and the unsent draft', async t => {
+  const ui = await app(t), {p, waiting, release} = ui;
+  await startSerial(ui); await release('connect');
+  await p.evaluate(() => { mock.holdWrite = true; mock.failWrite = true; });
+  await p.fill('#line','retry'); await p.keyboard.press('Enter'); await waiting('write');
+  await p.evaluate(() => window.requestExit()); await release('write');
+  assert.equal(await p.innerText('dialog #message'),''); assert.match(await p.textContent('#toast'),/模拟发送失败/);
+  await p.keyboard.press('Escape'); assert.equal(await p.inputValue('#line'),'retry');
+  await p.evaluate(() => mock.failWrite = false); await p.keyboard.press('Enter');
+  assert.deepEqual(await p.evaluate(() => mock.keys.map(([,text]) => text)),['retry\r\n']);
+});
+
+test('terminal startup after a failed close drops the cancelled input', async t => {
+  const {p, click, open, waiting, release} = await app(t);
+  await open(); await click('shell'); await waiting('connect'); await p.keyboard.type('old');
+  await p.evaluate(() => mock.failClose = true);
+  await click('endShell'); await p.locator('dialog [type=submit]').click();
+  assert.match(await p.innerText('dialog #message'),/模拟断开失败/);
+  await p.keyboard.press('Escape'); await click('shell'); await p.keyboard.type('y'); await release('connect');
+  const id = await p.evaluate(() => mock.connections[0].id);
+  assert.deepEqual(await p.evaluate(() => mock.keys),[[id,'y']]);
+});
+
+test('serial send button ignores auto-repeat while preserving keyboard activation', async t => {
+  const ui = await app(t), {p, release, get} = ui;
+  await startSerial(ui); await release('connect'); await p.fill('#line','test');
+  await get('send').focus(); await p.keyboard.down('Enter'); await p.keyboard.down('Enter'); await p.keyboard.up('Enter');
+  assert.deepEqual(await p.evaluate(() => mock.keys.map(([,text]) => text)),['test\r\n']);
+});
+
+test('serial retry allows an independent port to connect while the old request drains', async t => {
+  const ui = await app(t), {p, click, release} = ui;
+  await startSerial(ui); await p.keyboard.press('Escape');
+  await p.evaluate(() => { mock.extraPort = true; });
+  await click('serial'); await p.selectOption('dialog [name=port]','TEST-2');
+  await p.locator('dialog [type=submit]').click(); await release('connect2'); await release('connect');
+  assert.match(await p.innerText('#bar'),/TEST-2/);
+  await p.fill('#line','test'); await p.keyboard.press('Enter');
+  const [old, next] = await p.evaluate(() => mock.connections);
+  assert.deepEqual(await p.evaluate(() => mock.operations.filter(q => q.op === 'close').map(q => q.id)),[old.id]);
+  assert.deepEqual(await p.evaluate(() => mock.keys),[[next.id,'test\r\n']]);
+});
+
+test('terminal second close while the first is pending leaves no stale confirmation', async t => {
+  const {p, click, open, waiting, release} = await app(t);
+  await open(); await click('shell'); await release('connect'); await p.evaluate(() => mock.holdClose = true);
+  await click('endShell'); await p.locator('dialog [type=submit]').click(); await waiting('close');
+  await p.keyboard.press('Escape'); await click('endShell'); await release('close');
+  assert.equal(await p.isVisible('dialog'),false);
+  assert.equal(await p.evaluate(() => mock.operations.filter(q => q.op === 'close').length),1);
+});
+
+
 test('background serial disconnect keeps the terminal tab focused across cancelled exit', async t => {
   const ui = await app(t), {p, click, release, get} = ui;
   await startSerial(ui); await release('connect');
@@ -1610,6 +1842,22 @@ test("serial draft survives a delayed write across panel changes", async t => {
   assert.equal(await p.inputValue("#line"), "下一条");
   assert.equal(await p.inputValue("#eol"), "CR");
   assert.deepEqual(await p.evaluate(() => mock.keys), [[await p.evaluate(() => mock.live), "发送\r"]]);
+});
+
+test("serial close failure blocks sending until release is confirmed and keeps the draft", async t => {
+  const ui = await app(t), { p, click, release } = ui;
+  await startSerial(ui); await release('connect'); await p.fill('#line','旧连接');
+  await p.evaluate(() => mock.failClose = true);
+  await click('unplug'); await p.locator('dialog button[type=submit]').click();
+  assert.match(await p.innerText('dialog #message'), /模拟断开失败/);
+  await p.keyboard.press('Escape');
+  assert.match(await p.innerText('#logState'), /请重试断开/);
+  await click('send'); await p.focus('#line'); await p.keyboard.press('Enter');
+  assert.equal(await p.inputValue('#line'), '旧连接');
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  await p.evaluate(() => mock.failClose = false);
+  await click('unplug'); await p.locator('dialog button[type=submit]').click();
+  assert.equal(await p.locator('#line').count(), 0);
 });
 
 test("serial draft and line ending reset even when reconnecting the same port", async t => {
@@ -3578,3 +3826,25 @@ for (const [width, height] of [[860, 560], [1320, 850]]) {
     assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'ls' && !q.dirsOnly).length),1);
   });
 }
+
+test('serial startup waits for an app exit choice', async t => {
+  const ui = await app(t), {p,release} = ui;
+  await startSerial(ui); await p.evaluate(() => window.requestExit());
+  assert.equal(await p.evaluate(()=>!!mock.quit),false);
+  assert.match(await p.innerText('dialog'), /退出工作台/);
+  await p.keyboard.press('Escape'); await release('connect');
+  assert.equal(await p.evaluate(()=>mock.live),null);
+});
+
+test('picker Tab back returns to the last row selected with arrows', async t => {
+  const {p, get, click} = await largePicker(t);
+  await click('folderPage','250');
+  for (let i = 0; i < 18; i++) await p.keyboard.press('ArrowDown');
+  const selected = get('browseDir','/home/board268');
+  assert.ok(await selected.evaluate(el => el === document.activeElement));
+  await p.keyboard.press('Tab');
+  assert.ok(await get('folderPage','0').evaluate(el => el === document.activeElement));
+  await p.keyboard.press('Shift+Tab');
+  assert.ok(await selected.evaluate(el => el === document.activeElement));
+  assert.equal(await p.locator('#folders button[tabindex="0"]').count(), 1);
+});
