@@ -1,4 +1,4 @@
-# Workbench 0.1.12 · Windows x64 试用版
+# Workbench 0.1.13 · Windows x64 试用版
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
@@ -34,6 +34,10 @@
 ## 开发
 
 Rust stable MSVC x64、Windows SDK、Node 22+、Python 3.11。npm ci 后 npm run build 构建调试版。发布版使用 npm run ui 后 cargo build --release --locked --features custom-protocol。通过 python -m unittest discover tests -v 运行隔离测试。源码包括 web、src 和 tests，依赖由 package-lock.json、Cargo.lock 固定。旧版设计资料保存在 docs，旧原型可从 11606c2 查看。当前实际范围以本文和源码为准。
+
+## 0.1.13 更新
+
+- 从 Git 跳转到未跟踪目录时自动显示对应分页并滚动定位，后续文件选择会取消延迟跳转。
 
 ## 0.1.12 更新
 

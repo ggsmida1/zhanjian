@@ -47,6 +47,7 @@ function installMock() {
       case "aliases":
         return ["lab-a", "lab-b"];
       case "ls":
+        if (mock.deep && q.path==="src") return {root:q.root,items:Array.from({length:300},(_,i)=>["folder"+i,true])};
         if (!q.path && mock.missing) return {root:q.root,items:[]};
         if (window.mock.failPath === q.root && (!mock.failChild || mock.failChild === q.path)) {
           window.mock.failPath = null;
@@ -90,8 +91,10 @@ function installMock() {
       case "search":
         return { items: [["src/driver.c", 3, "int line3;"]], partial: false };
       case "repos":
+        if (mock.deep) return {dirs:["src"],scope:"fixture"};
         return { dirs: ["kernel", "vendor"], scope: "fixture" };
       case "status":
+        if (mock.deep) return [{state:"??",name:"folder299/",old:""}];
         return [{ state: "MM", name: "a.c", old: "" }];
       case "history":
         return ["a".repeat(40) + "\t2026-10-01\tTest\tCommit " + q.path];
@@ -815,4 +818,29 @@ test("recreated directory does not reuse a removed subtree", async (t) => {
   await click("dir","src");
   await get("file","src/driver.c").waitFor();
   assert.equal(await get("moreFiles").count(),0);
+});
+
+test("Git reveals a paged untracked folder", async (t) => {
+  const {p,click,open,get} = await app(t);
+  await open();
+  await p.evaluate(()=>mock.deep=true);
+  await click("git");
+  await click("changed");
+  const dir=get("dir","src/folder299");
+  assert.equal(await dir.count(),1);
+  assert.equal(await dir.getAttribute("aria-expanded"),"true");
+  assert.ok(await dir.evaluate(el=>el.getBoundingClientRect().bottom<=el.closest("#list").getBoundingClientRect().bottom));
+});
+test("Git folder reveal drops a delayed jump after a file click", async (t) => {
+  const {p,click,open,hold,waiting,release,current} = await app(t);
+  await open();
+  await p.evaluate(()=>mock.deep=true);
+  await hold("slowDir",{op:"ls",path:"src"});
+  await click("git");
+  await click("changed");
+  await waiting("slowDir");
+  await click("file","a.c");
+  await release("slowDir");
+  assert.equal(await current(),"a.c");
+  assert.equal(await p.evaluate(()=>mock.calls.some(q=>q.path==="src/folder299")),false);
 });

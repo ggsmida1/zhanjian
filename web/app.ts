@@ -200,7 +200,7 @@ function home() {
     "<article><span class=accent>" +
       ICONS.Layers +
       "　" +
-      (w ? "工程已打开" : "开发工作台　 /　0.1.12") +
+      (w ? "工程已打开" : "开发工作台　 /　0.1.13") +
       "</span><h1>" +
       esc(w ? project(w) : "打开工作目录") +
       "</h1><p>" +
@@ -1722,14 +1722,29 @@ async function action(a, v = "") {
       a1 = r.items[j];
     if (a === "changed" && a1.name.endsWith("/")) {
       const path = join(r.path, a1.name.slice(0, -1));
+      const request = ++tabSeq;
+      const stale = () => request !== tabSeq || w !== x || side !== "tree";
       side = "tree";
       panel();
       let prefix = "";
       for (const part of path.split("/")) {
-        if (w !== x || side !== "tree") return;
+        if (stale()) return;
+        const index = () => (x.dirs.get(prefix) || []).findIndex(([name, dir]) => dir && name === part);
+        if (index() < 0) await directory(prefix, true, x);
+        if (stale()) return;
+        const pos = index();
+        if (pos < 0) return notify("目录已变化，请刷新 Git 面板");
+        if (pos >= (x.visible.get(prefix) || directoryPage))
+          x.visible.set(prefix, directoryPage * Math.ceil((pos + 1) / directoryPage));
         prefix = join(prefix, part);
         if (!x.expanded.has(prefix)) await directory(prefix, false, x);
+        else if (x.pending.has(prefix)) await x.pending.get(prefix);
+        if (x.errors.has(prefix)) return;
       }
+      if (stale()) return;
+      panel();
+      $("list").querySelector('[data-action="dir"][data-value="' + CSS.escape(path) + '"]')
+        ?.scrollIntoView({ block: "center" });
       return;
     }
     if (a === "changed" && !a1.state.includes("D"))
