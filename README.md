@@ -2,7 +2,7 @@
 
 为 Windows 上开发 Android BSP 的工程师提供源码阅读、编辑、Git 审查、终端、板端串口与构建记录。Workbench 是临时名称。
 
-仓库文档　[产品愿景](docs/vision.md) · [路线图](docs/roadmap.md) · [架构](docs/architecture.md) · [界面规范](docs/design-system.md) · [决策记录](docs/decisions/README.md)
+仓库文档　[当前进展与下一步](docs/progress.md) · [产品愿景](docs/vision.md) · [路线图](docs/roadmap.md) · [架构](docs/architecture.md) · [界面规范](docs/design-system.md) · [决策记录](docs/decisions/README.md)
 
 版本验收　[0.1 基础工作台](docs/versions/v0.1.md) · [0.2 源码阅读](docs/versions/v0.2.md) · [0.3 多仓 Git](docs/versions/v0.3.md)
 

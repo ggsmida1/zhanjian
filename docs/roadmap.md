@@ -1,6 +1,6 @@
 # Workbench 版本路线图
 
-[产品愿景](vision.md) · [使用与发布记录](../README.md) · [系统架构](architecture.md) · [界面规范](design-system.md) · [决策记录](decisions/README.md)
+[当前进展与下一步](progress.md) · [产品愿景](vision.md) · [使用与发布记录](../README.md) · [系统架构](architecture.md) · [界面规范](design-system.md) · [决策记录](decisions/README.md)
 
 2026-12-18 制定。0.1 至 0.3 以各版本页的验收场景为准，后续是可调整的方向。早期研究中的阶段 01–04 是研究步骤，文档稿号与软件版本独立。
 
