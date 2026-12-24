@@ -227,7 +227,7 @@ export function createLogView(
     if (!tasks.length && items.querySelector(".caption")) return;
     if (
       items.children.length !== tasks.length ||
-      (tasks[0] && items.firstChild?.dataset.value !== tasks[0].id)
+      tasks.some((t, i) => items.children[i]?.dataset?.value !== t.id)
     ) {
       items.innerHTML =
         tasks.map((t) => btn("task", project(t), "Hammer", "row taskRow", address(t), t.id)).join("") ||
@@ -272,7 +272,7 @@ export function createLogView(
                   : t.locked
                     ? "　只读"
                     : "") +
-          (t.recordPath ? "　● 录制中" : "")
+          (t.recordPath ? (t.closed ? "　● 录制待恢复" : "　● 录制中") : "")
         : (t.label || project(t)) +
           " · " +
           t.state +
@@ -350,7 +350,7 @@ export function createLogView(
     } else {
       button("bspRepeat").hidden = !t?.spec || t.code == null;
       const cleanBtn = button("cleanBuilds");
-      if (cleanBtn) cleanBtn.hidden = !tasks.some((item) => item.code != null);
+      if (cleanBtn) cleanBtn.hidden = !tasks.some((item) => (item.finished || (item.stored && item.code != null)) && !item.busy);
       const listAll = t?.issues || [];
       const errCount = listAll.filter((x) => x.error).length;
       const warnCount = listAll.length - errCount;
@@ -375,11 +375,12 @@ export function createLogView(
         issueList.hidden = !issuesOpen || !listAll.length;
         if (!issueList.hidden && issueList.dataset.sig !== sig) {
           issueList.dataset.sig = sig;
-          const visibleIssues = issuesErrorsOnly ? listAll.filter((x) => x.error) : listAll;
+          const filterErr = issuesErrorsOnly && errCount > 0 && warnCount > 0;
+          const visibleIssues = filterErr ? listAll.filter((x) => x.error) : listAll;
           issueList.innerHTML =
             '<div class="line issueHead"><strong>编译诊断（' + visibleIssues.length + ' / ' + listAll.length + '）</strong><span class="grow"></span>' +
             (errCount && warnCount
-              ? btn("filterIssues", issuesErrorsOnly ? "仅看错误" : "全部", "ListFilter", issuesErrorsOnly ? "on" : "", "切换仅显示错误或全部诊断")
+              ? btn("filterIssues", filterErr ? "仅看错误" : "全部", "ListFilter", filterErr ? "on" : "", "切换仅显示错误或全部诊断")
               : "") +
             btn("toggleIssues", "", "X", "", "收起诊断列表") +
             '</div><div class="issueRows">' +

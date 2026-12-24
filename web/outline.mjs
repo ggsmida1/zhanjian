@@ -16,6 +16,48 @@ function extOf(path = "") {
   return dot >= 0 ? lower.slice(dot + 1) : "";
 }
 
+function stripCComments(line, state) {
+  let out = "";
+  let i = 0;
+  let quote = "";
+  while (i < line.length) {
+    if (state.inComment) {
+      const end = line.indexOf("*/", i);
+      if (end < 0) return out;
+      state.inComment = false;
+      i = end + 2;
+      continue;
+    }
+    const ch = line[i];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < line.length) {
+        out += line[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "/" && line[i + 1] === "/") break;
+    if (ch === "/" && line[i + 1] === "*") {
+      state.inComment = true;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 export function extractOutline(text, path = "") {
   if (!text || typeof text !== "string") return [];
   const ext = extOf(path);
@@ -39,21 +81,9 @@ export function extractOutline(text, path = "") {
   }
 
   if (ext === "dts" || ext === "dtsi" || ext === "dtso") {
-    let inComment = false;
+    const state = { inComment: false };
     for (let i = 0; i < lines.length; i++) {
-      let s = lines[i];
-      if (inComment) {
-        const end = s.indexOf("*/");
-        if (end < 0) continue;
-        s = s.slice(end + 2);
-        inComment = false;
-      }
-      if (s.includes("/*")) {
-        const start = s.indexOf("/*"), end = s.indexOf("*/", start + 2);
-        if (end < 0) { s = s.slice(0, start); inComment = true; }
-        else s = s.slice(0, start) + s.slice(end + 2);
-      }
-      const trimmed = s.replace(/\/\/.*$/, "").trim();
+      const trimmed = stripCComments(lines[i], state).trim();
       if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("/dts-v1/")) continue;
       // &label {  OR  label: node@addr {  OR  node@addr {  OR  / {
       const m = /^(?:([A-Za-z_][\w-]*)\s*:\s*)?(&[A-Za-z_][\w-]*|\/|[A-Za-z_][\w.,+-]*(?:@[0-9a-fA-F,]+)?)\s*\{/.exec(trimmed);
@@ -165,21 +195,9 @@ export function extractOutline(text, path = "") {
   }
 
   // Default: C / C++ / Header parser
-  let inComment = false;
+  const state = { inComment: false };
   for (let i = 0; i < lines.length; i++) {
-    let raw = lines[i];
-    if (inComment) {
-      const end = raw.indexOf("*/");
-      if (end < 0) continue;
-      raw = raw.slice(end + 2);
-      inComment = false;
-    }
-    if (raw.includes("/*")) {
-      const start = raw.indexOf("/*"), end = raw.indexOf("*/", start + 2);
-      if (end < 0) { raw = raw.slice(0, start); inComment = true; }
-      else raw = raw.slice(0, start) + raw.slice(end + 2);
-    }
-    const clean = raw.replace(/\/\/.*$/, "");
+    const clean = stripCComments(lines[i], state);
     const trimmed = clean.trim();
     if (!trimmed) continue;
 

@@ -266,7 +266,7 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
             raise ValueError("传输期间缓存文件已变化")
         # Only publish a verified file. Hard-link creation is exclusive on POSIX.
         if policy == "overwrite":
-            if os.path.isfile(path) and not os.path.islink(path):
+            if os.name != "nt" and os.path.isfile(path) and not os.path.islink(path):
                 os.chmod(tmp.name, os.stat(path).st_mode & 0o777)
             os.replace(tmp.name, path)
         elif os.name == "nt":
@@ -279,7 +279,14 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
         try:
             info = os.lstat(tmp.name)
             if identity and (not keep or not info.st_size) and os.path.samestat(info, identity):
-                os.unlink(tmp.name)
+                try:
+                    os.unlink(tmp.name)
+                except PermissionError:
+                    if os.name == "nt":
+                        os.chmod(tmp.name, 0o600)
+                        os.unlink(tmp.name)
+                    else:
+                        raise
         except FileNotFoundError:
             pass
 
@@ -351,7 +358,7 @@ def controller(q, script):
     # The host is also validated by the native command. Paths only travel on stdin.
     if not re.fullmatch(r"(?!-)[a-zA-Z0-9_.@-]+", q["host"]):
         raise ValueError("请选择远程主机")
-    q["name"] = component(re.split(r"[/\\]", q["source"])[-1])
+    q["name"] = component(re.split(r"[/\\]", q["source"].rstrip("/\\"))[-1])
     # Bind a partial to this installation, direction, host and both endpoints.
     # A fresh queue item for the same transfer can reuse it after a restart.
     if q.get("resumeKey"):

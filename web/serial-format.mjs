@@ -126,7 +126,7 @@ export function createSerialFormatter({ timestamps = false, rules = [], now = ()
         const nl = chunk.indexOf("\n", i);
         const end = nl === -1 ? chunk.length : nl + 1;
         const part = chunk.slice(i, end);
-        const content = part.replace(/\r?\n$/, "");
+        const content = part.replace(/[\r\n]+$/, "");
         if (atLineStart && content.length > 0) {
           pOut += stamp + part;
           tOut += dimStamp + (matcher ? highlightAnsi(part, matcher) : part);

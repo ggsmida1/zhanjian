@@ -119,21 +119,24 @@ fn request(q: Value) -> Result<Value, String> {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             .collect();
-        let file_name = if safe.is_empty() { "serial.log".to_string() } else { safe };
-        let script = format!(
-            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); \
+        let trimmed = safe.trim_start_matches('.');
+        let file_name = if trimmed.is_empty() { "serial.log" } else { trimmed };
+        let script = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); \
              Add-Type -AssemblyName System.Windows.Forms; \
              $f=New-Object System.Windows.Forms.SaveFileDialog; \
              $f.Filter='Log files (*.log)|*.log|Text files (*.txt)|*.txt|All files (*.*)|*.*'; \
              $f.DefaultExt='log'; \
-             $f.FileName='{file_name}'; \
-             if ($f.ShowDialog() -eq 'OK') {{ [Console]::Write($f.FileName) }}"
-        );
+             $f.FileName=$env:WB_LOG_NAME; \
+             if ($f.ShowDialog() -eq 'OK') { [Console]::Write($f.FileName) }";
         let result = Command::new("powershell.exe")
             .creation_flags(0x08000000)
-            .args(["-NoLogo", "-NoProfile", "-Sta", "-Command", &script])
+            .env("WB_LOG_NAME", file_name)
+            .args(["-NoLogo", "-NoProfile", "-Sta", "-Command", script])
             .output()
             .map_err(error)?;
+        if !result.status.success() {
+            return Err("无法打开保存文件对话框".into());
+        }
         return Ok(json!(String::from_utf8_lossy(&result.stdout)
             .trim_start_matches('\u{feff}')
             .trim()));
@@ -246,6 +249,11 @@ impl Drop for ReaderGuard {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.recorder.lock() {
+            if let Some(mut file) = guard.take() {
+                let _ = file.flush();
+            }
+        }
         if let Some(c) = &mut self.child {
             let _ = c.kill();
         }
@@ -347,7 +355,11 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
     let read: Box<dyn Read + Send>;
     let mut process = None;
     let session = if let Some(port) = q["port"].as_str() {
-        let baud = q["baud"].as_u64().ok_or("速率无效")? as u32;
+        let baud = q["baud"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&b| b > 0)
+            .ok_or("速率无效")?;
         let port = serialport::new(port, baud)
             .timeout(Duration::from_millis(60))
             .open()
@@ -450,6 +462,9 @@ fn start_reader(
                         if let Some(file) = guard.as_mut() {
                             if file.write_all(&buf[..n]).is_ok() {
                                 dirty = true;
+                            } else {
+                                *guard = None;
+                                dirty = false;
                             }
                         }
                     }
@@ -564,14 +579,22 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
                 .filter(|p| !p.is_empty())
                 .ok_or("缺少录制文件路径")?
                 .to_owned();
+            let append = q["append"].as_bool().unwrap_or(false);
             let recorder = s.recorder.clone();
+            let stop = s.stop.clone();
             drop(map);
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(error)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true);
+            if append {
+                opts.append(true);
+            } else {
+                opts.truncate(true);
+            }
+            let file = opts.open(&path).map_err(error)?;
             let mut guard = recorder.lock().unwrap();
+            if stop.load(Ordering::Acquire) {
+                return Err("连接已关闭".into());
+            }
             if let Some(mut prev) = guard.take() {
                 let _ = prev.flush();
             }

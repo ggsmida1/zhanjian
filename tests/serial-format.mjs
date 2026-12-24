@@ -28,3 +28,12 @@ test("highlights keywords in ANSI and HTML without breaking escape codes", () =>
   const html = highlightHtml("<err> avc: denied", buildMatcher(rules), esc);
   assert.equal(html, '&lt;err> <mark class="hl-red">avc: denied</mark>');
 });
+
+test("does not prepend timestamp to bare CR when CRLF splits across chunks", () => {
+  const fixed = () => new Date(2026, 11, 25, 8, 5, 9, 42);
+  const fmt = createSerialFormatter({ timestamps: true, now: fixed });
+  const a = fmt.transform("\r");
+  assert.equal(a.plain, "\r");
+  const b = fmt.transform("\nhello\r\n");
+  assert.equal(b.plain, "\n[08:05:09.042] hello\r\n");
+});

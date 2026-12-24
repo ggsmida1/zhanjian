@@ -420,7 +420,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
       return;
     }
     if (a === "transferRetry") {
-      Object.assign(j,{state:"waiting", error:null, sample:null, speed:0, total:0, done:0});
+      Object.assign(j,{state:"waiting", error:null, sample:null, speed:0, total:0, done:0, resumed:0, checking:0});
       return pump();
     }
     if (a === "transferCancel" && j.state === "waiting") { j.state = "canceled"; return render(); }
