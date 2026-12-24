@@ -97,3 +97,23 @@ int after_comments(void) {
     [["fn", "after_comments"]],
   );
 });
+
+test("ignores indented control-flow macros like IS_ERR and supports Linux kernel two-line functions", () => {
+  const code = `
+static int
+cam_sensor_probe(struct platform_device *pdev)
+{
+\tif (IS_ERR(clk)) {
+\t\treturn -1;
+\t}
+\twhile (unlikely(ret < 0)) {
+\t\tbreak;
+\t}
+\treturn 0;
+}
+`;
+  assert.deepEqual(
+    extractOutline(code, "drivers/media/cam.c").map((x) => [x.kind, x.name]),
+    [["fn", "cam_sensor_probe"]],
+  );
+});

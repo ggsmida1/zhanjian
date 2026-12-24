@@ -116,6 +116,13 @@ export function createLogView(
   }
   let target = null,
     entries = [],
+    carryLine = "",
+    entriesVersion = 0,
+    lastDrawKey = "",
+    filterTarget = null,
+    filterTerm = "",
+    filterCursor = 0,
+    filterTrimSeq = -1,
     follow = true,
     frame = null,
     tasks = [],
@@ -376,7 +383,11 @@ export function createLogView(
         if (!issueList.hidden && issueList.dataset.sig !== sig) {
           issueList.dataset.sig = sig;
           const filterErr = issuesErrorsOnly && errCount > 0 && warnCount > 0;
-          const visibleIssues = filterErr ? listAll.filter((x) => x.error) : listAll;
+          const visibleIssues = [];
+          for (let idx = 0; idx < listAll.length; idx++) {
+            const x = listAll[idx];
+            if (!filterErr || x.error) visibleIssues.push({ x, idx });
+          }
           issueList.innerHTML =
             '<div class="line issueHead"><strong>编译诊断（' + visibleIssues.length + ' / ' + listAll.length + '）</strong><span class="grow"></span>' +
             (errCount && warnCount
@@ -384,9 +395,9 @@ export function createLogView(
               : "") +
             btn("toggleIssues", "", "X", "", "收起诊断列表") +
             '</div><div class="issueRows">' +
-            visibleIssues.map((x, idx) =>
+            visibleIssues.map(({ x, idx }) =>
               '<button type="button" class="row issueRow ' + (x.error ? "bad" : "warn") +
-              '" data-issue-index="' + listAll.indexOf(x) + '" title="' + esc(x.line) + '">' +
+              '" data-issue-index="' + idx + '" title="' + esc(x.line) + '">' +
               '<span class="issueTag">' + (x.error ? "ERR" : "WARN") + '</span>' +
               '<span class="ellipsis grow">' + esc(x.path + ":" + x.row + "  " + x.line) + "</span></button>"
             ).join("") +
@@ -425,46 +436,85 @@ export function createLogView(
     const focus = bar.ownerDocument.activeElement;
     if (bar.contains(focus)) focus.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
-  function draw() {
+  function draw(force = false) {
     if (!target || !shown || (serial && !filtering())) return;
+    const total = entries.length + (carryLine ? 1 : 0);
     const first = Math.max(0, Math.floor(output.scrollTop / 22) - 8);
-    const lines = entries.slice(first, first + Math.ceil(output.clientHeight / 22) + 20);
+    const end = Math.min(total, first + Math.ceil(output.clientHeight / 22) + 20);
     const matcher = serial ? highlights?.() : null;
+    const matcherKey = matcher ? matcher.rules.map((r) => r.color + ":" + r.keyword).join("|") : "";
+    const key = `${first}:${end}:${total}:${entriesVersion}:${matcherKey}`;
+    if (!force && key === lastDrawKey) return;
+    lastDrawKey = key;
+    const parts = [];
+    for (let i = first; i < end; i++) {
+      const s = i < entries.length ? entries[i] : carryLine;
+      parts.push(
+        "<div " +
+          (!serial && diagnostic(s)
+            ? 'class="hit" data-row="' + i + '"'
+            : serial && /\b(?:error|panic|fatal)\b/i.test(s)
+              ? 'class="logError"'
+              : serial && /\bwarn(?:ing)?\b/i.test(s)
+                ? 'class="logWarning"'
+                : "") +
+          ">" +
+          (matcher ? highlightHtml(s, matcher, esc) : esc(s)) +
+          "</div>",
+      );
+    }
     output.innerHTML =
       '<div style="height:' +
-      entries.length * 22 +
+      total * 22 +
       "px;padding-top:" +
       first * 22 +
       'px">' +
-      lines
-        .map(
-          (s, j) =>
-            "<div " +
-            (!serial && diagnostic(s)
-              ? 'class="hit" data-row="' + (first + j) + '"'
-              : serial && /\b(?:error|panic|fatal)\b/i.test(s)
-                ? 'class="logError"'
-                : serial && /\bwarn(?:ing)?\b/i.test(s)
-                  ? 'class="logWarning"'
-                  : "") +
-            ">" +
-            (matcher ? highlightHtml(s, matcher, esc) : esc(s)) +
-            "</div>",
-        )
-        .join("") +
+      parts.join("") +
       "</div>";
   }
   function sync() {
     if (!target || !shown || (serial && !filtering())) return;
     const text = input.value.toLowerCase();
-    const match = (s) => s.toLowerCase().includes(text);
-    entries = text ? target.lines.filter(match) : follow ? target.lines : target.lines.slice();
-    if (target.carry && match(target.carry)) entries = entries.concat(target.carry);
-    draw();
-    if (follow) {
-      output.scrollTop = output.scrollHeight;
-      draw();
+    const trimSeq = target.trimSeq || 0;
+    if (text) {
+      if (
+        filterTarget === target &&
+        filterTerm === text &&
+        filterTrimSeq === trimSeq &&
+        target.lines.length >= filterCursor
+      ) {
+        for (let i = filterCursor; i < target.lines.length; i++) {
+          const line = target.lines[i];
+          if (line.toLowerCase().includes(text)) entries.push(line);
+        }
+        filterCursor = target.lines.length;
+      } else {
+        entries = [];
+        for (let i = 0; i < target.lines.length; i++) {
+          const line = target.lines[i];
+          if (line.toLowerCase().includes(text)) entries.push(line);
+        }
+        filterTarget = target;
+        filterTerm = text;
+        filterTrimSeq = trimSeq;
+        filterCursor = target.lines.length;
+      }
+      carryLine = target.carry && target.carry.toLowerCase().includes(text) ? target.carry : "";
+    } else {
+      filterTarget = null;
+      filterTerm = "";
+      filterCursor = 0;
+      filterTrimSeq = -1;
+      entries = follow ? target.lines : target.lines.slice();
+      carryLine = target.carry || "";
     }
+    entriesVersion++;
+    const total = entries.length + (carryLine ? 1 : 0);
+    if (follow) {
+      const maxTop = Math.max(0, total * 22 - output.clientHeight);
+      if (output.scrollTop !== maxTop) output.scrollTop = maxTop;
+    }
+    draw(true);
   }
   function toggleBar(force) {
     if (!serial) return false;
@@ -496,6 +546,12 @@ export function createLogView(
       input.value = old?.filter || "";
       follow = old?.follow ?? true;
       entries = [];
+      carryLine = "";
+      lastDrawKey = "";
+      filterTarget = null;
+      filterTerm = "";
+      filterCursor = 0;
+      filterTrimSeq = -1;
       output.replaceChildren();
       if (old) output.dataset.restore = String(old.scroll);
       else delete output.dataset.restore;
@@ -547,13 +603,17 @@ export function createLogView(
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   }
-  output.addEventListener("scroll", draw);
+  output.addEventListener("scroll", () => draw(false));
   output.addEventListener("wheel", (e) => {
     if (e.deltaY < 0 && follow) pause();
   });
   output.onclick = (e) => {
     const row = e.target.closest("[data-row]");
-    if (row && target) jump(entries[+row.dataset.row], target).catch(notify);
+    if (row && target) {
+      const idx = +row.dataset.row;
+      const line = idx < entries.length ? entries[idx] : carryLine;
+      if (line) jump(line, target).catch(notify);
+    }
   };
   if (issueList) {
     issueList.onclick = (e) => {
@@ -649,7 +709,7 @@ export function createLogView(
       update();
     },
     redraw() {
-      if (shown && target && (!serial || filtering())) draw();
+      if (shown && target && (!serial || filtering())) draw(true);
       if (shown && target) update();
     },
     append(t, trim) {

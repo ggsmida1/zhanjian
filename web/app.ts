@@ -523,8 +523,22 @@ function watchRead(seq, x, path, position = null, gitKey = null) {
   if (gitKey) display();
   else pending.timer = setTimeout(display, 800);
 }
+let lastFooterKey = "";
 function footer() {
-  let p = ed.getPosition();
+  const p = ed.getPosition();
+  const cursorText = p ? "　行 " + p.lineNumber + "，列 " + p.column + "　 UTF-8　" : "";
+  const key =
+    (w ? (w.git?.status || "Git") : "") +
+    "|" + (w?.file?.dirty ? "1" : "0") +
+    "|" + (serial ? serial.port + ":" + serial.name + ":" + (w && serial.key !== identity(w) ? "1" : "0") : "") +
+    "|" + (left ? "1" : "0") +
+    "|" + (pendingRead?.element ? "1" : "0");
+  const posEl = $("cursorPos");
+  if (key === lastFooterKey && posEl) {
+    if (posEl.textContent !== cursorText) posEl.textContent = cursorText;
+    return;
+  }
+  lastFooterKey = key;
   html(
     "status",
     (w ? btn("git", w.git?.status || "Git", "GitBranch") : "") +
@@ -538,7 +552,7 @@ function footer() {
             w && serial.key !== identity(w) ? "bad" : "",
           )
         : "") +
-      (p ? "　行 " + p.lineNumber + "，列 " + p.column + "　 UTF-8　" : "") +
+      '<span id="cursorPos">' + esc(cursorText) + "</span>" +
       btn(
         "dock",
         "",
@@ -1347,7 +1361,7 @@ function nameKeys(list, selector = "button") {
   list.addEventListener("pointerdown", reset);
   list.addEventListener("keydown", e => {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey ||
-        e.target !== document.activeElement || !e.target.matches(selector)) return;
+        e.target !== list.ownerDocument.activeElement || !e.target.matches(selector)) return;
     let next;
     if (e.key === "Backspace" && !e.shiftKey && query) {
       e.preventDefault();
@@ -1977,7 +1991,7 @@ function patchTarget(model, cursor, block = null) {
 }
 function openOutline(x, f, button) {
   if (!x || !f?.m || f.problem || f.m.getLanguageId() === "git-patch") return;
-  const pop = openGitPopup(x, x.git, button, "筛选函数 / 结构体 / DTS 节点…", f);
+  const pop = openGitPopup(x, x.git, button, "筛选函数 / 结构体 / DTS 节点…", f, () => ed.focus());
   if (!pop) return;
   const { input, list, hint } = pop;
   const symbols = extractOutline(f.m.getValue(), f.path || f.title || "");
@@ -2010,6 +2024,7 @@ function openOutline(x, f, button) {
         .join("") +
       (visible.length > shown.length ? cap("仅显示前 " + shown.length + " 项（共 " + visible.length + " 项），请输入关键词筛选") : "") ||
       cap(symbols.length ? "没有匹配的符号" : "暂无可跳转的大纲项");
+    if (!term) list.querySelector(".chosen")?.scrollIntoView({ block: "nearest" });
   }
   input.oninput = render;
   render();
@@ -3870,7 +3885,9 @@ function focusSerialSoon(s) {
   else focus();
 }
 function disposeSerialTerm(s) {
-  if (!s?.term) return;
+  if (!s) return;
+  if (s.ch) s.ch.onmessage = () => {};
+  if (!s.term) return;
   // xterm 5.5 does not register its screen DPR monitor for disposal.
   s.term._core?._coreBrowserService?._screenDprMonitor?.dispose?.();
   s.term.dispose();
@@ -4416,14 +4433,17 @@ let switchingBranch = false;
 let gitPopup = null;
 function closeGitPopup(restore = false) {
   if (!gitPopup) return;
-  const { button, box, controller } = gitPopup;
+  const { button, box, controller, restoreFocus } = gitPopup;
   gitPopup = null;
   controller.abort();
   box.remove();
   button.setAttribute("aria-expanded", "false");
-  if (restore && button.isConnected) button.focus({ preventScroll: true });
+  if (restore) {
+    if (restoreFocus) restoreFocus();
+    else if (button.isConnected) button.focus({ preventScroll: true });
+  }
 }
-function openGitPopup(x, g, button, placeholder, file = null) {
+function openGitPopup(x, g, button, placeholder, file = null, restoreFocus = null) {
   if (!button || (!file && x.gitWrite)) return;
   if (gitPopup?.button === button) return closeGitPopup(true);
   closeGitPopup();
@@ -4448,7 +4468,7 @@ function openGitPopup(x, g, button, placeholder, file = null) {
   const hint = box.querySelector(".gitHint"), confirm = box.querySelector(".gitConfirm");
   const valid = () => !signal.aborted && button.isConnected && w === x &&
     (file ? x.file === file : x.git === g && side === "git");
-  gitPopup = {button, box, controller};
+  gitPopup = {button, box, controller, restoreFocus};
   const dismiss = e => {
     if (!box.contains(e.target) && !button.contains(e.target)) closeGitPopup();
   };
@@ -4469,7 +4489,8 @@ function openGitPopup(x, g, button, placeholder, file = null) {
     const entries = [...list.querySelectorAll("button:enabled")];
     if (e.key === "Enter" && e.target === input) {
       e.preventDefault();
-      entries[0]?.click();
+      const chosen = !input.value.trim() ? list.querySelector("button.chosen:enabled") : null;
+      (chosen || entries[0])?.click();
     }
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
     e.preventDefault();
@@ -5336,13 +5357,15 @@ function dispatchKey(e) {
       action(a).catch(notify);
     }
 }
-function setLogHeight(height) {
+let pendingLogHeight = 0;
+function setLogHeight(height, persist = true) {
   const split = $("gitRecent")?.parentElement;
   if (!split) return;
   const size = Math.min(Math.max(75, split.clientHeight - 138), Math.max(75, height));
+  pendingLogHeight = size;
   document.body.style.setProperty("--git-log-height", size + "px");
   split.ownerDocument.body.style.setProperty("--git-log-height", size + "px");
-  put("gitLogHeight", size);
+  if (persist) put("gitLogHeight", size);
 }
 if (read("gitLogHeight", 0)) document.body.style.setProperty("--git-log-height", read("gitLogHeight", 0) + "px");
 $("list").addEventListener("pointerdown", event => {
@@ -5351,9 +5374,12 @@ $("list").addEventListener("pointerdown", event => {
   bar.setPointerCapture(event.pointerId);
   bar.onpointermove = e => {
     if (bar.hasPointerCapture(e.pointerId))
-      setLogHeight(bar.parentElement.getBoundingClientRect().bottom - e.clientY);
+      setLogHeight(bar.parentElement.getBoundingClientRect().bottom - e.clientY, false);
   };
-  bar.onlostpointercapture = () => bar.onpointermove = null;
+  bar.onlostpointercapture = () => {
+    bar.onpointermove = null;
+    if (pendingLogHeight) put("gitLogHeight", pendingLogHeight);
+  };
 });
 $("list").addEventListener("keydown", event => {
   if (event.target.id !== "gitDivider" || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
@@ -5364,14 +5390,21 @@ const sideGrip = document.createElement("div");
 sideGrip.className = "grip sidegrip";
 $("sidebar").append(sideGrip);
 if (read("--side",0)) document.body.style.setProperty("--side",read("--side",0)+"px");
-sideGrip.onpointerdown = e => sideGrip.setPointerCapture(e.pointerId);
+let pendingSideWidth = 0;
+sideGrip.onpointerdown = e => {
+  if (e.button !== 0) return;
+  sideGrip.setPointerCapture(e.pointerId);
+};
 sideGrip.onpointermove = e => {
   if (!sideGrip.hasPointerCapture(e.pointerId)) return;
   const rect = $("sourcePane").getBoundingClientRect();
   const width = Math.min(rect.width*.52, Math.max(215,left ? e.clientX-rect.left : rect.right-e.clientX));
+  pendingSideWidth = width;
   document.body.style.setProperty("--side",width+"px");
   sideGrip.ownerDocument.body.style.setProperty("--side",width+"px");
-  put("--side",width);
+};
+sideGrip.onlostpointercapture = () => {
+  if (pendingSideWidth) put("--side", pendingSideWidth);
 };
 // Keep only paths and cursor positions. Never persist models, diffs or draft text.
 function storeWorkspace() {

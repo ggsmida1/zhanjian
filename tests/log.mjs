@@ -41,3 +41,9 @@ test("collects deduplicated errors and warnings in issues while preserving first
   assert.equal(t.issues.length,3);
   assert.deepEqual(t.issues.map(x=>[x.path,x.row,x.error]),[["drv.c",10,false],["a.c",2,true],["b.c",7,true]]);
 });
+test("strips CSI erase sequences and CR before matching build diagnostics",()=>{
+  const t=task();
+  bufferLog(t,"\x1b[K\rdrivers/cam.c:42:5: error: missing semicolon\n",true);
+  assert.equal(t.first,"drivers/cam.c:42:5: error: missing semicolon");
+  assert.equal(t.issues.length,1);
+});
