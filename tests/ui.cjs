@@ -56,7 +56,16 @@ function installMock() {
           await new Promise(ok => waiting.ports = ok);
           delete waiting.ports;
         }
-        return mock.extraPort ? ["TEST-1", "TEST-2"] : ["TEST-1"];
+        return mock.portsList ?? (mock.extraPort ? ["TEST-1", "TEST-2"] : ["TEST-1"]);
+      }
+      if (q.op === "portLabels") return mock.portLabels || {};
+      if (q.op === "recordStart") {
+        (mock.recordings ??= []).push({ op: "start", id: q.id, path: q.path });
+        return true;
+      }
+      if (q.op === "recordStop") {
+        (mock.recordings ??= []).push({ op: "stop", id: q.id });
+        return true;
       }
       if (q.op === "write" && mock.holdWrite) {
         mock.holdWrite = false;
@@ -106,7 +115,8 @@ function installMock() {
           {path:q.path === "~" ? "D:\\local" : q.path, parent:"D:\\", items:[["firmware",true,0],["配置.ini",false,200]]};
       case "transferControl": return;
       case "transferDrop": return "D:\\desktop";
-      case "browse": return "D:\\local";
+      case "browse": return mock.browseDir || "D:\\local";
+      case "pickSaveLog": return mock.saveLogPath ?? "";
       case "buildTransferSource": return q.spec.folder + "/" + q.path;
       case "aliases":
         return mock.aliases || ["lab-a", "lab-b"];
@@ -9206,4 +9216,44 @@ test("build collects all diagnostics list, remembers custom command history and 
   await p.locator('dialog [type=submit]').click();
   await p.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("已清理 1 条"));
   assert.equal(await p.locator(".taskRow").count(), 0);
+});
+
+test("serial shows friendly port labels, streams disk recording and auto-reconnects after drop", async t => {
+  const ui = await app(t), {p, release} = ui;
+  await p.evaluate(() => {
+    mock.portLabels = { "TEST-1": "CP210x UART Bridge" };
+    mock.saveLogPath = "D:\\logs\\board-boot.log";
+  });
+  await scene(p, "serial").click();
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPort option")?.textContent?.includes("CP210x UART Bridge")
+  );
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  // Start live recording
+  await p.locator('[data-action="serialRecord"]').click();
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPane .logState")?.textContent?.includes("录制中")
+  );
+  // Enable auto-reconnect and simulate unexpected drop
+  await p.locator('[data-action="serialAutoReconnect"]').click();
+  assert.equal(await p.locator('[data-action="serialAutoReconnect"]').getAttribute("aria-pressed"), "true");
+  await p.evaluate(() => mock.channels[0].onmessage(""));
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPane .logState")?.textContent?.includes("等待自动重连")
+  );
+  // Wait for auto-reconnect to fire connect and release it
+  await p.waitForFunction(() => !!mock.waiting.connect, null, { timeout: 4000 });
+  await release("connect");
+  await p.waitForFunction(() => {
+    const s = document.querySelector("#serialPane .logState")?.textContent || "";
+    return s.includes("录制中") && !s.includes("已断开") && !s.includes("等待自动重连");
+  });
+  // Verify recording resumed automatically after reconnect and can be stopped cleanly
+  const starts = await p.evaluate(() => mock.recordings.filter(r => r.op === "start").length);
+  assert.equal(starts, 2);
+  await p.locator('[data-action="serialRecord"]').click();
+  await p.waitForFunction(() => !document.querySelector("#serialPane .logState")?.textContent?.includes("录制中"));
+  const stops = await p.evaluate(() => mock.recordings.filter(r => r.op === "stop").length);
+  assert.equal(stops, 1);
 });
