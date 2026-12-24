@@ -508,6 +508,7 @@ function footer() {
 let workspaceTimer;
 ed.onDidChangeCursorPosition(() => {
   footer();
+  if (w?.file?.blameOn) renderBlame(w.file);
   if (!w?.file?.path || w.file.preview) return;
   clearTimeout(workspaceTimer);
   workspaceTimer = setTimeout(storeWorkspace, 350);
@@ -712,6 +713,7 @@ function showFile(f, line = 0, column = 1, result = null) {
   ed.setModel(f?.m || null);
   if (f?.gutter) syncSourceGutter(w, f);
   renderCrumb(f);
+  renderBlame(f);
   if (!f) {
     home();
     return;
@@ -783,6 +785,10 @@ function renderCrumb(f) {
           fill +
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
             f.source.files ? "打开光标所在文件的工作区源码，或按文件名选择" : "在工作区打开 · " + f.source.path) : "") +
+          (f.path && !f.repo && !f.problem && !f.externalLink
+            ? btn("fileHistory", "", "History", "", "查看当前文件 Git 提交历史") +
+              btn("fileBlame", "", "GitGraph", f.blameOn ? "on" : "", f.blameOn ? "关闭 Git Blame 归责视图" : "显示当前文件 Git Blame 逐行归责")
+            : "") +
           (f.truncated ? '<span class="accent" title="' + esc(f.externalLink || f.path) + '">' +
             (f.externalLink ? "工程外链接 · " : "") + '仅预览前 256 KiB · 只读</span>' :
             f.externalLink ? '<span class="accent" title="' + esc(f.externalLink) + '">工程外链接 · 只读</span>' :
@@ -1863,6 +1869,190 @@ function pickCommitFile(f) {
   }
   input.oninput = render;
   render();
+}
+
+async function resolveFileRepo(x, filePath) {
+  const known = x.git?.repos?.length ? new Set(x.git.repos.map(r => r.path)) : null;
+  let repoPath = known ? matchAncestor(known, filePath) : null;
+  if (!repoPath) {
+    x.repoHints ??= new Map();
+    if (x.repoHints.has(filePath)) {
+      repoPath = x.repoHints.get(filePath);
+    } else {
+      const found = await api(x, "repos", "", { hints: [filePath] });
+      repoPath = matchAncestor(new Set(found?.dirs || []), filePath) || "";
+      x.repoHints.set(filePath, repoPath);
+    }
+  }
+  if (!repoPath) throw Error("当前文件不在已识别的 Git 仓库内");
+  const relFile = repoPath === "." ? filePath : filePath.slice(repoPath.length + 1);
+  return { repoPath, relFile };
+}
+
+async function openFileCommit(x, repoPath, commitId, relFile = null) {
+  const seq = nextTabRequest();
+  const g = x.git;
+  const label = commitId.slice(0, 8) + " · " + (relFile ? base(relFile) : (repoPath === "." ? project(x) : repoPath));
+  const payload = relFile ? { commit: commitId, file: relFile } : { commit: commitId };
+  const text = await api(x, "show", repoPath, payload);
+  if (x !== w || seq !== tabSeq) return;
+  preview(x, label, text, seq, x.git, repoPath, commitSources(text, repoPath), { commit: commitId });
+}
+
+async function openFileHistory(x, f, button) {
+  if (!x || !f?.path || f.repo || f.problem || f.externalLink) return;
+  const pop = openGitPopup(x, x.git, button, "筛选本文件提交历史", f);
+  if (!pop) return;
+  const { input, list, hint, valid } = pop;
+  hint.textContent = "正在读取文件提交历史…";
+  let repoPath = "", relFile = "", rows = [], more = false, tip = "", loadingMore = false;
+  function render() {
+    if (!valid()) return;
+    const term = input.value.trim().toLowerCase();
+    const visible = rows.filter(r => !term || r.join(" ").toLowerCase().includes(term));
+    list.innerHTML = visible.map((r) =>
+      item("fileHistoryCommit", r[3] || "(无提交说明)", r[0].slice(0, 8) + " · " + r[1] + " · " + r[2], "History",
+        JSON.stringify([repoPath, r[0], relFile]))
+    ).join("") +
+      (more && !term ? btn("fileHistoryMore", loadingMore ? "正在加载…" : "加载更多历史", "ChevronDown", "row") : "") ||
+      cap(rows.length ? "没有匹配的提交" : "该文件尚无提交记录");
+    const moreBtn = list.querySelector('[data-action="fileHistoryMore"]');
+    if (moreBtn) {
+      moreBtn.disabled = loadingMore;
+      moreBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (loadingMore || !more || !valid()) return;
+        loadingMore = true;
+        render();
+        try {
+          const next = await api(x, "history", repoPath, { file: relFile, limit: 41, skip: rows.length, tip });
+          if (!valid()) return;
+          more = next.length > 40;
+          rows = rows.concat(next.slice(0, 40).map(s => s.split("\t")));
+          hint.textContent = relFile + " · 已加载 " + rows.length + " 条提交";
+        } catch (err) {
+          if (valid()) hint.textContent = "加载失败 · " + (err?.message || err);
+        } finally {
+          loadingMore = false;
+          render();
+        }
+      };
+    }
+  }
+  input.oninput = render;
+  try {
+    const resolved = await resolveFileRepo(x, f.path);
+    if (!valid()) return;
+    repoPath = resolved.repoPath;
+    relFile = resolved.relFile;
+    const raw = await api(x, "history", repoPath, { file: relFile, limit: 41 });
+    if (!valid()) return;
+    more = raw.length > 40;
+    rows = raw.slice(0, 40).map(s => s.split("\t"));
+    tip = rows[0]?.[0] || "";
+    hint.textContent = relFile + " · " + (rows.length ? "共 " + rows.length + (more ? "+" : "") + " 条提交" : "尚无提交记录");
+    render();
+  } catch (err) {
+    if (valid()) {
+      hint.textContent = String(err?.message || err);
+      list.innerHTML = cap("无法读取文件提交历史");
+    }
+  }
+}
+
+function clearBlameDecorations(f) {
+  if (f?.m && f.blameIds?.length) {
+    f.blameIds = f.m.deltaDecorations(f.blameIds, []);
+  }
+}
+
+function renderBlame(f) {
+  const bar = $("blameBar");
+  if (!bar) return;
+  if (!f || !f.blameOn || !f.m || f.problem || f !== w?.file) {
+    clearBlameDecorations(f);
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  bar.hidden = false;
+  if (f.blameLoading) {
+    clearBlameDecorations(f);
+    bar.innerHTML = ICONS.GitGraph + '<span>正在加载 Git Blame 归责信息…</span>' + fill +
+      btn("closeBlame", "", "X", "", "关闭 Blame");
+    return;
+  }
+  if (!f.blame || !f.blame.lines?.length) {
+    clearBlameDecorations(f);
+    bar.innerHTML = ICONS.GitGraph + '<span>当前文件暂无 Git Blame 数据</span>' + fill +
+      btn("closeBlame", "", "X", "", "关闭 Blame");
+    return;
+  }
+  const line = ed.getPosition()?.lineNumber || 1;
+  const idx = f.blame.lines[line - 1];
+  const entry = idx != null ? f.blame.commits[idx] : null;
+  if (!entry) {
+    clearBlameDecorations(f);
+    bar.innerHTML = ICONS.GitGraph + '<span>第 ' + line + ' 行 · 尚未提交或超出基线范围</span>' + fill +
+      btn("closeBlame", "", "X", "", "关闭 Blame");
+    return;
+  }
+  const [hash, author, date, summary] = entry;
+  const short = hash.slice(0, 8);
+  const inlineText = "   · " + (author || "未知作者") + " · " + (date || "") + (summary ? " · " + summary : "");
+  const maxCol = f.m.getLineMaxColumn(Math.min(line, f.m.getLineCount()));
+  f.blameIds = f.m.deltaDecorations(f.blameIds || [], [{
+    range: new monaco.Range(line, maxCol, line, maxCol),
+    options: {
+      after: { content: inlineText, inlineClassName: "blameInline" },
+      stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+    },
+  }]);
+  bar.innerHTML =
+    ICONS.GitGraph +
+    btn("blameCommit", short, "", "blameHash", "查看提交 " + short + " 详情",
+      JSON.stringify([f.blame.repoPath, hash, f.blame.relFile])) +
+    '<span>' + esc((author || "未知作者") + (date ? " · " + date : "")) + '</span>' +
+    '<span class="blameSummary ellipsis" title="' + esc(summary || "") + '">' + esc(summary || "(无提交说明)") + '</span>' +
+    fill +
+    (f.dirty ? '<span class="blameNote">有未保存修改</span>' : "") +
+    btn("closeBlame", "", "X", "", "关闭 Blame");
+}
+
+async function toggleFileBlame(x, f) {
+  if (!x || !f?.path || f.repo || f.problem || f.externalLink) return;
+  if (f.blameOn) {
+    f.blameOn = false;
+    clearBlameDecorations(f);
+    renderCrumb(f);
+    renderBlame(f);
+    return;
+  }
+  f.blameOn = true;
+  if (f.blame && f.blame.hash === f.hash) {
+    renderCrumb(f);
+    renderBlame(f);
+    return;
+  }
+  f.blameLoading = true;
+  renderCrumb(f);
+  renderBlame(f);
+  try {
+    const { repoPath, relFile } = await resolveFileRepo(x, f.path);
+    const data = await api(x, "blame", repoPath, { file: relFile });
+    if (x !== w || x.file !== f || !f.blameOn) return;
+    f.blame = { ...data, repoPath, relFile, hash: f.hash };
+    f.blameLoading = false;
+    renderBlame(f);
+  } catch (err) {
+    f.blameLoading = false;
+    f.blameOn = false;
+    if (x === w && x.file === f) {
+      renderCrumb(f);
+      renderBlame(f);
+    }
+    notify(err?.message || String(err));
+  }
 }
 
 function uniqueSourceLine(model, expected) {
@@ -4456,6 +4646,15 @@ async function action(a, v = "", trigger = null) {
   if (a === "save") return save();
   if (a === "reload") return openFile(w.file.path, { force: true });
   if (a === "gitSource" && w.file?.source) return gitSource(w.file);
+  if (a === "fileHistory" && w.file?.path)
+    return openFileHistory(w, w.file, $("crumb").querySelector('[data-action="fileHistory"]'));
+  if (a === "fileBlame" && w.file?.path) return toggleFileBlame(w, w.file);
+  if (a === "closeBlame" && w.file?.blameOn) return toggleFileBlame(w, w.file);
+  if (a === "fileHistoryCommit" || a === "blameCommit") {
+    closeGitPopup();
+    const [repoPath, hash, relFile] = JSON.parse(v);
+    return openFileCommit(w, repoPath, hash, a === "fileHistoryCommit" ? relFile : null);
+  }
   if (a === "commitFile" && w.file?.source?.files) {
     const block = w.file.source.files[+v];
     closeGitPopup();

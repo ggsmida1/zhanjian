@@ -355,7 +355,7 @@ aside {
   overflow-x: auto;
   scrollbar-width: none;
 }
-#upper:has(#welcome:not([hidden])) :is(#tabs, #crumb) { display: none; }
+#upper:has(#welcome:not([hidden])) :is(#tabs, #crumb, #blameBar) { display: none; }
 #upper { position: relative; }
 #tabs[data-drop-file]::after {
   content: "拖到这里打开  ·  " attr(data-drop-file);
@@ -456,6 +456,36 @@ aside {
   font-size: 12px;
   border-bottom: 1px solid var(--line);
   user-select: text;
+}
+#blameBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  min-height: 28px;
+  background: var(--soft);
+  border-bottom: 1px solid var(--line);
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+  flex: none;
+}
+#blameBar .blameHash {
+  font: 600 12px var(--mono-font);
+  color: var(--accent);
+  padding: 2px 6px;
+}
+#blameBar .blameSummary {
+  color: var(--ink);
+}
+#blameBar .blameNote {
+  color: var(--accent);
+  flex: none;
+}
+.blameInline {
+  color: var(--sub) !important;
+  opacity: 0.72;
+  font-style: italic;
 }
 #list {
   overflow: auto;

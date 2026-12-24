@@ -1776,6 +1776,52 @@ def slice_page(root, items, current, anchor, offset, limit, verify_at=None):
                 offset=offset, revision=current)
 
 
+def blame_file(folder, name):
+    validate_file_name(name)
+    try:
+        raw = git(folder, 'blame', '--porcelain', '-w', 'HEAD', '--', name)
+    except ValueError as exc:
+        msg = str(exc)
+        if 'no such path' in msg.lower() or 'bad revision' in msg.lower() or 'not a valid object' in msg.lower():
+            raise ValueError('该文件尚未提交到 Git，暂无归责信息') from exc
+        raise
+    if not raw:
+        return dict(commits=[], lines=[])
+    commits = []
+    index = {}
+    meta = {}
+    lines = []
+    current = None
+    for row in raw.splitlines():
+        if row.startswith('\t'):
+            if current is not None:
+                if current not in index:
+                    info = meta.get(current, {})
+                    ts = info.get('time')
+                    date = time.strftime('%Y-%m-%d', time.localtime(ts)) if isinstance(ts, int) else ''
+                    index[current] = len(commits)
+                    commits.append([current, info.get('author', ''), date, info.get('summary', '')])
+                lines.append(index[current])
+                current = None
+            continue
+        if current is None:
+            parts = row.split()
+            if parts and COMMIT_ID.fullmatch(parts[0]):
+                current = parts[0]
+                meta.setdefault(current, {})
+            continue
+        if row.startswith('author '):
+            meta[current]['author'] = row[7:]
+        elif row.startswith('author-time '):
+            try:
+                meta[current]['time'] = int(row[12:].strip())
+            except ValueError:
+                pass
+        elif row.startswith('summary '):
+            meta[current]['summary'] = row[8:]
+    return dict(commits=commits, lines=lines)
+
+
 def handle(q, cache=None, cancelled=None):
     op = q['op']
     root = Path(q['root']).expanduser()
@@ -1852,10 +1898,15 @@ def handle(q, cache=None, cancelled=None):
         return local_branches(p)
     if op == 'switch':
         return switch_branch(p, q.get('branch'), q.get('remoteRef'))
+    if op == 'blame':
+        return blame_file(p, q.get('file', ''))
     if op == 'history':
         limit = q.get('limit', 40)
         skip = q.get('skip', 0)
         tip = q.get('tip')
+        file_name = q.get('file')
+        if file_name is not None:
+            validate_file_name(file_name)
         if tip is not None and (not isinstance(tip, str) or not COMMIT_ID.fullmatch(tip)):
             raise ValueError('提交历史起点无效，请刷新 Git')
         if type(limit) is not int or not 1 <= limit <= 100 or type(skip) is not int or skip < 0:
@@ -1864,12 +1915,15 @@ def handle(q, cache=None, cancelled=None):
         extra = [f'--skip={skip}'] if skip else []
         if not q.get('refs'):
             extra.append('--no-decorate')
+        if file_name is not None:
+            extra.append('--follow')
+        tail = ['--', ':(literal)' + file_name] if file_name is not None else ['--']
         # Avoid an extra rev-parse subprocess on normal repositories: try git log
         # directly, and only verify HEAD when log fails (e.g. unborn branch).
         try:
             rows = git(p, '-c', 'log.mailmap=false', 'log', f'-{limit}', '-z',
                        '--date=short', '--encoding=UTF-8', *extra, f'--format={fmt}',
-                       tip or 'HEAD', '--')
+                       tip or 'HEAD', *tail)
         except ValueError:
             if tip is not None:
                 raise
@@ -1878,6 +1932,14 @@ def handle(q, cache=None, cancelled=None):
             raise
         return [row for row in rows.split('\0') if row]
     if op == 'show' and COMMIT_ID.fullmatch(q['commit']):
+        file_name = q.get('file')
+        if file_name is not None:
+            validate_file_name(file_name)
+            scoped = git(p, 'show', '--stat=100,80', '-p', '--no-color', '--no-ext-diff', '--no-textconv',
+                         '--encoding=UTF-8', '--src-prefix=a/', '--dst-prefix=b/', q['commit'],
+                         '--', ':(literal)' + file_name)
+            if scoped:
+                return scoped
         return git(p, 'show', '--stat=100,80', '-p', '--no-color', '--no-ext-diff', '--no-textconv',
                    '--encoding=UTF-8', '--src-prefix=a/', '--dst-prefix=b/', q['commit'], '--')
     if op == 'diff':
@@ -1942,7 +2004,7 @@ def handle(q, cache=None, cancelled=None):
     raise ValueError('不支持的操作')
 
 
-GIT_READS = ('repos', 'status', 'history', 'diff', 'show')
+GIT_READS = ('repos', 'status', 'history', 'diff', 'show', 'blame')
 GIT_OPERATIONS = GIT_READS + ('branches', 'switch', 'stageFiles', 'unstageFiles', 'commitStaged')
 
 
