@@ -9132,3 +9132,21 @@ test("source outline lists C functions/structs and jumps to selected line", asyn
   await p.locator('#gitPopup [data-action="outlineJump"]').nth(1).click();
   await p.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("行 5"));
 });
+
+test("serial timestamp toggle and custom keyword highlight rules format incoming log lines", async t => {
+  const ui = await app(t), {p, release} = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.locator('[data-action="serialTimestamp"]').click();
+  await p.locator('[data-action="serialHighlights"]').click();
+  await p.locator('[data-action="serialHighlightPreset"]').click();
+  await p.locator('dialog [type=submit]').click();
+  await p.evaluate(() => mock.channels[0].onmessage(btoa("camera avc: denied timeout\n")));
+  await p.fill("#serialFilter", "camera");
+  await p.locator("#serialPane .logOutput mark.hl-red").waitFor({ state: "visible" });
+  const text = await p.innerText("#serialPane .logOutput");
+  assert.match(text, /^\[\d{1,2}:\d{2}:\d{2}\] camera avc: denied timeout/);
+  assert.equal(await p.locator('[data-action="serialTimestamp"]').getAttribute("aria-pressed"), "true");
+  assert.equal(await p.innerText("#serialPane .logOutput mark.hl-red"), "avc: denied");
+  assert.equal(await p.innerText("#serialPane .logOutput mark.hl-amber"), "timeout");
+});

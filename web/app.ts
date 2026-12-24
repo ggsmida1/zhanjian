@@ -8,6 +8,7 @@ import { registerWindow } from "monaco-editor/esm/vs/base/browser/dom.js";
 import { createGitPanel, matchAncestor, commitSources } from "./git.mjs";
 import { hunkHeader, newSideStart, sourceRanges } from "./git-gutter.mjs";
 import { extractOutline } from "./outline.mjs";
+import { BSP_HIGHLIGHT_PRESETS, buildMatcher, createSerialFormatter, normalizeRules } from "./serial-format.mjs";
 import { diagnostic as diag, fileQuery, directQuery } from "./diagnostic.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 // The standalone editor API registers find icons without importing their font.
@@ -3674,9 +3675,20 @@ function disposeSerialTerm(s) {
   s.fit = null;
   s.el = null;
 }
+let serialTimestampOn = read("serialTimestamp", false) === true;
+let serialHighlightRules = normalizeRules(read("serialHighlights", []));
+let serialHighlightMatcher = buildMatcher(serialHighlightRules);
+function setSerialHighlights(rules) {
+  serialHighlightRules = normalizeRules(rules);
+  serialHighlightMatcher = buildMatcher(serialHighlightRules);
+  put("serialHighlights", serialHighlightRules);
+  serial?.formatter?.setRules(serialHighlightRules);
+  logs.serial.redraw();
+}
 function attachSerialChannel(s, ch) {
   s.ch = ch;
   s.dec = new TextDecoder();
+  s.formatter = createSerialFormatter({ timestamps: serialTimestampOn, rules: serialHighlightRules });
   ch.onmessage = (data) => {
     if (s.ch !== ch) return;
     if (!data) {
@@ -3692,9 +3704,16 @@ function attachSerialChannel(s, ch) {
       return;
     }
     const raw = bytes(data);
-    if (s.term) s.term.write(raw);
-    else s.earlyBytes.push(raw);
-    append(s, s.dec.decode(raw, { stream: true }));
+    const decoded = s.dec.decode(raw, { stream: true });
+    if (s.formatter.timestamps || s.formatter.matcher) {
+      const formatted = s.formatter.transform(decoded);
+      if (s.term) s.term.write(formatted.term);
+      else s.earlyBytes.push(new TextEncoder().encode(formatted.term));
+    } else {
+      if (s.term) s.term.write(raw);
+      else s.earlyBytes.push(raw);
+    }
+    append(s, decoded);
   };
 }
 function enqueueSerial(s, text) {
@@ -4537,6 +4556,51 @@ async function action(a, v = "", trigger = null) {
     return;
   }
   if (a === "serialReconnect") return reconnectSerial();
+  if (a === "serialTimestamp") {
+    serialTimestampOn = !serialTimestampOn;
+    put("serialTimestamp", serialTimestampOn);
+    serial?.formatter?.setTimestamps(serialTimestampOn);
+    logs.serial.redraw();
+    notify(serialTimestampOn ? "已开启串口接收时间戳" : "已关闭串口接收时间戳");
+    return;
+  }
+  if (a === "serialHighlights") {
+    const initial = serialHighlightRules.map((r) => r.color + ":" + r.keyword).join("\n");
+    const presetText = BSP_HIGHLIGHT_PRESETS.map((r) => r.color + ":" + r.keyword).join("\n");
+    form(
+      "串口关键词高亮规则",
+      '<p>每行一条，格式为 <code>颜色:关键词</code>（颜色支持 <code>red</code> / <code>amber</code> / <code>green</code> / <code>cyan</code>，省略颜色默认为 <code>amber</code>）。实时终端与筛选视图同步生效。</p>' +
+        '<div class="line" style="margin-bottom:6px">' +
+        btn("serialHighlightPreset", "填入 BSP 常用预设", "Palette") +
+        '</div>' +
+        '<textarea id="serialHighlightInput" name="rules" rows="7" spellcheck="false" placeholder="red:panic&#10;red:avc: denied&#10;amber:timeout">' +
+        esc(initial) +
+        "</textarea>",
+      "保存规则",
+      (d) => {
+        const parsed = String(d.rules || "")
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const m = /^(red|amber|green|cyan)\s*:\s*(.+)$/i.exec(line);
+            return m ? { color: m[1].toLowerCase(), keyword: m[2] } : { color: "amber", keyword: line };
+          });
+        setSerialHighlights(parsed);
+        notify(serialHighlightRules.length ? "已启用 " + serialHighlightRules.length + " 条串口高亮规则" : "已清空串口高亮规则");
+      },
+    );
+    const presetBtn = dialog.querySelector('[data-action="serialHighlightPreset"]');
+    if (presetBtn) {
+      presetBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const area = dialog.querySelector("#serialHighlightInput");
+        if (area) area.value = presetText;
+      };
+    }
+    return;
+  }
   if (a === "serialLock" && serial) {
     serial.locked = !serial.locked;
     logs.serial.status(serial);
@@ -5052,6 +5116,8 @@ window.requestExit = async () => {
 const logs = Object.fromEntries(["build", "serial"].map(kind => [kind, createLogView(kind, {
   root: $(kind + "Pane"), btn, esc, icons: ICONS, project, address, jump, notify, invalidate: nextTabRequest,
   commands: kind === "serial" ? getSerialCommands : undefined,
+  highlights: kind === "serial" ? () => serialHighlightMatcher : undefined,
+  timestamps: kind === "serial" ? () => serialTimestampOn : undefined,
   asideDefault: kind === "serial" ? read("serialAside", true) !== false : true,
 })]));
 logs.serial.setPorts([], read("serialPort", ""), read("serialBaud", "115200"));

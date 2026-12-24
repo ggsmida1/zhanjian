@@ -1,0 +1,30 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createSerialFormatter, highlightHtml, buildMatcher } from "../web/serial-format.mjs";
+
+test("prepends receive timestamps cleanly across split line chunks", () => {
+  const fixed = () => new Date(2026, 11, 25, 8, 5, 9, 42);
+  const fmt = createSerialFormatter({ timestamps: true, now: fixed });
+  const a = fmt.transform("boot ");
+  assert.equal(a.plain, "[08:05:09.042] boot ");
+  const b = fmt.transform("done\nnext line\n");
+  assert.equal(b.plain, "done\n[08:05:09.042] next line\n");
+  assert.ok(b.term.includes("\x1b[90m[08:05:09.042] \x1b[0mnext line\n"));
+});
+
+test("highlights keywords in ANSI and HTML without breaking escape codes", () => {
+  const rules = [
+    { keyword: "avc: denied", color: "red" },
+    { keyword: "timeout", color: "amber" },
+  ];
+  const fmt = createSerialFormatter({ timestamps: false, rules });
+  const out = fmt.transform("\x1b[32mOK\x1b[0m avc: denied on i2c timeout\n");
+  assert.ok(out.term.includes("\x1b[32mOK\x1b[0m"));
+  assert.ok(out.term.includes("\x1b[1;31mavc: denied\x1b[0m"));
+  assert.ok(out.term.includes("\x1b[1;33mtimeout\x1b[0m"));
+  assert.equal(out.plain, "\x1b[32mOK\x1b[0m avc: denied on i2c timeout\n");
+
+  const esc = (s) => s.replace(/</g, "&lt;");
+  const html = highlightHtml("<err> avc: denied", buildMatcher(rules), esc);
+  assert.equal(html, '&lt;err> <mark class="hl-red">avc: denied</mark>');
+});
