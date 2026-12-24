@@ -300,7 +300,8 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
         '<div class="txStat"><span></span><progress max="100"></progress></div>' +
         (j.state === "running" ? control("Pause","暂停","Pause") : j.state === "paused" ? control("Resume","继续","Play") : "") +
         (["waiting","running","paused"].includes(j.state) ? control("Cancel","取消传输","X") : "") +
-        (["failed","canceled"].includes(j.state) ? control("Retry","重试并续传","RotateCcw") : "");
+        (["failed","canceled"].includes(j.state) ? control("Retry","重试并续传","RotateCcw") : "") +
+        (j.state === "complete" && j.result?.sha256 ? control("CopyHash","复制已验证 SHA-256\n" + j.result.sha256,"Copy") : "");
       j.row = row;
       stats(j);
     });
@@ -309,8 +310,16 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     const bar = j.row.querySelector("progress"), span = j.row.querySelector(".txStat span");
     const result = j.result;
     let text = labels[j.state];
-    if (result) text = (result.skipped ? "完成 " + result.copied + " · 跳过 " + result.skipped : "已完成") +
-      " · " + fileSize(result.total) + (result.resumed ? " · 续传起点 " + fileSize(result.resumed) : "");
+    if (result) {
+      const check = result.sha256
+        ? " · SHA-256 " + result.sha256.slice(0, 12) + " ✓"
+        : result.verified
+          ? " · 已校验 " + result.verified + " 项 ✓"
+          : "";
+      text = (result.skipped ? "完成 " + result.copied + " · 跳过 " + result.skipped : "已完成") +
+        " · " + fileSize(result.total) + (result.resumed ? " · 续传起点 " + fileSize(result.resumed) : "") + check;
+      span.title = result.sha256 ? "端到端 SHA-256 校验一致：" + result.sha256 : text;
+    }
     bar.hidden = !["running","paused"].includes(j.state);
     if (!bar.hidden && j.total) {
       bar.value = j.done / j.total * 100;
@@ -401,6 +410,15 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     }
     const j = jobs.find(job => job.id === v);
     if (!j) return;
+    if (a === "transferCopyHash" && j.result?.sha256) {
+      try {
+        await navigator.clipboard.writeText(j.result.sha256);
+        notify("已复制 SHA-256 · " + j.result.sha256.slice(0, 16) + "…");
+      } catch {
+        notify("SHA-256 · " + j.result.sha256);
+      }
+      return;
+    }
     if (a === "transferRetry") {
       Object.assign(j,{state:"waiting", error:null, sample:null, speed:0, total:0, done:0});
       return pump();

@@ -274,7 +274,7 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
         else:
             os.link(tmp.name, path)
         keep = False
-        return offset
+        return offset, digest.hexdigest()
     finally:
         try:
             info = os.lstat(tmp.name)
@@ -289,6 +289,8 @@ def receive(dest, name, policy, inp, out, tick, resume_key=None):
     meta = read(inp)
     tick(total=meta["total"])
     skipped, copied, done, resumed = meta["skipped"], 0, 0, 0
+    single_sha256 = None
+    is_dir_transfer = False
     dirs = {(): dest}
     target = None
     while True:
@@ -297,7 +299,10 @@ def receive(dest, name, policy, inp, out, tick, resume_key=None):
         if msg.get("end"):
             if target is None or done != meta["total"]:
                 raise ValueError("传输记录不完整")
-            result = dict(path=target, copied=copied, skipped=skipped, total=done, resumed=resumed)
+            result = dict(path=target, copied=copied, skipped=skipped, total=done,
+                          resumed=resumed, verified=copied)
+            if not is_dir_transfer and copied == 1 and single_sha256:
+                result["sha256"] = single_sha256
             send(out, dict(result=result))
             return result
         parts, t, size = tuple(msg["parts"]), msg["kind"], msg["size"]
@@ -311,6 +316,8 @@ def receive(dest, name, policy, inp, out, tick, resume_key=None):
         path = destination(parent, parts[-1], t == "dir", policy)
         if len(parts) == 1:
             target = path or os.path.join(parent, name)
+            if t == "dir":
+                is_dir_transfer = True
         if t == "dir":
             os.makedirs(path, exist_ok=True)
             dirs[parts] = path
@@ -322,7 +329,10 @@ def receive(dest, name, policy, inp, out, tick, resume_key=None):
             tick(size)
             continue
         token = hashlib.sha256(json.dumps([resume_key, parts]).encode()).hexdigest() if resume_key else None
-        resumed += receive_file(inp, path, size, policy, tick, out, token)
+        got_resumed, file_hash = receive_file(inp, path, size, policy, tick, out, token)
+        resumed += got_resumed
+        if not is_dir_transfer and len(parts) == 1:
+            single_sha256 = file_hash
         copied += 1
 
 

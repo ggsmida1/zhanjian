@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -42,11 +43,16 @@ class TransferTests(unittest.TestCase):
         (folder / "boot.img").write_bytes(data)
         result = self.copy(folder, self.remote)
         self.assertEqual(result["copied"], 2)
+        self.assertEqual(result["verified"], 2)
+        self.assertNotIn("sha256", result)
         self.assertEqual(result["total"], len(data))
         self.assertTrue((self.remote / folder.name / "empty").is_dir())
         download = self.copy(self.remote / folder.name, self.local, False, "rename")
         self.assertEqual((Path(download["path"]) / "boot.img").read_bytes(), data)
         self.assertEqual(tr.listing(str(self.local))["items"][1][0], "构建 1 (1)")
+        single = self.copy(folder / "boot.img", self.remote, True, "overwrite")
+        self.assertEqual(single["verified"], 1)
+        self.assertEqual(single["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_conflicts(self):
         src, dst = self.local / "item.txt", self.remote / "item.txt"

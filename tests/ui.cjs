@@ -84,7 +84,8 @@ function installMock() {
       progress.onmessage({done:100,total:200});
       if (mock.holdTransfer) await new Promise(ok => waiting.transfer = ok);
       if (mock.failTransfer) throw Error("传输中断");
-      return {path:q.dest + "/" + q.source.split(/[/\\]/).pop(), total:200, copied:1, skipped:0};
+      return {path:q.dest + "/" + q.source.split(/[/\\]/).pop(), total:200, copied:1, skipped:0, verified:1,
+        ...(mock.transferHash ? {sha256: mock.transferHash} : {})};
     }
     if (cmd !== "api") throw Error("Unexpected IPC: " + cmd);
     calls.push(q);
@@ -9101,4 +9102,19 @@ test("Git inline Blame displays current line author and opens commit detail on c
   assert.match(await p.innerText("#blameBar"), /cccccccc[\s\S]*Carol[\s\S]*tune mipi clock/);
   await p.locator('#blameBar .blameHash').click();
   await p.waitForFunction(() => document.querySelector("#crumb")?.textContent?.includes("cccccccc"));
+});
+
+test("transfer displays verified SHA-256 digest and copy button for single-file artifacts", async t => {
+  const {p, click} = await buildWorkspace(t);
+  await p.evaluate(() => {
+    mock.outputs = [["boot.img", false, 8388608]];
+    mock.transferHash = "a1b2c3d4e5f6".padEnd(64, "0");
+    mock.browseDir = "D:\\downloads";
+  });
+  await click("bspFiles", "artifacts");
+  await p.locator('.buildFiles [data-action="bspEntry"]').first().click();
+  await p.locator('dialog [type=submit]').click();
+  await scene(p, "transfer").click();
+  await p.locator('.txJob [data-action="transferCopyHash"]').waitFor({ state: 'visible' });
+  assert.match(await p.innerText(".txJob .txStat"), /SHA-256 a1b2c3d4e5f6 ✓/);
 });
