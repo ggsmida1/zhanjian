@@ -184,6 +184,7 @@ export function createGitPanel({
     const timer = setTimeout(clearPress, 2000);
     press = { id: event.pointerId, info, done, finish, timer };
   });
+  el("list").addEventListener("click", clearPress, true);
   function release(event) {
     if (!press || (event?.pointerId != null && press.id !== event.pointerId)) return;
     const current = press;

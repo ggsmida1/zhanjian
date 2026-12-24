@@ -5296,8 +5296,11 @@ test('markdown highlights Chinese notes and embedded bash, wrapping only prose',
       return span && getComputedStyle(span).color;
     });
   });
-  await p.waitForFunction(() => monaco.editor.tokenize(monaco.editor.getEditors()[0].getValue(), 'markdown')
-    .flat().some(t => t.type === 'function.shell'));
+  await p.waitForFunction(() => {
+    const tokens = monaco.editor.tokenize(monaco.editor.getEditors()[0].getValue(), 'markdown').flat();
+    const lines = [...document.querySelectorAll('#editor .view-line')].map(l => l.textContent).join('\n');
+    return tokens.some(t => t.type === 'function.shell') && lines.includes('./build.sh');
+  });
   const dark = await colors();
   assert.ok(dark.every(Boolean));
   assert.equal(new Set(dark).size, 5);
@@ -5392,6 +5395,10 @@ test('Git XY badges keep staged, worktree, delete, rename and untracked states d
   assert.equal(await pill.evaluate(el => getComputedStyle(el).borderStyle), 'solid');
   const before = await pill.evaluate(el => getComputedStyle(el).backgroundColor);
   await pill.hover();
+  await p.waitForFunction(
+    ([el, prev]) => getComputedStyle(el).backgroundColor !== prev,
+    [await pill.elementHandle(), before],
+  );
   assert.notEqual(await pill.evaluate(el => getComputedStyle(el).backgroundColor), before);
 });
 
@@ -8663,6 +8670,7 @@ test("dock floating source retains its model, edit position and undo history",as
   await p.locator(".view-lines").click();
   await p.keyboard.press("Control+z");
   await p.locator("#tabs .dirtyMark").waitFor({state:"detached"});
+  await p.waitForFunction(() => document.querySelector(".view-lines")?.textContent?.startsWith("//"));
   assert.ok((await p.locator(".view-lines").textContent()).startsWith("//"));
 });
 
