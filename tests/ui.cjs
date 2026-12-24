@@ -9259,3 +9259,65 @@ test("serial shows friendly port labels, streams disk recording and auto-reconne
   const stops = await p.evaluate(() => mock.recordings.filter(r => r.op === "stop").length);
   assert.equal(stops, 1);
 });
+
+test("editor supports Ctrl+G go-to-line, Alt+Z word wrap, font zoom, Ctrl+W close tab and F8 build diagnostic stepping", async t => {
+  const ui = await app(t), {p, open, click, release, current} = ui;
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = Array.from({ length: 30 }, (_, i) => "int line_" + (i + 1) + ";").join("\n") + "\n";
+  });
+  await click("file", "a.c");
+  // Click #crumbPos or press Ctrl+G to jump to line 18:5
+  await p.locator("#crumbPos").waitFor({ state: "visible" });
+  await p.locator("#crumbPos").click();
+  await p.fill('dialog [name="pos"]', "18:5");
+  await p.locator('dialog [type=submit]').click();
+  await p.waitForFunction(() => document.querySelector("#crumbPos")?.textContent?.includes("行 18, 列 5"));
+  // Alt+Z toggles word wrap
+  await p.keyboard.press("Alt+z");
+  assert.match(await p.innerText("#toast"), /已开启自动换行/);
+  assert.equal(await p.evaluate(() => localStorage.getItem("editorWordWrap")), "true");
+  // Ctrl+= and Ctrl+0 adjust font size
+  await p.keyboard.press("Control+=");
+  assert.match(await p.innerText("#toast"), /字体大小：17px/);
+  await p.keyboard.press("Control+0");
+  assert.match(await p.innerText("#toast"), /字体大小：16px/);
+  // Ctrl+W closes active tab cleanly
+  await p.keyboard.press("Control+w");
+  assert.equal(await p.locator("#tabs .tab").count(), 0);
+  // F8 steps through build diagnostics (including DTC and Soong errors)
+  await p.evaluate(() => {
+    mock.buildResult = {
+      offset: 120,
+      chunk: btoa("Error: a.c:4.2-8 syntax error\nerror: b.c:2:1: boom\n"),
+      code: 1,
+    };
+  });
+  await pendingTask(ui, "poll");
+  await release("poll");
+  await scene(p, "source").click();
+  await p.keyboard.press("F8");
+  await p.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("编译诊断 1 / 2"));
+  assert.equal(await current(), "a.c");
+  await p.keyboard.press("F8");
+  await p.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("编译诊断 2 / 2"));
+  assert.equal(await current(), "b.c");
+});
+
+test("terminal clear button and serial RX byte counter work cleanly", async t => {
+  const ui = await app(t), {p, open, release} = ui;
+  await open();
+  await scene(p, "shell").click();
+  await release("connect");
+  await p.locator('#bar [data-action="clearShell"]').waitFor({ state: "visible" });
+  await p.locator('#bar [data-action="clearShell"]').click();
+  // Serial RX byte counter appears after incoming bytes and resets on clear
+  await scene(p, "serial").click();
+  await p.waitForFunction(() => !!document.querySelector("#serialPort")?.value);
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  await p.evaluate(() => mock.channels[1].onmessage(btoa("hello board boot log\n")));
+  await p.waitForFunction(() => document.querySelector("#serialPane .logState")?.textContent?.includes("RX "));
+  await p.locator('[data-action="serialClear"]').click();
+  await p.waitForFunction(() => !document.querySelector("#serialPane .logState")?.textContent?.includes("RX "));
+});

@@ -11,6 +11,20 @@ test("warning containing error is not the first error", () => {
   assert.deepEqual(diagnostic("error.c:4: warning: error code"), {path:"error.c",line:4,column:1,error:false});
   assert.equal(diagnostic("ninja: build stopped"),null);
 });
+test("recognizes DTC and Soong Android.bp errors and warnings", () => {
+  assert.deepEqual(
+    diagnostic("Error: arch/arm64/boot/dts/rockchip/rk3576.dtsi:123.4-12 syntax error"),
+    { path: "arch/arm64/boot/dts/rockchip/rk3576.dtsi", line: 123, column: 4, error: true },
+  );
+  assert.deepEqual(
+    diagnostic("error: vendor/qcom/cam/Android.bp:45:12: unrecognized property"),
+    { path: "vendor/qcom/cam/Android.bp", line: 45, column: 12, error: true },
+  );
+  assert.deepEqual(
+    diagnostic("warning: hardware/interfaces/Android.bp:12:4: deprecated"),
+    { path: "hardware/interfaces/Android.bp", line: 12, column: 4, error: false },
+  );
+});
 test("file query keeps spaces and Unicode, and resolves Windows roots case-insensitively", () => {
   assert.deepEqual(fileQuery("e:\\BSP\\驱动 程序\\camera driver.cpp:82:5:", "E:/bsp/", "驱动 程序"),
     {term:"驱动 程序/camera driver.cpp", line:82, column:5});

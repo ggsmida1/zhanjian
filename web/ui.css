@@ -1384,3 +1384,29 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   background: #091319;
   box-shadow: 0 0 0 1px var(--accent);
 }
+#crumb .crumbPos {
+  min-height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--sub);
+}
+.serialTerm {
+  position: relative;
+}
+.serialBottomBtn {
+  position: absolute;
+  right: 18px;
+  bottom: 14px;
+  z-index: 6;
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+.serialBottomBtn:hover {
+  filter: brightness(1.08);
+}
