@@ -5234,6 +5234,15 @@ function floatEditor(doc) {
     observer.disconnect();
     parent.append(editorHost);
     host.remove();
+    // Drop any animation frame still queued on the closing popup window so
+    // Monaco's View resumes scheduling paints on the main window.
+    const view = ed._modelData?.view;
+    if (view?._renderAnimationFrame) {
+      view._renderAnimationFrame.dispose?.();
+      view._renderAnimationFrame = null;
+    }
+    ed.layout();
+    ed.render(true);
   };
 }
 let windowNumber = 1;
@@ -5252,9 +5261,9 @@ function attachWindow(win, id) {
     doc.removeEventListener("click", dispatchClick);
     doc.removeEventListener("keydown", dispatchKey, true);
     unlisten?.();
+    reg?.dispose();
     restoreEditor?.();
     childDocs.delete(doc);
-    reg?.dispose();
   };
 }
 function layoutDialog() {

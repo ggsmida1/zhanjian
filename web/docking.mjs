@@ -266,8 +266,8 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     if (!info) return;
     floats.delete(id);
     const pane = elements.get(id);
-    info.cleanup?.();
     area.insertBefore(pane, chrome);
+    info.cleanup?.();
     if (!info.win.closed) info.win.close();
     if (update) {
       zoom = "";

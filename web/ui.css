@@ -950,8 +950,6 @@ form:has(#picker) #message {
 .gitRepo {
   border-top: 1px solid var(--line);
   padding: 4px 0;
-  content-visibility: auto;
-  contain-intrinsic-height: auto 58px;
 }
 .gitRepo [data-action=history] { font-weight: 600; }
 .gitState { max-width: 52%; text-align: right; padding-right: 6px; overflow-wrap: anywhere; }
