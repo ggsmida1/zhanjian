@@ -392,12 +392,14 @@ loadEditorFont(document);
 const editorHost = document.createElement("div");
 editorHost.style.cssText = "position:absolute;inset:0";
 $("editor").append(editorHost);
+let editorFontSize = Math.min(24, Math.max(11, Number(read("editorFontSize", 16)) || 16));
+let editorWordWrap = read("editorWordWrap", false) === true;
 const ed = monaco.editor.create(editorHost, {
   model: null,
   theme: "desk",
   automaticLayout: true,
-  fontSize: 16,
-  lineHeight: 26,
+  fontSize: editorFontSize,
+  lineHeight: Math.round(editorFontSize * 1.625),
   fontFamily: monoFont,
   padding: { top: 10 },
   minimap: { enabled: false },
@@ -534,6 +536,9 @@ function footer() {
     "|" + (left ? "1" : "0") +
     "|" + (pendingRead?.element ? "1" : "0");
   const posEl = $("cursorPos");
+  const crumbPos = $("crumbPos");
+  const crumbPosText = p ? "行 " + p.lineNumber + ", 列 " + p.column : "";
+  if (crumbPos && crumbPos.textContent !== crumbPosText) crumbPos.textContent = crumbPosText;
   if (key === lastFooterKey && posEl) {
     if (posEl.textContent !== cursorText) posEl.textContent = cursorText;
     return;
@@ -782,7 +787,7 @@ function showFile(f, line = 0, column = 1, result = null) {
   }
   ed.updateOptions({
     readOnly: switchingBranch || f.ro,
-    wordWrap: f.wrapSearch || f.m.getLanguageId() === "markdown" ? "on" : "off",
+    wordWrap: editorWordWrap || f.wrapSearch || f.m.getLanguageId() === "markdown" ? "on" : "off",
     guides: { indentation: !["git-patch", "markdown"].includes(f.m.getLanguageId()) },
   });
   ed.layout();
@@ -843,6 +848,11 @@ function renderCrumb(f) {
           fill +
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
             f.source.files ? "打开光标所在文件的工作区源码，或按文件名选择" : "在工作区打开 · " + f.source.path) : "") +
+          (f.m && !f.problem
+            ? '<button type="button" id="crumbPos" class="crumbPos" data-action="gotoLine" title="跳转到行号 (Ctrl+G)">' +
+              (ed.getPosition() ? "行 " + ed.getPosition().lineNumber + ", 列 " + ed.getPosition().column : "") +
+              "</button>"
+            : "") +
           (f.path && !f.repo && !f.problem && !f.externalLink
             ? btn("outline", "", "ListFilter", "", "源码符号大纲 (Ctrl+Shift+O)") +
               btn("fileHistory", "", "History", "", "查看当前文件 Git 提交历史") +
@@ -1862,6 +1872,81 @@ async function save() {
       }
     }
   }
+}
+function adjustFontSize(delta) {
+  const next = delta === 0 ? 16 : Math.min(24, Math.max(11, editorFontSize + delta));
+  if (next === editorFontSize) return;
+  editorFontSize = next;
+  put("editorFontSize", editorFontSize);
+  ed.updateOptions({ fontSize: editorFontSize, lineHeight: Math.round(editorFontSize * 1.625) });
+  const termSize = Math.max(11, editorFontSize - 1);
+  for (const s of sessions) {
+    if (s.removed || !s.term) continue;
+    s.term.options.fontSize = termSize;
+    if (dock.visible("shell") && shell === s) s.fit.fit();
+  }
+  if (serial?.term) {
+    serial.term.options.fontSize = termSize;
+    logs.serial.fit();
+  }
+  notify("字体大小：" + editorFontSize + "px");
+}
+function toggleWordWrap() {
+  editorWordWrap = !editorWordWrap;
+  put("editorWordWrap", editorWordWrap);
+  if (w?.file?.m && !w.file.problem) {
+    ed.updateOptions({
+      wordWrap: editorWordWrap || w.file.wrapSearch || w.file.m.getLanguageId() === "markdown" ? "on" : "off",
+    });
+  }
+  notify(editorWordWrap ? "已开启自动换行 (Alt+Z)" : "已关闭自动换行 (Alt+Z)");
+}
+function gotoLineDialog() {
+  const f = w?.file;
+  if (!f?.m || f.problem) return;
+  const maxLine = f.m.getLineCount();
+  const cur = ed.getPosition()?.lineNumber || 1;
+  form(
+    "跳转到行",
+    "<p>" + esc(f.path || f.title) + " · 共 " + maxLine + " 行（支持 <code>行号</code> 或 <code>行号:列号</code>）</p>" +
+      field("pos", "行号 / 位置", "例如 42 或 42:10", String(cur)),
+    "跳转",
+    (d) => {
+      const m = /^\s*(\d+)(?:\s*[:：,，]\s*(\d+))?\s*$/.exec(String(d.pos || ""));
+      if (!m) {
+        notify("请输入有效行号，例如 42 或 42:10");
+        return false;
+      }
+      const lineNumber = Math.min(maxLine, Math.max(1, Number(m[1])));
+      const column = Math.max(1, Number(m[2] || 1));
+      rememberFile();
+      const pos = f.m.validatePosition({ lineNumber, column });
+      ed.setPosition(pos);
+      ed.revealPositionInCenter(pos);
+      footer();
+      dialog.addEventListener("close", () => queueMicrotask(() => ed.focus()), { once: true });
+    },
+  );
+  const inp = dialog.querySelector('input[name="pos"]');
+  inp?.select();
+}
+async function stepBuildIssue(delta) {
+  const listTasks = projectTasks();
+  const t = (active?.issues?.length ? active : listTasks.find((x) => x.issues?.length)) || null;
+  if (!t?.issues?.length) return notify("当前工程编译输出暂无可跳转的报错或警告");
+  const errOnly = logs.build.issuesFilter();
+  const errs = t.issues.filter((x) => x.error);
+  const pool = errOnly && errs.length ? errs : t.issues;
+  const next =
+    t.issueCursor == null
+      ? delta > 0
+        ? 0
+        : pool.length - 1
+      : (t.issueCursor + delta + pool.length) % pool.length;
+  t.issueCursor = next;
+  const item = pool[next];
+  await jump(item.line, t);
+  notify("编译诊断 " + (next + 1) + " / " + pool.length + " · " + item.path + ":" + item.row);
 }
 function closeTab(i, discard = false) {
   const owner = w,
@@ -3610,7 +3695,8 @@ function bar() {
       btn("session",shellLabel(s),"Terminal",s===shell?"on":"",shellTitle(s),i) +
       '<button type="button" tabindex="-1" data-action="endShell" data-value="' + s.id +
       '" title="' + title + '" aria-label="' + title + '">' + ICONS.X + '</button></div>';
-  }).join("") + btn("newShell",shell?"":"新建终端","Plus","","新终端"));
+  }).join("") + btn("newShell",shell?"":"新建终端","Plus","","新终端") +
+    (shell ? fill + btn("clearShell", "", "Eraser", "", "清空当前终端显示") : ""));
   revealSession();
 }
 async function endShell(s) {
@@ -3674,10 +3760,11 @@ function disposeShell(s) {
 async function newShell(cwd = "") {
   if (!w) return projects();
   const fonts = $("terms").ownerDocument.fonts;
-  const readyFont = fonts.check("15px " + terminalFont);
+  const termSize = Math.max(11, editorFontSize - 1);
+  const readyFont = fonts.check(termSize + "px " + terminalFont);
   const x = w,
     term = new Terminal({
-      fontSize: 15,
+      fontSize: termSize,
       fontFamily: readyFont ? terminalFont : monoFont,
       scrollback: 10000,
       minimumContrastRatio: 4.5,
@@ -3723,8 +3810,8 @@ async function newShell(cwd = "") {
   const report = (e) => { if (live()) notify(e, true); };
   let ready;
   let writes = new Promise((resolve) => { ready = resolve; });
-  term.onData((text) => {
-    if (!live()) return;
+  const sendShellText = (text) => {
+    if (!live() || !text) return;
     const epoch = s.inputEpoch;
     writes = writes.then(() => {
       if (live() && epoch === s.inputEpoch) return io(id, "write", { text });
@@ -3734,7 +3821,55 @@ async function newShell(cwd = "") {
       s.inputEpoch++;
       notify("终端 " + s.no + " 输入失败，已取消待发输入，请核对命令行。" + (e?.message || e), true);
     });
+  };
+  const pasteToShell = async () => {
+    if (!live()) return;
+    try {
+      const text = await navigator.clipboard?.readText?.();
+      if (!text || !live()) return;
+      const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((l) => l.length > 0);
+      if (lines.length > 1 && !dialog.open) {
+        const preview = lines.slice(0, 4).join("\n") + (lines.length > 4 ? "\n…" : "");
+        return form(
+          "粘贴多行文本到终端？",
+          "<p>即将向终端 " + s.no + "（" + esc(s.host) + "）连续发送 " + lines.length + " 行内容：</p><pre>" +
+            esc(preview) + "</pre>",
+          "确认发送",
+          () => {
+            sendShellText(text);
+            dialog.addEventListener("close", () => queueMicrotask(() => term.focus()), { once: true });
+          },
+        );
+      }
+      sendShellText(text);
+    } catch {
+      notify("无法读取剪贴板，请使用快捷键粘贴");
+    }
+  };
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== "keydown") return true;
+    const key = e.key.toLowerCase();
+    if (((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) && term.hasSelection()) {
+      navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
+      return false;
+    }
+    if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && e.key === "Insert")) {
+      pasteToShell();
+      return false;
+    }
+    return true;
   });
+  el.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (term.hasSelection()) {
+      navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
+      term.clearSelection();
+      notify("已复制选中文本");
+    } else {
+      pasteToShell();
+    }
+  });
+  term.onData(sendShellText);
   let emptyStartup = true;
   ch.onmessage = (data) => {
     if (s.removed || s.closed) return;
@@ -4005,6 +4140,12 @@ function attachSerialChannel(s, ch) {
       return;
     }
     const raw = bytes(data);
+    s.rxBytes = (s.rxBytes || 0) + raw.byteLength;
+    const now = Date.now();
+    if (serial === s && now - (s.rxStamp || 0) >= 500) {
+      s.rxStamp = now;
+      logs.serial.status(s);
+    }
     const decoded = s.dec.decode(raw, { stream: true });
     if (s.formatter.timestamps || s.formatter.matcher) {
       const formatted = s.formatter.transform(decoded);
@@ -4092,9 +4233,10 @@ async function pasteSerial(s) {
 function mountSerialTerm(s) {
   const host = logs.serial.termHost;
   const fonts = host.ownerDocument.fonts;
-  const readyFont = fonts.check("15px " + terminalFont);
+  const termSize = Math.max(11, editorFontSize - 1);
+  const readyFont = fonts.check(termSize + "px " + terminalFont);
   const term = new Terminal({
-    fontSize: 15,
+    fontSize: termSize,
     fontFamily: readyFont ? terminalFont : monoFont,
     scrollback: 10000,
     minimumContrastRatio: 4.5,
@@ -4104,12 +4246,30 @@ function mountSerialTerm(s) {
   });
   const fit = new FitAddon();
   const el = document.createElement("div");
+  const bottomBtn = document.createElement("button");
+  bottomBtn.type = "button";
+  bottomBtn.className = "serialBottomBtn";
+  bottomBtn.textContent = "↓ 回到底部";
+  bottomBtn.hidden = true;
+  bottomBtn.onclick = () => {
+    term.scrollToBottom();
+    bottomBtn.hidden = true;
+    term.focus();
+  };
   s.term = term;
   s.fit = fit;
   s.el = el;
-  host.replaceChildren(el);
+  host.replaceChildren(el, bottomBtn);
   term.loadAddon(fit);
   term.open(el);
+  const syncBottomBtn = () => {
+    const buf = term.buffer?.active;
+    if (!buf) return;
+    const away = buf.baseY - buf.viewportY > 2;
+    if (bottomBtn.hidden === away) bottomBtn.hidden = !away;
+  };
+  term.onScroll(syncBottomBtn);
+  term.onRender(syncBottomBtn);
   if (!readyFont)
     fonts
       .load("15px " + terminalFont)
@@ -4950,6 +5110,9 @@ async function action(a, v = "", trigger = null) {
   }
   if (a === "serialClear" && serial) {
     serial.term?.clear();
+    serial.rxBytes = 0;
+    serial.rxStamp = 0;
+    logs.serial.status(serial);
     if (!logs.serial.isFiltering()) serial.term?.focus();
     return;
   }
@@ -5103,6 +5266,17 @@ async function action(a, v = "", trigger = null) {
   if (a === "save") return save();
   if (a === "reload") return openFile(w.file.path, { force: true });
   if (a === "gitSource" && w.file?.source) return gitSource(w.file);
+  if (a === "clearShell" && shell) {
+    shell.term?.clear();
+    shell.term?.focus();
+    return;
+  }
+  if (a === "gotoLine") return gotoLineDialog();
+  if (a === "wordWrap") return toggleWordWrap();
+  if (a === "fontUp") return adjustFontSize(1);
+  if (a === "fontDown") return adjustFontSize(-1);
+  if (a === "fontReset") return adjustFontSize(0);
+  if (a === "closeActiveTab" && w?.file) return closeTab(w.tabs.indexOf(w.file));
   if (a === "outline" && w.file?.m)
     return openOutline(w, w.file, $("crumb").querySelector('[data-action="outline"]'));
   if (a === "outlineJump" && w.file?.m) {
@@ -5330,6 +5504,13 @@ function dispatchKey(e) {
       if (!e.repeat) stepResult(e.shiftKey ? -1 : 1).catch(notify);
       return;
     }
+    if (e.key === "F8" && !e.altKey && !e.ctrlKey && !e.metaKey && e.keyCode !== 229 &&
+        !inputTarget.closest("#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) stepBuildIssue(e.shiftKey ? -1 : 1).catch(notify);
+      return;
+    }
     if (e.key === "Enter" && e.target.id === "line") {
       if (e.keyCode === 229) return;
       e.preventDefault();
@@ -5341,7 +5522,18 @@ function dispatchKey(e) {
     let a = "";
     if (e.ctrlKey && !e.altKey) {
       if (!e.shiftKey) {
-        a = { s: "save", b: "toggle", o: "projects", p: "search" }[key];
+        a = {
+          s: "save",
+          b: "toggle",
+          o: "projects",
+          p: "search",
+          g: "gotoLine",
+          w: w?.file && !inputTarget.closest("input, select, textarea:not(.inputarea)") ? "closeActiveTab" : "",
+          "=": "fontUp",
+          "+": "fontUp",
+          "-": "fontDown",
+          "0": "fontReset",
+        }[key];
       } else if (w && !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
         if (key === "f") a = "resumeSearch";
         if (key === "e" && w.file?.path) a = "reveal";
@@ -5350,6 +5542,7 @@ function dispatchKey(e) {
     } else if (e.altKey && !e.shiftKey && !e.ctrlKey) {
       if (e.key === "ArrowLeft") a = "back";
       if (e.key === "ArrowRight") a = "forward";
+      if (key === "z" && !inputTarget.closest("input, select, textarea:not(.inputarea)")) a = "wordWrap";
     }
     if (a) {
       e.preventDefault();
@@ -5475,6 +5668,7 @@ const logs = Object.fromEntries(["build", "serial"].map(kind => [kind, createLog
   highlights: kind === "serial" ? () => serialHighlightMatcher : undefined,
   timestamps: kind === "serial" ? () => serialTimestampOn : undefined,
   autoReconnect: kind === "serial" ? () => serialAutoReconnectOn : undefined,
+  formatBytes: fileSize,
   asideDefault: kind === "serial" ? read("serialAside", true) !== false : true,
 })]));
 logs.serial.setPorts([], read("serialPort", ""), read("serialBaud", "115200"));

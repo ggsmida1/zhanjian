@@ -43,14 +43,28 @@ export function directQuery(input, root, scope = "") {
 }
 
 export function diagnostic(line) {
-  // GCC, Clang and MSVC. Strip common Ninja progress prefixes.
-  const body = line.trimStart().replace(/^\[\s*\d+\/\d+\]\s*/, "");
-  const match = /^((?:[A-Za-z]:)?[^:\r\n]+\.[\w+]+)(?::(\d+)(?::(\d+))?|\((\d+)(?:,(\d+))?\))\s*:/.exec(body);
+  // GCC, Clang, MSVC, Soong (Android.bp) and Device Tree Compiler (DTC).
+  // Strip common Ninja progress prefixes.
+  let body = line.trimStart().replace(/^\[\s*\d+\/\d+\]\s*/, "");
+  let prefixLevel = null;
+  const lead = /^(?:(fatal\s+error|error)|(warning))\s*:\s*/i.exec(body);
+  if (lead) {
+    prefixLevel = !!lead[1];
+    body = body.slice(lead[0].length);
+  }
+  const match =
+    /^((?:[A-Za-z]:)?[^:\r\n]+\.[\w+]+)(?::(\d+)(?:[:.](\d+)(?:-\d+)?)?|\((\d+)(?:,(\d+))?\))(?:\s*:|(?=\s))/.exec(
+      body,
+    );
   if (!match) return null;
+  const matchedFull = match[0];
+  if (prefixLevel === null && !matchedFull.endsWith(":")) return null;
   const [, path, row, col, winRow, winCol] = match;
-  const message = body.slice(match[0].length).trimStart();
+  const message = body.slice(matchedFull.length).trimStart();
   return {
-    path, line: Number(row || winRow), column: Number(col || winCol || 1),
-    error: /^(?:fatal\s+)?error\b|^(?:致命)?错误/i.test(message)
+    path,
+    line: Number(row || winRow),
+    column: Number(col || winCol || 1),
+    error: prefixLevel !== null ? prefixLevel : /^(?:fatal\s+)?error\b|^(?:致命)?错误/i.test(message),
   };
 }

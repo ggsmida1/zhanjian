@@ -6,7 +6,7 @@ import { highlightHtml } from "./serial-format.mjs";
 // never over a global "current" panel that another click could change.
 export function createLogView(
   kind,
-  { root, btn, esc, icons, project, address, jump, notify, invalidate, commands, highlights, timestamps, autoReconnect, asideDefault = true },
+  { root, btn, esc, icons, project, address, jump, notify, invalidate, commands, highlights, timestamps, autoReconnect, formatBytes, asideDefault = true },
 ) {
   const serial = kind === "serial";
   const content = document.createElement("div");
@@ -125,8 +125,31 @@ export function createLogView(
     filterTrimSeq = -1,
     follow = true,
     frame = null,
+    elapsedTimer = 0,
     tasks = [],
     shown = false;
+  function formatDuration(ms) {
+    const sec = Math.max(0, Math.round(ms / 1000));
+    if (sec < 60) return sec + "s";
+    const m = Math.floor(sec / 60),
+      s = sec % 60;
+    const p2 = (v) => (v < 10 ? "0" + v : String(v));
+    if (m < 60) return p2(m) + ":" + p2(s);
+    return Math.floor(m / 60) + "h " + p2(m % 60) + "m " + p2(s) + "s";
+  }
+  function syncElapsedTimer() {
+    if (serial) return;
+    const need = shown && tasks.some((t) => !t.stored && !t.finished && !t.error && t.started);
+    if (need && !elapsedTimer) {
+      elapsedTimer = setInterval(() => {
+        if (!shown) return syncElapsedTimer();
+        update();
+      }, 1000);
+    } else if (!need && elapsedTimer) {
+      clearInterval(elapsedTimer);
+      elapsedTimer = 0;
+    }
+  }
   const remembered = new WeakMap();
   const filtering = () => !!(serial && input.value);
   function label(el, title) {
@@ -244,8 +267,12 @@ export function createLogView(
       const row = items.children[i];
       row.classList.toggle("on", t === target);
       row.classList.toggle("failed", t.state === "失败");
-      const duration = t.ended && t.started ? " · " + Math.max(1, Math.round((t.ended - t.started) / 1000)) + " 秒" : "";
-      const suffix = t.state + duration + " · " + t.time;
+      const elapsed = t.ended && t.started
+        ? " · " + formatDuration(Math.max(1000, t.ended - t.started))
+        : !t.stored && !t.finished && !t.error && t.started
+          ? " · " + formatDuration(Date.now() - t.started)
+          : "";
+      const suffix = t.state + elapsed + " · " + t.time;
       if (row.dataset.state !== suffix) {
         const text = row.querySelector("span");
         text.innerHTML = esc(t.label || project(t)) + "<small>" + esc(suffix) + "</small>";
@@ -258,6 +285,19 @@ export function createLogView(
     const t = target;
     const isFiltering = filtering();
     list();
+    syncElapsedTimer();
+    const buildElapsed =
+      t && !serial && t.started
+        ? t.ended
+          ? " · 耗时 " + formatDuration(Math.max(1000, t.ended - t.started))
+          : !t.stored && !t.finished && !t.error
+            ? " · 已运行 " + formatDuration(Date.now() - t.started)
+            : ""
+        : "";
+    const rxText =
+      t && serial && t.rxBytes > 0
+        ? "　RX " + (formatBytes ? formatBytes(t.rxBytes) : t.rxBytes + " B")
+        : "";
     state.textContent = !t
       ? serial
         ? ""
@@ -279,11 +319,13 @@ export function createLogView(
                   : t.locked
                     ? "　只读"
                     : "") +
-          (t.recordPath ? (t.closed ? "　● 录制待恢复" : "　● 录制中") : "")
+          (t.recordPath ? (t.closed ? "　● 录制待恢复" : "　● 录制中") : "") +
+          rxText
         : (t.label || project(t)) +
           " · " +
           t.state +
           (t.code != null && !t.stopped ? " (" + t.code + ")" : "") +
+          buildElapsed +
           " · " +
           t.time;
     state.title = t && !serial ? t.error || address(t) + " · " + t.time : state.textContent;
@@ -557,7 +599,10 @@ export function createLogView(
       else delete output.dataset.restore;
       if (serial) renderCommands();
     }
-    if (!visible) return;
+    if (!visible) {
+      syncElapsedTimer();
+      return;
+    }
     const isFiltering = filtering();
     if (serial) {
       termHost.hidden = !t || isFiltering;
@@ -708,6 +753,7 @@ export function createLogView(
       issuesErrorsOnly = !issuesErrorsOnly;
       update();
     },
+    issuesFilter: () => issuesErrorsOnly,
     redraw() {
       if (shown && target && (!serial || filtering())) draw(true);
       if (shown && target) update();
