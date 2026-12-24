@@ -8,9 +8,10 @@
 
 - **启动**　双击根目录的「打开工作台」或任务栏上的同名固定项。两者都启动 `dist\v0.3.1-dock\Workbench.exe`。
 - **切换工程**　点顶部工程名，浏览当前工程的上一级目录。点文件夹行的任意位置进入该目录，点 `..` 返回上一级。也可以粘贴路径，按回车浏览。点“确定”打开路径框中的目录。
-- **编译**　打开远程工程，点“编译”选择配置和目标。工作台读取登记表，从对应配置目录启动 `./build.sh`。可先点“试运行”核对步骤。[查看使用说明](docs/guide.md#用远程脚本编译)
-- **传输**　可在工作台和 Windows 资源管理器之间拖动文件，或点“传输”打开双栏批量上传、下载。断线后重试可续传。[查看传输说明](docs/guide.md#在本机和远程之间传输文件)
-- **分屏**　单击“源码”“Git”“终端”“编译”“传输”“串口”切换场景。把“串口”或“终端”拖到源码区右边缘即可分屏，拖到中间合并为标签。详见[分屏操作](docs/guide.md#把串口和终端放到源码右侧)。
+- **编译**　打开远程工程，点“编译”选择配置和目标。工作台读取登记表，从对应配置目录启动 `./build.sh`。可先点“试运行”核对步骤；运行中可通过工具栏或配置区的「停止」按钮安全中止后台构建进程树。[查看使用说明](docs/guide.md#用远程脚本编译)
+- **传输**　可在工作台和 Windows 资源管理器之间拖动文件，或点“传输”打开双栏批量上传、下载。断线后重试可续传；传输完成自动展示端到端已验证的 SHA-256 摘要并支持一键复制。[查看传输说明](docs/guide.md#在本机和远程之间传输文件)
+- **阅读与诊断**　路径栏右侧提供「源码符号大纲」（`Ctrl+Shift+O`，支持 C/C++、DTS、Python、Rust 等）、「文件提交历史」和「Git Blame 逐行归责」；顶部提供「资源与会话状态诊断」弹窗，可查看工程/模型/Git 缓存并一键释放闲置缓存。
+- **串口与分屏**　串口支持实时终端、快捷指令、临时记事、接收时间戳开关与自定义关键词高亮规则（含 BSP 预设）。单击“源码”“Git”“终端”“编译”“传输”“串口”切换场景，把“串口”或“终端”拖到源码区右边缘即可分屏，拖到中间合并为标签。详见[分屏操作](docs/guide.md#把串口和终端放到源码右侧)。
 - **解压试用包**　直接打开包内的 `Workbench.exe`。试用版未签名。Windows 需要 WebView2 Runtime，PATH 中需要 Python 3.9+ 和 Git。远程开发另需系统 OpenSSH，Linux 端需 Python 3、Git 和 Bash。只读状态查询需要 Git 2.15 或更高版本。
 - **从源码启动**　仅克隆仓库时，按下方[开发与验证](#开发与验证)构建。
 
@@ -49,7 +50,7 @@ npm run build
 npm run ui
 python -m unittest discover tests -v
 cargo test --locked --features custom-protocol -- --test-threads=1
-node --test tests/ui.cjs tests/layout.mjs tests/diagnostic.mjs tests/log.mjs tests/git-cache.mjs
+node --test tests/ui.cjs tests/layout.mjs tests/diagnostic.mjs tests/log.mjs tests/git-cache.mjs tests/git-gutter.mjs tests/outline.mjs tests/serial-format.mjs
 ```
 
 文件树和标签使用 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) 的图标。构建时内嵌 SVG，常见 BSP 文件名与目录映射见 [file-icons.mjs](web/file-icons.mjs)。发布时将 `ui/Material-Icon-Theme-LICENSE.txt` 与字体许可一同放入程序目录。
