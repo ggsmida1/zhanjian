@@ -9149,3 +9149,18 @@ test("serial timestamp toggle and custom keyword highlight rules format incoming
   assert.equal(await p.innerText("#serialPane .logOutput mark.hl-red"), "avc: denied");
   assert.equal(await p.innerText("#serialPane .logOutput mark.hl-amber"), "timeout");
 });
+
+test("diagnostics panel reports active workspaces, models, caches and reclaims idle workspaces", async t => {
+  const {p, open, click} = await app(t);
+  await open("/boardA");
+  await click("file", "a.c");
+  await open("/boardB");
+  await click("file", "a.c");
+  await p.locator('#top [data-action="diagnostics"]').click();
+  await p.locator("dialog .diagGrid").waitFor({ state: "visible" });
+  const before = await p.innerText("dialog");
+  assert.match(before, /2 工程/);
+  assert.match(before, /Git 共享缓存/);
+  await p.locator('dialog [type=submit]').click();
+  assert.match(await p.innerText("#toast"), /已清理：释放 1 个闲置工程/);
+});
