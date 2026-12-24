@@ -1236,6 +1236,27 @@ mod tests {
     }
 
     #[test]
+    fn valid_host_rejects_flags_and_whitespace_and_open_rejects_duplicate_id() {
+        assert!(valid("").is_ok());
+        assert!(valid("dev@lab-01.local").is_ok());
+        for bad in ["-oProxyCommand=calc", "host name", "a;b", "a/b"] {
+            assert!(valid(bad).is_err(), "{bad}");
+        }
+        let store = Store::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (session, _reader) = serial_session(std::io::empty(), std::io::sink(), stop);
+        store.lock().unwrap().insert("dup".into(), session);
+        let ch = Channel::new(|_| Ok(()));
+        let err = open(
+            json!({"id":"dup", "port":"COM99", "baud":115200}),
+            ch,
+            store.clone(),
+        )
+        .unwrap_err();
+        assert!(err.contains("重复"), "{err}");
+    }
+
+    #[test]
     fn shell_exit_unregisters_session_and_signals_eof() {
         let output = shell_output(
             json!({"id":"test", "root":std::env::temp_dir()}),
