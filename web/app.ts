@@ -94,8 +94,48 @@ const
   uid = () => crypto.randomUUID(),
   read = (k, def) => JSON.parse(localStorage.getItem(k) || "null") ?? def,
   put = (k, v) => localStorage.setItem(k, JSON.stringify(v)),
-  api = (w, op, path = "", more = {}) =>
-    invoke("api", { q: { host: w.host, root: w.root, op, path, ...(op === "read" ? {view: "editor"} : {}), ...more } }),
+  perfBuckets = { ls: [], read: [], search: [], git: [] },
+  perfOps = {
+    ls: "ls",
+    read: "read",
+    search: "search",
+    repos: "git",
+    status: "git",
+    diff: "git",
+    history: "git",
+    show: "git",
+    branches: "git",
+    blame: "git",
+    switch: "git",
+    stageFiles: "git",
+    unstageFiles: "git",
+    commitStaged: "git",
+  },
+  recordPerf = (op, ms) => {
+    const key = perfOps[op];
+    if (!key) return;
+    const list = perfBuckets[key];
+    list.push(Math.max(0, Math.round(ms)));
+    if (list.length > 20) list.shift();
+  },
+  summarizePerf = (key) => {
+    const list = perfBuckets[key];
+    if (!list.length) return "暂无样本";
+    const last = list[list.length - 1];
+    const sorted = [...list].sort((a, b) => a - b);
+    const p50 = sorted[Math.floor((sorted.length - 1) / 2)];
+    const max = sorted[sorted.length - 1];
+    return "最近 " + last + " ms · 中位 " + p50 + " ms · 峰值 " + max + " ms（" + list.length + " 次）";
+  },
+  api = (w, op, path = "", more = {}) => {
+    const t0 = performance.now();
+    const p = invoke("api", { q: { host: w.host, root: w.root, op, path, ...(op === "read" ? {view: "editor"} : {}), ...more } });
+    if (perfOps[op]) {
+      const done = () => recordPerf(op, performance.now() - t0);
+      p.then(done, done);
+    }
+    return p;
+  },
   io = (id, op, opts = {}) => invoke("io", { q: { id, op, ...opts } }),
   bytes = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
 let toastTimer, resultToast, formHandler;
@@ -897,8 +937,11 @@ function openDiagnostics() {
     fileSize(stats.branches.bytes) + "（" + stats.branches.size + " 项） · 工作区差异 " +
     fileSize(stats.work.bytes) + " · 暂存差异 " + fileSize(stats.staged.bytes) + "</li>" +
     "<li>终端会话：活动 " + liveShells + " / 总计 " + sessions.length + " · 宿主连接：<span id=\"diagNative\">查询中…</span></li>" +
-    "<li>串口：" + (serial ? esc(serial.port + " (" + serial.baud + ") · 缓存 " + serial.lines.length + " 行" + (serial.closed ? " · 已断开" : "")) : "未连接") + "</li>" +
+    "<li>串口：" + (serial ? esc(serial.port + " (" + serial.baud + ") · 缓存 " + serial.lines.length + " 行" + (serial.closed ? " · 已断开" : "") + (serial.recordPath ? " · 录制中" : "")) : "未连接") + "</li>" +
     "<li>后台编译：运行中 " + runningBuilds + " / 记录 " + tasks.length + " · 文件传输待完成：" + pendingTransfers + " 项</li>" +
+    "<li>操作耗时 · 目录：" + esc(summarizePerf("ls")) + "</li>" +
+    "<li>操作耗时 · 读文件：" + esc(summarizePerf("read")) + " · 搜索：" + esc(summarizePerf("search")) + "</li>" +
+    "<li>操作耗时 · Git：" + esc(summarizePerf("git")) + "</li>" +
     "</ul>";
   form("工作台资源与会话诊断", body, "释放闲置工程与缓存", () => {
     const { droppedWorkspaces, freedModels, freedCache } = reclaimIdleMemory();
