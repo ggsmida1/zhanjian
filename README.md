@@ -15,7 +15,7 @@
 - **解压试用包**　直接打开包内的 `Workbench.exe`。试用版未签名。Windows 需要 WebView2 Runtime，PATH 中需要 Python 3.9+ 和 Git。远程开发另需系统 OpenSSH，Linux 端需 Python 3、Git 和 Bash。只读状态查询需要 Git 2.15 或更高版本。
 - **从源码启动**　仅克隆仓库时，按下方[开发与验证](#开发与验证)构建。
 
-按 `Ctrl+O` 打开本地或 SSH 工程。用 `Ctrl+P` 搜文件名或内容，已知路径时粘贴 `src/main.c:42:5` 并按 `Alt+Enter`。用 `Ctrl+S` 保存，`Ctrl+Shift+F` 找回上次搜索。
+按 `Ctrl+O` 打开本地或 SSH 工程。用 `Ctrl+P` 搜文件名或内容，已知路径时粘贴 `src/main.c:42:5` 并按 `Alt+Enter`。用 `Ctrl+S` 保存，`Ctrl+G` 跳转行号，`Alt+Z` 切换自动换行，`Ctrl+=`/`-`/`0` 缩放字号，`Ctrl+W` 关闭标签，`Ctrl+Shift+O` 查看源码符号大纲，`Ctrl+Shift+F` 找回上次搜索，`F8`/`Shift+F8` 步进编译报错。
 
 **本机体验更新**　右上角可切换高对比度黑色与清冽雾灰。重启会恢复上次工程、侧栏、源码标签顺序和光标位置。优先重读当前文件，选择其他标签时再读取相应文件。SSH 连接失败时可在启动页直接重试。
 
