@@ -4,7 +4,7 @@ import path from "node:path";
 import * as icons from "lucide";
 fs.mkdirSync("ui", { recursive: true });
 const dict = {};
-for (const name of "ArrowLeftRight Upload ArrowUp Layers TriangleAlert ChevronRight ChevronDown ChevronUp Folder FolderOpen FileCode2 GitBranch GitGraph Terminal Usb Hammer Search RefreshCw PanelRight PanelLeft Sun Moon X Plus Minus FileDiff FolderGit2 CircleCheck Maximize2 Minimize2 History ArrowLeft ArrowRight Play Clock Save ArrowUpRight SquareTerminal Server Laptop CircleAlert Check Pause Send Unplug Download ListFilter Eye Pin LocateFixed RotateCcw Copy PanelsTopLeft PanelBottom ExternalLink Cable Palette Lock Unlock Eraser ScrollText Plug CornerDownLeft Trash2".split(
+for (const name of "ArrowLeftRight Upload ArrowUp Layers TriangleAlert ChevronRight ChevronDown ChevronUp Folder FolderOpen FileCode2 GitBranch GitGraph Terminal Usb Hammer Search RefreshCw PanelRight PanelLeft Sun Moon X Plus Minus FileDiff FolderGit2 CircleCheck Maximize2 Minimize2 History ArrowLeft ArrowRight Play Clock Save ArrowUpRight SquareTerminal Server Laptop CircleAlert Check Pause Send Unplug Download ListFilter Eye Pin LocateFixed RotateCcw Copy PanelsTopLeft PanelBottom ExternalLink Cable Palette Lock Unlock Eraser ScrollText Plug CornerDownLeft Trash2 Square".split(
   " ",
 )) {
   dict[name] =

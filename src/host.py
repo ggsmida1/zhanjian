@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess as sp
 import sys
@@ -1516,7 +1517,7 @@ def build_source(root, q):
 
 
 RUN = r"""
-import os,sys,subprocess,time,json,threading
+import os,sys,subprocess,time,json,threading,signal
 from pathlib import Path
 folder=Path(sys.argv[1])
 def record(name,data):
@@ -1538,12 +1539,86 @@ with open(folder/'output','ab',buffering=0) as log:
         cmd=sys.stdin.buffer.read().decode()
         args=['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',
               '[Console]::OutputEncoding=[Text.Encoding]::UTF8; '+cmd+'\nif (!$?) {if ($LASTEXITCODE) {exit $LASTEXITCODE}; exit 1}'] if os.name=='nt' else ['bash','-lc',cmd]
-        code=subprocess.call(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        proc=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
+                              start_new_session=os.name!='nt',
+                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        record('pid',{'runner':os.getpid(),'child':proc.pid,'pgid':proc.pid if os.name!='nt' else None})
+        if (folder/'stopped').exists():
+            try:
+                if os.name=='nt':
+                    subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                else:
+                    os.killpg(proc.pid,signal.SIGTERM)
+            except OSError:
+                pass
+        code=proc.wait()
+        if (folder/'stopped').exists():
+            log.write('\n[Workbench] 构建已手动停止\n'.encode('utf8'))
+            if code==0:
+                code=-15
     except Exception as e:
         log.write(str(e).encode())
         code=127
+    finally:
+        try:
+            (folder/'pid').unlink()
+        except OSError:
+            pass
 record('exit',code)
 """
+
+
+def wait_file(path, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(.05)
+    return path.exists()
+
+
+def read_pid_info(pid_file):
+    for _ in range(10):
+        try:
+            data = json.loads(pid_file.read_text(encoding='utf8'))
+            if isinstance(data, dict) and isinstance(data.get('child'), int) and data['child'] > 0:
+                return data
+            break
+        except (OSError, ValueError):
+            time.sleep(.05)
+    return None
+
+
+def kill_build_tree(info, done):
+    child_pid = info['child']
+    pgid = info.get('pgid')
+    if os.name == 'nt':
+        try:
+            sp.run(['taskkill', '/F', '/T', '/PID', str(child_pid)],
+                   stdout=sp.DEVNULL, stderr=sp.DEVNULL, creationflags=FLAGS, timeout=10)
+        except (OSError, sp.SubprocessError):
+            pass
+        wait_file(done, 3.0)
+        return
+    for sig, budget in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 1.5)):
+        try:
+            if isinstance(pgid, int) and pgid > 0:
+                os.killpg(pgid, sig)
+            else:
+                os.kill(child_pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                os.kill(child_pid, sig)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        if wait_file(done, budget):
+            return
 
 
 def task(q, root):
@@ -1561,13 +1636,40 @@ def task(q, root):
         proc.stdin.write(q['command'].encode())
         proc.stdin.close()
         return ident
+    if not folder.exists():
+        raise ValueError('找不到对应的构建任务')
     # Older builds did not store a project path.
     project = folder/'project'
     if project.exists() and Path(project.read_text(encoding='utf8')) != root:
         raise ValueError('构建日志不属于当前工程')
-    offset = int(q['offset'])
     done = folder/'exit'
     pulse = folder/'pulse'
+    if q['op'] == 'stop':
+        if done.exists():
+            return dict(stopped=False, alreadyFinished=True, code=int(done.read_text()))
+        if pulse.exists():
+            try:
+                last = float(pulse.read_text())
+            except ValueError:
+                last = 0.0
+            if abs(time.time() - last) > 30:
+                raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
+        pid_file = folder/'pid'
+        deadline = time.monotonic() + 2.0
+        while not pid_file.exists() and not done.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        if done.exists():
+            return dict(stopped=False, alreadyFinished=True, code=int(done.read_text()))
+        info = read_pid_info(pid_file) if pid_file.exists() else None
+        if info is None:
+            raise ValueError('无法获取构建进程信息，可能由旧版本启动或已退出')
+        flag = folder/'stopped.tmp'
+        flag.write_text(str(time.time()), encoding='utf8')
+        os.replace(flag, folder/'stopped')
+        kill_build_tree(info, done)
+        return dict(stopped=True, alreadyFinished=False,
+                    code=int(done.read_text()) if done.exists() else None)
+    offset = int(q['offset'])
     code = int(done.read_text()) if done.exists() else None
     active = False
     if code is None and pulse.exists():
@@ -1579,7 +1681,8 @@ def task(q, root):
         f.seek(offset)
         data = f.read(262144)
         return dict(chunk=base64.b64encode(data).decode(), offset=f.tell(),
-                    more=f.tell()<os.fstat(f.fileno()).st_size, code=code, active=active)
+                    more=f.tell()<os.fstat(f.fileno()).st_size, code=code,
+                    active=active, stopped=(folder/'stopped').exists())
 
 
 def dir_stamp(p):
@@ -1678,7 +1781,7 @@ def handle(q, cache=None, cancelled=None):
     root = Path(q['root']).expanduser()
     if op == 'search':
         return search(root, q, cancelled)
-    if op == 'poll' and root.is_absolute():
+    if op in ('poll', 'stop') and root.is_absolute():
         return task(q, root.resolve())
     if not root.is_absolute() or not root.is_dir():
         raise ValueError('请输入存在的工程绝对路径')
