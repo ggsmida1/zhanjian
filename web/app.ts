@@ -7,6 +7,7 @@ import { createDock, names as paneNames } from "./docking.mjs";
 import { registerWindow } from "monaco-editor/esm/vs/base/browser/dom.js";
 import { createGitPanel, matchAncestor, commitSources } from "./git.mjs";
 import { hunkHeader, newSideStart, sourceRanges } from "./git-gutter.mjs";
+import { extractOutline } from "./outline.mjs";
 import { diagnostic as diag, fileQuery, directQuery } from "./diagnostic.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 // The standalone editor API registers find icons without importing their font.
@@ -786,9 +787,12 @@ function renderCrumb(f) {
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
             f.source.files ? "打开光标所在文件的工作区源码，或按文件名选择" : "在工作区打开 · " + f.source.path) : "") +
           (f.path && !f.repo && !f.problem && !f.externalLink
-            ? btn("fileHistory", "", "History", "", "查看当前文件 Git 提交历史") +
+            ? btn("outline", "", "ListFilter", "", "源码符号大纲 (Ctrl+Shift+O)") +
+              btn("fileHistory", "", "History", "", "查看当前文件 Git 提交历史") +
               btn("fileBlame", "", "GitGraph", f.blameOn ? "on" : "", f.blameOn ? "关闭 Git Blame 归责视图" : "显示当前文件 Git Blame 逐行归责")
-            : "") +
+            : f.m && !f.problem && f.m.getLanguageId() !== "git-patch"
+              ? btn("outline", "", "ListFilter", "", "源码符号大纲 (Ctrl+Shift+O)")
+              : "") +
           (f.truncated ? '<span class="accent" title="' + esc(f.externalLink || f.path) + '">' +
             (f.externalLink ? "工程外链接 · " : "") + '仅预览前 256 KiB · 只读</span>' :
             f.externalLink ? '<span class="accent" title="' + esc(f.externalLink) + '">工程外链接 · 只读</span>' :
@@ -1856,6 +1860,52 @@ function patchTarget(model, cursor, block = null) {
   }
   return lastTarget;
 }
+function openOutline(x, f, button) {
+  if (!x || !f?.m || f.problem || f.m.getLanguageId() === "git-patch") return;
+  const pop = openGitPopup(x, x.git, button, "筛选函数 / 结构体 / DTS 节点…", f);
+  if (!pop) return;
+  const { input, list, hint } = pop;
+  const symbols = extractOutline(f.m.getValue(), f.path || f.title || "");
+  const cursorLine = ed.getPosition()?.lineNumber || 1;
+  hint.textContent = symbols.length
+    ? base(f.path || f.title || "") + " · 共 " + symbols.length + " 个符号（回车跳转）"
+    : "当前文件未识别到函数、结构体或节点";
+  function render() {
+    const term = input.value.trim().toLowerCase();
+    const visible = symbols.filter(
+      (s) => !term || s.name.toLowerCase().includes(term) || s.kind.toLowerCase().includes(term),
+    );
+    let activeIdx = -1;
+    for (let i = 0; i < visible.length; i++) {
+      if (visible[i].line <= cursorLine) activeIdx = i;
+    }
+    list.innerHTML =
+      visible
+        .map((s, i) =>
+          item(
+            "outlineJump",
+            s.name,
+            s.kind + (s.detail ? " · " + s.detail : "") + " · 第 " + s.line + " 行",
+            "FileCode2",
+            String(s.line),
+            i === activeIdx ? "chosen" : "",
+          ),
+        )
+        .join("") || cap(symbols.length ? "没有匹配的符号" : "暂无可跳转的大纲项");
+  }
+  input.oninput = render;
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+      const first = list.querySelector('[data-action="outlineJump"]');
+      if (first) {
+        e.preventDefault();
+        first.click();
+      }
+    }
+  });
+  render();
+}
+
 function pickCommitFile(f) {
   const pop = openGitPopup(w, w.git, $("crumb").querySelector('[data-action="gitSource"]'), "查找本次提交中的源码", f);
   if (!pop) return;
@@ -4646,6 +4696,21 @@ async function action(a, v = "", trigger = null) {
   if (a === "save") return save();
   if (a === "reload") return openFile(w.file.path, { force: true });
   if (a === "gitSource" && w.file?.source) return gitSource(w.file);
+  if (a === "outline" && w.file?.m)
+    return openOutline(w, w.file, $("crumb").querySelector('[data-action="outline"]'));
+  if (a === "outlineJump" && w.file?.m) {
+    closeGitPopup();
+    const targetLine = Number(v);
+    if (Number.isInteger(targetLine) && targetLine > 0) {
+      rememberFile();
+      const pos = w.file.m.validatePosition({ lineNumber: targetLine, column: 1 });
+      ed.setPosition(pos);
+      ed.revealPositionInCenter(pos);
+      ed.focus();
+      footer();
+    }
+    return;
+  }
   if (a === "fileHistory" && w.file?.path)
     return openFileHistory(w, w.file, $("crumb").querySelector('[data-action="fileHistory"]'));
   if (a === "fileBlame" && w.file?.path) return toggleFileBlame(w, w.file);
@@ -4873,6 +4938,7 @@ function dispatchKey(e) {
       } else if (w && !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
         if (key === "f") a = "resumeSearch";
         if (key === "e" && w.file?.path) a = "reveal";
+        if (key === "o" && w.file?.m && !w.file.problem && w.file.m.getLanguageId() !== "git-patch") a = "outline";
       }
     } else if (e.altKey && !e.shiftKey && !e.ctrlKey) {
       if (e.key === "ArrowLeft") a = "back";

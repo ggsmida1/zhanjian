@@ -9118,3 +9118,17 @@ test("transfer displays verified SHA-256 digest and copy button for single-file 
   await p.locator('.txJob [data-action="transferCopyHash"]').waitFor({ state: 'visible' });
   assert.match(await p.innerText(".txJob .txStat"), /SHA-256 a1b2c3d4e5f6 ✓/);
 });
+
+test("source outline lists C functions/structs and jumps to selected line", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = "struct cam_dev {\n  int id;\n};\n\nstatic int cam_probe(void) {\n  return 0;\n}\n";
+  });
+  await click("file", "a.c");
+  await p.locator('#crumb [data-action="outline"]').click();
+  await p.locator('#gitPopup [data-action="outlineJump"]').first().waitFor();
+  assert.match(await p.innerText("#gitPopup"), /cam_dev[\s\S]*cam_probe/);
+  await p.locator('#gitPopup [data-action="outlineJump"]').nth(1).click();
+  await p.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("行 5"));
+});
