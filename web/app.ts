@@ -3732,6 +3732,7 @@ async function endShell(s) {
     }
     return;
   }
+  tab?.remove();
   shell = null;
   if (!dock.visible("shell")) return;
   if (w && s.key === identity(w)) shell = projectShell();
@@ -3849,6 +3850,15 @@ async function newShell(cwd = "") {
   };
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
+    if (e.ctrlKey && !e.altKey && e.key === "Tab" && w?.tabs?.length > 1 &&
+        !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = w.tabs.indexOf(w.file);
+      const next = (idx + (e.shiftKey ? -1 : 1) + w.tabs.length) % w.tabs.length;
+      showFile(w.tabs[next]);
+      return;
+    }
     const key = e.key.toLowerCase();
     if (((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) && term.hasSelection()) {
       navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
@@ -3938,6 +3948,28 @@ async function refreshSerialPorts({ quiet = true } = {}) {
     serialPortsBusy = false;
   }
 }
+let serialEchoOn = read("serialEcho", false) === true;
+function renderSerialSendBar(s) {
+  html(
+    "send",
+    "<small>" +
+      esc(s.port) +
+      " · " +
+      esc(s.name) +
+      '</small><input class=grow id=line placeholder="输入整行串口文本"><select id=eol style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
+      '<label class="serialEcho" title="本地回显已发送指令（适合 U-Boot 或无远程回显的原始串口）"><input type="checkbox" id="serialEcho"' +
+      (serialEchoOn ? " checked" : "") +
+      ">回显</label>" +
+      btn("send", "发送", "Send"),
+  );
+}
+function echoSerialTx(s, text) {
+  if (!serialEchoOn || !s || !text) return;
+  const clean = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
+  if (!clean) return;
+  s.term?.writeln("\r\n\x1b[36m[TX] " + clean.replace(/\n/g, "\r\n[TX] ") + "\x1b[0m");
+  append(s, "[TX] " + clean + "\n");
+}
 async function connectSerialInline() {
   if (serial || serialConnecting) return;
   const { port, baud } = logs.serial.quickSelection();
@@ -3992,15 +4024,7 @@ async function connectSerialInline() {
   serial = s;
   logs.serial.resetConnection();
   mountSerialTerm(s);
-  html(
-    "send",
-    "<small>" +
-      esc(serial.port) +
-      " · " +
-      esc(serial.name) +
-      '</small><input class=grow id=line placeholder="输入整行串口文本"><select id=eol style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
-      btn("send", "发送", "Send"),
-  );
+  renderSerialSendBar(s);
   tool("serial");
   head();
 }
@@ -4282,6 +4306,15 @@ function mountSerialTerm(s) {
       .catch(console.warn);
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== "keydown") return true;
+    if (e.ctrlKey && !e.altKey && e.key === "Tab" && w?.tabs?.length > 1 &&
+        !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = w.tabs.indexOf(w.file);
+      const next = (idx + (e.shiftKey ? -1 : 1) + w.tabs.length) % w.tabs.length;
+      showFile(w.tabs[next]);
+      return;
+    }
     const key = e.key.toLowerCase();
     if (((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) && term.hasSelection()) {
       navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
@@ -4506,15 +4539,7 @@ async function ports() {
       logs.serial.resetConnection();
       mountSerialTerm(s);
       // Keep the draft, selection and line ending for this connection only.
-      html(
-        "send",
-        "<small>" +
-          esc(serial.port) +
-          " · " +
-          esc(serial.name) +
-          '</small><input class=grow id=line placeholder="输入整行串口文本"><select id=eol style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
-          btn("send", "发送", "Send"),
-      );
+      renderSerialSendBar(s);
       tool("serial");
       head();
     },
@@ -4527,6 +4552,12 @@ $("send").addEventListener("keydown", e => {
 });
 $("send").addEventListener("input", (event) => {
   if (event.target.id === "line") serialDraft++;
+});
+$("send").addEventListener("change", (event) => {
+  if (event.target.id === "serialEcho") {
+    serialEchoOn = !!event.target.checked;
+    put("serialEcho", serialEchoOn);
+  }
 });
 async function send() {
   if (serial?.closeFailed) throw Error("串口状态未确认，请重试断开");
@@ -4548,6 +4579,7 @@ async function send() {
     s.sending = true;
     try {
       await io(s.id, "write", { text: data });
+      echoSerialTx(s, value);
       if (serial === s && draft === serialDraft && input.value === value) input.value = "";
     } finally {
       s.sending = false;
@@ -5129,6 +5161,9 @@ async function action(a, v = "", trigger = null) {
     return;
   }
   if (a === "runSerial" && serial) {
+    if (!serial.locked && !serial.closed && !serial.closing && !serial.closeFailed && !serial.reconnecting) {
+      echoSerialTx(serial, v);
+    }
     writeSerialRaw(serial, v + "\r");
     if (!logs.serial.isFiltering()) serial.term?.focus();
     return;
@@ -5476,7 +5511,28 @@ function dispatchClick(e) {
   const b = e.target.closest("[data-action]");
   if (b) action(b.dataset.action, b.dataset.value, b).catch(notify);
 }
+function dispatchAuxClick(e) {
+  if (e.button !== 1 || (dialog.open && e.target.ownerDocument !== document)) return;
+  const tab = e.target.closest("#tabs .tab");
+  if (tab && w) {
+    const btnEl = tab.querySelector('[data-action="tab"]');
+    if (btnEl) {
+      e.preventDefault();
+      closeTab(Number(btnEl.dataset.value));
+    }
+    return;
+  }
+  const sess = e.target.closest("#bar .sessionTab");
+  if (sess && !switchingBranch) {
+    const btnEl = sess.querySelector('[data-action="session"]');
+    if (btnEl) {
+      e.preventDefault();
+      endShell(sessions[Number(btnEl.dataset.value)]).catch(notify);
+    }
+  }
+}
 document.addEventListener("click", dispatchClick);
+document.addEventListener("auxclick", dispatchAuxClick);
 document.addEventListener("keydown", dispatchKey, true);
 function dispatchKey(e) {
     if (projectMenu && e.key === "Escape") {
@@ -5519,6 +5575,15 @@ function dispatchKey(e) {
       return;
     }
     if (e.target.closest(".xterm") || e.metaKey || e.keyCode === 229) return;
+    if (e.ctrlKey && !e.altKey && e.key === "Tab" && w?.tabs?.length > 1 &&
+        !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = w.tabs.indexOf(w.file);
+      const next = (idx + (e.shiftKey ? -1 : 1) + w.tabs.length) % w.tabs.length;
+      showFile(w.tabs[next]);
+      return;
+    }
     const key = e.key.toLowerCase();
     let a = "";
     if (e.ctrlKey && !e.altKey) {
@@ -5737,12 +5802,14 @@ function attachWindow(win, id) {
   invoke("set_window_theme", { dark, ocean }).catch(() => {});
   doc.body.style.cssText = document.body.style.cssText;
   doc.addEventListener("click", dispatchClick);
+  doc.addEventListener("auxclick", dispatchAuxClick);
   doc.addEventListener("keydown", dispatchKey, true);
   const unlisten = id === "git" || id === "source" ? gitPanel.listen(win) : null;
   const reg = id === "source" ? registerWindow(Object.assign(win,{vscodeWindowId:++windowNumber})) : null;
   const restoreEditor = id === "source" ? floatEditor(doc) : null;
   return () => {
     doc.removeEventListener("click", dispatchClick);
+    doc.removeEventListener("auxclick", dispatchAuxClick);
     doc.removeEventListener("keydown", dispatchKey, true);
     unlisten?.();
     reg?.dispose();
