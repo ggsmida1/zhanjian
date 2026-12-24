@@ -82,3 +82,18 @@ test("extracts Python, Rust, JS/TS, Android.bp and Markdown symbols", () => {
     [["H1", "Title"], ["H2", "Section"]],
   );
 });
+
+test("handles C strings containing /* and multiple block comments on one line", () => {
+  const code = `
+static const char *glob = "/*";
+/* first */ /* second
+   continues here */
+int after_comments(void) {
+  return 0;
+}
+`;
+  assert.deepEqual(
+    extractOutline(code, "driver.c").map((x) => [x.kind, x.name]),
+    [["fn", "after_comments"]],
+  );
+});

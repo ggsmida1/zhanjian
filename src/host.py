@@ -129,7 +129,8 @@ def git(folder, *args, missing_ok=False, report_warnings=False, deadline=None, m
             text = p.stdout[:LIMIT].decode('utf8', 'replace')
             hint = 'git diff --cached' if '--cached' in args else 'git diff'
             if args[0] == 'show':
-                hint = f'git show {args[-2]} --'
+                rev = args[args.index('--') - 1] if '--' in args and args.index('--') > 1 else args[-1]
+                hint = f'git show {rev} --'
             label = '提交内容' if args[0] == 'show' else '差异内容'
             return (f'【{label}超过 4 MiB，预览已截断。可在仓库中运行 {hint} 查看完整内容。】\n'
                     + text + '\n【预览已截断】')
@@ -1646,19 +1647,28 @@ def task(q, root):
         raise ValueError('构建日志不属于当前工程')
     done = folder/'exit'
     pulse = folder/'pulse'
+    def read_pulse(default=None):
+        for attempt in range(3):
+            try:
+                return float(pulse.read_text())
+            except FileNotFoundError:
+                return default
+            except (OSError, ValueError):
+                if attempt < 2:
+                    time.sleep(.02)
+        return default
     if q['op'] == 'cleanBuild':
         if not done.exists():
             raise ValueError('只能清理已结束的构建日志')
-        shutil.rmtree(folder)
+        staging = folder.with_name(f'.removing-{uuid.uuid4().hex[:12]}')
+        os.replace(folder, staging)
+        shutil.rmtree(staging)
         return True
     if q['op'] == 'stop':
         if done.exists():
             return dict(stopped=False, alreadyFinished=True, code=int(done.read_text()))
         if pulse.exists():
-            try:
-                last = float(pulse.read_text())
-            except ValueError:
-                last = 0.0
+            last = read_pulse(0.0)
             if abs(time.time() - last) > 30:
                 raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
         pid_file = folder/'pid'
@@ -1670,7 +1680,7 @@ def task(q, root):
         info = read_pid_info(pid_file) if pid_file.exists() else None
         if info is None:
             raise ValueError('无法获取构建进程信息，可能由旧版本启动或已退出')
-        flag = folder/'stopped.tmp'
+        flag = folder/f'stopped.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp'
         flag.write_text(str(time.time()), encoding='utf8')
         os.replace(flag, folder/'stopped')
         kill_build_tree(info, done)
@@ -1680,8 +1690,9 @@ def task(q, root):
     code = int(done.read_text()) if done.exists() else None
     active = False
     if code is None and pulse.exists():
-        last = float(pulse.read_text())
-        active = 0 <= time.time() - last < 12
+        last = read_pulse(None)
+        if last is not None:
+            active = 0 <= time.time() - last < 12
     with open(folder/'output', 'rb') as f:
         if not 0 <= offset <= os.fstat(f.fileno()).st_size:
             raise ValueError('构建日志位置无效，请从头读取')
@@ -1811,13 +1822,18 @@ def blame_file(folder, name):
     meta = {}
     lines = []
     current = None
-    for row in raw.splitlines():
+    for row in raw.split('\n'):
         if row.startswith('\t'):
             if current is not None:
                 if current not in index:
                     info = meta.get(current, {})
                     ts = info.get('time')
-                    date = time.strftime('%Y-%m-%d', time.localtime(ts)) if isinstance(ts, int) else ''
+                    date = ''
+                    if isinstance(ts, int):
+                        try:
+                            date = time.strftime('%Y-%m-%d', time.localtime(ts))
+                        except (OSError, OverflowError, ValueError):
+                            date = ''
                     index[current] = len(commits)
                     commits.append([current, info.get('author', ''), date, info.get('summary', '')])
                 lines.append(index[current])

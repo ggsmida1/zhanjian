@@ -78,8 +78,8 @@ const
       .split(/[\\/]/)
       .pop() || p,
   join = (a, b) => (a && a !== "." ? a + "/" + b : b),
-  item = (a, t, d, i, v) =>
-    '<button class=row type=button data-action="' +
+  item = (a, t, d, i, v, css = "") =>
+    '<button class="' + (css ? "row " + css : "row") + '" type=button data-action="' +
     a +
     '" data-value="' +
     esc(v) +
@@ -427,7 +427,7 @@ function home() {
         w ? address(w) : target ? address(target) : "从本机目录开始，或通过 SSH 打开 Linux 上的源码树。",
       ) +
       "</p>" +
-      (target?.resume?.path ? cap(esc(target.resume.path)) : "") +
+      (target?.resume?.path ? cap(target.resume.path) : "") +
       (target && !recentOpen ? btn("retryWorkspace", "重新打开上次工程", "RefreshCw", "on") : "") +
       "<div id=hero>" +
       (w
@@ -890,6 +890,7 @@ function reclaimIdleMemory() {
       x.gitDrafts?.size
     ) continue;
     if (x.git) gitPanel.stop(x, x.git);
+    cancelExpansions(x);
     x.git = null;
     for (const f of x.tabs) f.m?.dispose();
     x.tabs.length = 0;
@@ -969,6 +970,7 @@ function releaseIdleProjects() {
     if (x === w || keep.has(x) || hasOpenFiles(x) || x.gitWrite || x.unconfirmedGit?.size || x.gitDrafts?.size) continue;
     // A preview-only project has no remaining route back to its models.
     if (x.git) gitPanel.stop(x, x.git);
+    cancelExpansions(x);
     x.git = null;
     for (const f of x.tabs) f.m?.dispose();
     workspaces.delete(key);
@@ -1817,11 +1819,13 @@ async function save() {
         if (active?.x === x && active.path === f.path) active.stale = true;
       }
       wrote = true;
+      f.blame = null;
       f.saved = next.version;
       f.dirty = f.m.getAlternativeVersionId() !== f.saved;
       if (x === w) {
         tabs();
         footer();
+        if (f.blameOn && x.file === f) loadFileBlame(x, f);
       }
     }
     notify((f.dirty ? "已保存上一版，仍有未保存修改 · " : "已保存 · ") + source, true);
@@ -1990,8 +1994,9 @@ function openOutline(x, f, button) {
     for (let i = 0; i < visible.length; i++) {
       if (visible[i].line <= cursorLine) activeIdx = i;
     }
+    const shown = visible.slice(0, 300);
     list.innerHTML =
-      visible
+      shown
         .map((s, i) =>
           item(
             "outlineJump",
@@ -2002,18 +2007,11 @@ function openOutline(x, f, button) {
             i === activeIdx ? "chosen" : "",
           ),
         )
-        .join("") || cap(symbols.length ? "没有匹配的符号" : "暂无可跳转的大纲项");
+        .join("") +
+      (visible.length > shown.length ? cap("仅显示前 " + shown.length + " 项（共 " + visible.length + " 项），请输入关键词筛选") : "") ||
+      cap(symbols.length ? "没有匹配的符号" : "暂无可跳转的大纲项");
   }
   input.oninput = render;
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
-      const first = list.querySelector('[data-action="outlineJump"]');
-      if (first) {
-        e.preventDefault();
-        first.click();
-      }
-    }
-  });
   render();
 }
 
@@ -2089,7 +2087,10 @@ async function openFileHistory(x, f, button) {
           const next = await api(x, "history", repoPath, { file: relFile, limit: 41, skip: rows.length, tip });
           if (!valid()) return;
           more = next.length > 40;
-          rows = rows.concat(next.slice(0, 40).map(s => s.split("\t")));
+          rows = rows.concat(next.slice(0, 40).map((s) => {
+            const cols = s.split("\t");
+            return [cols[0], cols[1], cols[2], cols.slice(3).join(" ")];
+          }));
           hint.textContent = relFile + " · 已加载 " + rows.length + " 条提交";
         } catch (err) {
           if (valid()) hint.textContent = "加载失败 · " + (err?.message || err);
@@ -2109,7 +2110,10 @@ async function openFileHistory(x, f, button) {
     const raw = await api(x, "history", repoPath, { file: relFile, limit: 41 });
     if (!valid()) return;
     more = raw.length > 40;
-    rows = raw.slice(0, 40).map(s => s.split("\t"));
+    rows = raw.slice(0, 40).map((s) => {
+      const cols = s.split("\t");
+      return [cols[0], cols[1], cols[2], cols.slice(3).join(" ")];
+    });
     tip = rows[0]?.[0] || "";
     hint.textContent = relFile + " · " + (rows.length ? "共 " + rows.length + (more ? "+" : "") + " 条提交" : "尚无提交记录");
     render();
@@ -2180,10 +2184,39 @@ function renderBlame(f) {
     btn("closeBlame", "", "X", "", "关闭 Blame");
 }
 
+async function loadFileBlame(x, f) {
+  const seq = (f.blameSeq = (f.blameSeq || 0) + 1);
+  f.blameLoading = true;
+  if (x === w && x.file === f) {
+    renderCrumb(f);
+    renderBlame(f);
+  }
+  try {
+    const { repoPath, relFile } = await resolveFileRepo(x, f.path);
+    const data = await api(x, "blame", repoPath, { file: relFile });
+    if (f.blameSeq !== seq || !f.blameOn) return;
+    f.blame = { ...data, repoPath, relFile, hash: f.hash };
+  } catch (err) {
+    if (f.blameSeq !== seq) return;
+    f.blameOn = false;
+    notify(err?.message || String(err));
+  } finally {
+    if (f.blameSeq === seq) {
+      f.blameLoading = false;
+      if (x === w && x.file === f) {
+        renderCrumb(f);
+        renderBlame(f);
+      }
+    }
+  }
+}
+
 async function toggleFileBlame(x, f) {
   if (!x || !f?.path || f.repo || f.problem || f.externalLink) return;
   if (f.blameOn) {
+    f.blameSeq = (f.blameSeq || 0) + 1;
     f.blameOn = false;
+    f.blameLoading = false;
     clearBlameDecorations(f);
     renderCrumb(f);
     renderBlame(f);
@@ -2191,29 +2224,12 @@ async function toggleFileBlame(x, f) {
   }
   f.blameOn = true;
   if (f.blame && f.blame.hash === f.hash) {
+    f.blameLoading = false;
     renderCrumb(f);
     renderBlame(f);
     return;
   }
-  f.blameLoading = true;
-  renderCrumb(f);
-  renderBlame(f);
-  try {
-    const { repoPath, relFile } = await resolveFileRepo(x, f.path);
-    const data = await api(x, "blame", repoPath, { file: relFile });
-    if (x !== w || x.file !== f || !f.blameOn) return;
-    f.blame = { ...data, repoPath, relFile, hash: f.hash };
-    f.blameLoading = false;
-    renderBlame(f);
-  } catch (err) {
-    f.blameLoading = false;
-    f.blameOn = false;
-    if (x === w && x.file === f) {
-      renderCrumb(f);
-      renderBlame(f);
-    }
-    notify(err?.message || String(err));
-  }
+  return loadFileBlame(x, f);
 }
 
 function uniqueSourceLine(model, expected) {
@@ -3335,15 +3351,18 @@ function build() {
 function cleanProjectBuilds() {
   if (!w) return;
   const x = w;
-  const finished = projectTasks().filter((t) => t.code != null);
+  const finished = projectTasks().filter((t) => (t.finished || (t.stored && t.code != null)) && !t.busy);
   if (!finished.length) return notify("当前工程没有可清理的已结束构建日志");
   form(
     "清理已结束构建日志",
     "<p>将删除本工程 " + finished.length + " 条已结束构建记录及其主机日志目录（运行中的任务不受影响）。</p>",
     "清理 " + finished.length + " 条日志",
     async () => {
-      let removed = 0;
+      let removed = 0, failed = 0;
       for (const t of finished) {
+        if (t.busy || (!t.finished && !(t.stored && t.code != null))) continue;
+        clearTimeout(t.timer);
+        t.timer = 0;
         try {
           await api(t, "cleanBuild", "", { id: t.id });
           const idx = tasks.indexOf(t);
@@ -3351,7 +3370,7 @@ function cleanProjectBuilds() {
           if (active === t) active = projectTasks()[0] || null;
           removed++;
         } catch {
-          /* Keep entries whose host log could not be deleted. */
+          failed++;
         }
       }
       persist();
@@ -3359,7 +3378,12 @@ function cleanProjectBuilds() {
       if (dock.visible("build")) logs.build.bind(active, true, projectTasks());
       buildPanel.update();
       dialog.close();
-      notify("已清理 " + removed + " 条已结束构建日志");
+      notify(
+        failed
+          ? "已清理 " + removed + " 条已结束构建日志，" + failed + " 条未能删除"
+          : "已清理 " + removed + " 条已结束构建日志",
+        failed > 0,
+      );
     },
   );
 }
@@ -3747,6 +3771,7 @@ const defaultSerialCommands = [
   "getprop ro.product.board",
 ];
 let serialPortsBusy = false;
+let serialConnecting = false;
 async function refreshSerialPorts({ quiet = true } = {}) {
   if (serialPortsBusy || serial) return;
   serialPortsBusy = true;
@@ -3763,13 +3788,14 @@ async function refreshSerialPorts({ quiet = true } = {}) {
   }
 }
 async function connectSerialInline() {
-  if (serial) return;
+  if (serial || serialConnecting) return;
   const { port, baud } = logs.serial.quickSelection();
   if (!port) {
     await refreshSerialPorts({ quiet: false });
     return notify("未发现可用串口，请插入设备后刷新", true);
   }
   if (!Number.isFinite(baud) || baud <= 0) return notify("请输入有效的波特率", true);
+  serialConnecting = true;
   const ch = new Channel(),
     id = uid();
   const s = {
@@ -3807,6 +3833,7 @@ async function connectSerialInline() {
     return;
   } finally {
     if (pendingSerial.get(s.port) === connecting) pendingSerial.delete(s.port);
+    serialConnecting = false;
     logs.serial.setConnecting(false);
   }
   put("serialPort", s.port);
@@ -3865,26 +3892,26 @@ function cancelSerialReconnect(s) {
   s.autoWaiting = false;
 }
 function scheduleSerialReconnect(s, delay = 1500) {
-  if (!s || serial !== s || !s.closed || s.closing || s.closeFailed || !serialAutoReconnectOn) return;
+  if (!s || serial !== s || !s.closed || s.closing || s.closeFailed || s.reconnecting || !serialAutoReconnectOn) return;
   cancelSerialReconnect(s);
   s.autoWaiting = true;
   logs.serial.status(s);
   s.reconnectTimer = setTimeout(async () => {
     s.reconnectTimer = 0;
-    if (serial !== s || !s.closed || s.closing || s.closeFailed || !serialAutoReconnectOn) {
+    if (serial !== s || !s.closed || s.closing || s.closeFailed || s.reconnecting || !serialAutoReconnectOn) {
       s.autoWaiting = false;
       if (serial === s) logs.serial.status(s);
       return;
     }
     try {
       const list = await io("", "ports").catch(() => []);
-      if (serial !== s || !s.closed || s.closing || !serialAutoReconnectOn) return;
+      if (serial !== s || !s.closed || s.closing || s.reconnecting || !serialAutoReconnectOn) return;
       if (Array.isArray(list) && list.includes(s.port)) {
         const ok = await reconnectSerial({ silent: true });
         if (ok) return;
       }
     } catch {}
-    if (serial === s && s.closed && !s.closing && !s.closeFailed && serialAutoReconnectOn) {
+    if (serial === s && s.closed && !s.closing && !s.closeFailed && !s.reconnecting && serialAutoReconnectOn) {
       scheduleSerialReconnect(s, Math.min(4000, Math.round(delay * 1.4)));
     } else {
       s.autoWaiting = false;
@@ -3894,7 +3921,7 @@ function scheduleSerialReconnect(s, delay = 1500) {
 }
 async function toggleSerialRecord() {
   const s = serial;
-  if (!s || s.closing || s.closeFailed) return;
+  if (!s || s.closing || s.closeFailed || s.pickingRecord) return;
   if (s.recordPath) {
     const prev = s.recordPath;
     s.recordPath = "";
@@ -3910,9 +3937,19 @@ async function toggleSerialRecord() {
   if (s.closed) return notify("串口已断开，重连后可开始录制", true);
   const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
   const defaultName = "serial-" + s.port.replace(/[^\w.-]+/g, "_") + "-" + stamp + ".log";
-  const picked = await invoke("api", { q: { op: "pickSaveLog", name: defaultName } });
+  s.pickingRecord = true;
+  let picked = "";
+  try {
+    picked = await invoke("api", { q: { op: "pickSaveLog", name: defaultName } });
+  } finally {
+    s.pickingRecord = false;
+  }
   if (!picked || serial !== s || s.closed || s.closing) return;
-  await io(s.id, "recordStart", { path: picked });
+  await io(s.id, "recordStart", { path: picked, append: false });
+  if (serial !== s || s.closed || s.closing) {
+    io(s.id, "recordStop").catch(() => {});
+    return;
+  }
   s.recordPath = picked;
   logs.serial.status(s);
   notify("已开始实时落盘录制：" + picked);
@@ -4107,6 +4144,7 @@ function mountSerialTerm(s) {
       win.removeEventListener("mousemove", move, true);
       win.removeEventListener("mouseup", up, true);
       win.removeEventListener("keydown", key, true);
+      win.removeEventListener("blur", cancel, true);
       ghost?.remove();
       ghost = null;
       logs.serial.scratch?.classList.remove("dropActive");
@@ -4120,7 +4158,9 @@ function mountSerialTerm(s) {
         term.focus();
       }
     };
+    const cancel = () => finish(null, true);
     const move = (ev) => {
+      if (!(ev.buttons & 1)) return finish(ev, !dragging);
       if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
       if (!dragging) {
         dragging = true;
@@ -4145,6 +4185,7 @@ function mountSerialTerm(s) {
     win.addEventListener("mousemove", move, true);
     win.addEventListener("mouseup", up, true);
     win.addEventListener("keydown", key, true);
+    win.addEventListener("blur", cancel, true);
   }, true);
   el.addEventListener("mouseup", () => {
     if (term.hasSelection()) navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
@@ -4175,6 +4216,8 @@ async function reconnectSerial({ silent = false } = {}) {
   logs.serial.status(s);
   const id = uid();
   const ch = new Channel();
+  const earlyMessages = [];
+  ch.onmessage = (data) => earlyMessages.push(data);
   const task = (async () => {
     if (previous) await previous.catch(() => {});
     if (serial !== s || s.closing) return false;
@@ -4192,16 +4235,17 @@ async function reconnectSerial({ silent = false } = {}) {
     s.inputEpoch++;
     s.writes = Promise.resolve();
     attachSerialChannel(s, ch);
-    if (s.recordPath) {
-      await io(s.id, "recordStart", { path: s.recordPath }).catch((e) => {
+    s.term?.writeln("\r\n\x1b[32m[已重新连接 " + s.port + " · " + s.baud + "]\x1b[0m");
+    sceneBadge("serial", "●", false);
+    for (const msg of earlyMessages) ch.onmessage(msg);
+    if (s.recordPath && !s.closed && !s.closing) {
+      await io(s.id, "recordStart", { path: s.recordPath, append: true }).catch((e) => {
         s.recordPath = "";
         notify("重连后恢复录制失败 · " + (e?.message || e), true);
       });
     }
-    s.term?.writeln("\r\n\x1b[32m[已重新连接 " + s.port + " · " + s.baud + "]\x1b[0m");
-    sceneBadge("serial", "●", false);
-    if (dock.visible("serial") && !logs.serial.isFiltering()) s.term?.focus();
-    return true;
+    if (!s.closed && dock.visible("serial") && !logs.serial.isFiltering()) s.term?.focus();
+    return !s.closed;
   } catch (e) {
     if (!silent) notify("串口重连失败 · " + (e?.message || e), true);
     return false;
@@ -5365,6 +5409,7 @@ function restoredTabs(saved) {
   return tabs;
 }
 function finishExit() {
+  cancelSerialReconnect(serial);
   storeWorkspace();
   dock.dispose();
   return invoke("quit");
