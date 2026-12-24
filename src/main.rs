@@ -349,8 +349,50 @@ fn terminal_dir(host: &str, q: &Value) -> Result<String, String> {
 fn ssh_shell(dir: &str) -> String {
     format!("cd -- {} && exec bash -i", quote(dir))
 }
+fn write_all_serial(
+    out: &mut dyn Write,
+    data: &[u8],
+    stop: &AtomicBool,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    let mut written = 0;
+    while written < data.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "连接已关闭",
+            ));
+        }
+        match out.write(&data[written..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "串口写入中断",
+                ))
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
     let id = q["id"].as_str().ok_or("缺少会话")?.to_string();
+    {
+        let map = store.lock().unwrap();
+        if remote::closing() {
+            return Err("工作台正在退出".into());
+        }
+        if map.contains_key(&id) {
+            return Err("重复的会话编号".into());
+        }
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let read: Box<dyn Read + Send>;
     let mut process = None;
@@ -583,6 +625,9 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
             let recorder = s.recorder.clone();
             let stop = s.stop.clone();
             drop(map);
+            if stop.load(Ordering::Acquire) {
+                return Err("连接已关闭".into());
+            }
             let mut opts = std::fs::OpenOptions::new();
             opts.create(true).write(true);
             if append {
@@ -615,12 +660,23 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
             // registry while waiting for that peer or for another writer.
             let writer = s.write.clone();
             let stop = s.stop.clone();
+            let is_serial = s.serial_released.is_some();
             drop(map);
             let mut out = writer.lock().unwrap();
             if stop.load(Ordering::Acquire) {
                 return Err("连接已关闭".into());
             }
-            out.write_all(t.as_bytes()).map_err(error)?;
+            if is_serial {
+                write_all_serial(
+                    &mut *out,
+                    t.as_bytes(),
+                    &stop,
+                    std::time::Instant::now() + Duration::from_secs(10),
+                )
+                .map_err(error)?;
+            } else {
+                out.write_all(t.as_bytes()).map_err(error)?;
+            }
         } else if let Some(m) = &s.master {
             m.resize(size(&q)).map_err(error)?;
         }
@@ -706,7 +762,13 @@ fn main() {
                 use tauri::DragDropEvent::*;
                 let data = match drag {
                     Enter { position, .. } | Over { position } => json!([position.x, position.y]),
-                    Drop { paths, position } => json!([position.x, position.y, paths]),
+                    Drop { paths, position } => {
+                        let safe: Vec<String> = paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        json!([position.x, position.y, safe])
+                    }
                     _ => json!([]),
                 };
                 if let Some(web) = window.get_webview_window("main") {
@@ -1136,6 +1198,41 @@ mod tests {
         std::fs::remove_dir(dir.parent().unwrap()).unwrap();
         std::fs::remove_dir(root).unwrap();
         assert!(output.contains("WB_CWD_OK"), "{output}");
+    }
+
+    #[test]
+    fn serial_write_retries_across_timeouts() {
+        struct SlowUart {
+            out: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for SlowUart {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls % 2 == 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "simulated 60ms UART timeout",
+                    ));
+                }
+                let take = buf.len().min(4);
+                self.out.extend_from_slice(&buf[..take]);
+                Ok(take)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut uart = SlowUart {
+            out: Vec::new(),
+            calls: 0,
+        };
+        let stop = AtomicBool::new(false);
+        let payload = b"dmesg | grep -i camera\r\n";
+        write_all_serial(&mut uart, payload, &stop, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(uart.out, payload);
+        assert!(uart.calls >= 6);
     }
 
     #[test]

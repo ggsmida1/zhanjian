@@ -85,7 +85,7 @@ def git(folder, *args, missing_ok=False, report_warnings=False, deadline=None, m
     # Git status honors GIT_OPTIONAL_LOCKS starting with Git 2.15. Diff can
     # still rewrite the index stat cache unless autoRefreshIndex is disabled.
     env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(folder.parent), GIT_OPTIONAL_LOCKS='0',
-               GIT_TERMINAL_PROMPT='0')
+               GIT_TERMINAL_PROMPT='0', LC_MESSAGES='C', LANGUAGE='C')
     # Shells and hooks can also export a different checkout's paths.
     for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
                 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
@@ -209,6 +209,8 @@ def read_reply(p, meta, view=None):
             data = stream.read(count)
         if b'\0' in data:
             return dict(problem='binary', size=size, readonly=True)
+        if not large and len(data) > LIMIT:
+            return dict(problem='large', size=max(size, len(data)), readonly=True)
         try:
             # A prefix may end partway through a UTF-8 character.
             text = codecs.getincrementaldecoder('utf8')().decode(data, final=not large)
@@ -216,7 +218,7 @@ def read_reply(p, meta, view=None):
             return dict(problem='encoding', size=size, readonly=True)
         if large and view == 'head':
             return dict(text=text, size=size, truncated=True, readonly=True)
-        if large or len(data) > LIMIT:
+        if large:
             return dict(problem='large', size=max(size, len(data)), readonly=True)
     return dict(text=text, hash=file_version(data, meta), link=p.is_symlink(),
                 readonly=readonly(p, meta))
@@ -294,8 +296,11 @@ def save(p, q):
             out.flush()
             os.fsync(out.fileno())
         if hasattr(os, 'chown'):
-            os.chown(tmp, meta.st_uid, meta.st_gid)
-        shutil.copymode(p, tmp)
+            try:
+                os.chown(tmp, meta.st_uid, meta.st_gid)
+            except PermissionError:
+                pass
+        os.chmod(tmp, stat.S_IMODE(meta.st_mode))
         # os.replace keeps the temporary file's identity. Looking it up by
         # destination path after publication could pick up a later writer.
         version = file_version(data, os.stat(tmp))
@@ -613,9 +618,12 @@ def discover(root, hints=()):
                     if os.path.normcase(entry.name) in SKIP:
                         continue
                     try:
-                        if not entry.is_dir(follow_symlinks=False) or (
-                                os.name == 'nt' and not ordinary_dir(Path(entry.path))):
+                        if not entry.is_dir(follow_symlinks=False):
                             continue
+                        if os.name == 'nt':
+                            st = entry.stat(follow_symlinks=False)
+                            if st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                continue
                     except OSError as exc:
                         warn(f'无法检查 {entry.path}：{exc}')
                         continue
@@ -803,6 +811,8 @@ def index_identity(folder):
     """Detect an index replacement without hashing the entire BSP index on each read."""
     meta = resolve_git_dir(folder)
     if meta is None:
+        raise ValueError('未识别 Git 仓库，请刷新后重试')
+    if meta is None:
         raise ValueError('未找到 Git 仓库，请刷新')
     repo = meta.stat()
     try:
@@ -953,6 +963,8 @@ def commit_staged(folder, q):
     if expected['branch'].startswith('HEAD ('):
         raise ValueError('当前为分离 HEAD，请先切换分支')
     meta = resolve_git_dir(folder)
+    if meta is None:
+        raise ValueError('未识别 Git 仓库，请刷新后重试')
     if any((meta / name).exists() for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
                                                 'rebase-merge', 'rebase-apply', 'sequencer')):
         raise ValueError('仓库有尚未结束的合并或变基操作，请在终端完成后刷新')
@@ -1241,6 +1253,9 @@ def search(root, q, cancelled=None):
                     if reason:
                         break
                     try:
+                        if UNDECODABLE.search(entry.name):
+                            skipped += 1
+                            continue
                         if entry.name.startswith('.') and os.path.normcase(entry.name) in METADATA:
                             continue
                         if entry.is_symlink():
@@ -1363,6 +1378,14 @@ def search(root, q, cancelled=None):
                     return finish(reason)
                 if len(raw) > LIMIT or b'\0' in raw:
                     continue
+                if not raw.isascii():
+                    if term.isascii() and '\n' not in term and '\r' not in term:
+                        if ('i' not in term or b'\xc4\xb0' not in raw) and ('k' not in term or b'\xe2\x84\xaa' not in raw):
+                            if raw.lower().find(term.encode('ascii')) < 0:
+                                continue
+                    elif term.upper() == term.lower() and '\n' not in term and '\r' not in term:
+                        if raw.find(term.encode('utf8')) < 0:
+                            continue
                 text = raw.decode('utf8')
                 if len(raw) >= 128 * 1024:
                     reason = stop_reason()
@@ -1477,10 +1500,17 @@ def build_files(root, q):
     rows = []
     with os.scandir(folder) as entries:
         for e in entries:
-            if e.name.startswith('.') or e.is_symlink():
+            if e.name.startswith('.') or UNDECODABLE.search(e.name):
                 continue
-            if e.is_dir() or e.is_file():
-                rows.append([e.name, e.is_dir(), e.stat().st_size, e.stat().st_mtime])
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if is_dir or stat.S_ISREG(st.st_mode):
+                rows.append([e.name, is_dir, st.st_size, st.st_mtime])
     return sorted(rows, key=lambda x: (not x[1], -x[3], x[0]))
 
 
@@ -1525,16 +1555,18 @@ def record(name,data):
     f=folder/(name+'.tmp')
     f.write_text(json.dumps(data))
     os.replace(f, folder/name)
+stop_pulse=threading.Event()
 def pulse():
-    while True:
+    while not stop_pulse.is_set():
         try:
             record('pulse',time.time())
         except OSError:
             # Windows readers can briefly block os.replace. A missed beat
             # must not kill heartbeats for the rest of a long build.
             pass
-        time.sleep(3)
-threading.Thread(target=pulse,daemon=True).start()
+        stop_pulse.wait(3)
+pt=threading.Thread(target=pulse,daemon=True)
+pt.start()
 with open(folder/'output','ab',buffering=0) as log:
     try:
         cmd=sys.stdin.buffer.read().decode()
@@ -1567,6 +1599,8 @@ with open(folder/'output','ab',buffering=0) as log:
             (folder/'pid').unlink()
         except OSError:
             pass
+stop_pulse.set()
+pt.join(timeout=1)
 record('exit',code)
 """
 
@@ -1628,13 +1662,16 @@ def task(q, root):
         raise ValueError('无效任务 ID')
     folder = Path.home()/'.cache'/'bsp-workbench'/ident
     if q['op'] == 'start':
+        cmd = q.get('command')
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError('缺少构建命令')
         folder.mkdir(mode=0o700, parents=True)
         (folder/'project').write_text(str(root), encoding='utf8')
         (folder/'output').touch()
         proc = sp.Popen([sys.executable, '-I', '-c', RUN, str(folder)], cwd=root,
                         stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
                         start_new_session=os.name != 'nt', creationflags=FLAGS)
-        proc.stdin.write(q['command'].encode())
+        proc.stdin.write(cmd.encode())
         proc.stdin.close()
         return ident
     if not folder.exists():
@@ -1647,10 +1684,10 @@ def task(q, root):
         raise ValueError('构建日志不属于当前工程')
     done = folder/'exit'
     pulse = folder/'pulse'
-    def read_pulse(default=None):
+    def read_num(path, conv, default=None):
         for attempt in range(3):
             try:
-                return float(pulse.read_text())
+                return conv(path.read_text())
             except FileNotFoundError:
                 return default
             except (OSError, ValueError):
@@ -1666,9 +1703,9 @@ def task(q, root):
         return True
     if q['op'] == 'stop':
         if done.exists():
-            return dict(stopped=False, alreadyFinished=True, code=int(done.read_text()))
+            return dict(stopped=False, alreadyFinished=True, code=read_num(done, int, 0))
         if pulse.exists():
-            last = read_pulse(0.0)
+            last = read_num(pulse, float, 0.0)
             if abs(time.time() - last) > 30:
                 raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
         pid_file = folder/'pid'
@@ -1676,7 +1713,7 @@ def task(q, root):
         while not pid_file.exists() and not done.exists() and time.monotonic() < deadline:
             time.sleep(.05)
         if done.exists():
-            return dict(stopped=False, alreadyFinished=True, code=int(done.read_text()))
+            return dict(stopped=False, alreadyFinished=True, code=read_num(done, int, 0))
         info = read_pid_info(pid_file) if pid_file.exists() else None
         if info is None:
             raise ValueError('无法获取构建进程信息，可能由旧版本启动或已退出')
@@ -1685,12 +1722,12 @@ def task(q, root):
         os.replace(flag, folder/'stopped')
         kill_build_tree(info, done)
         return dict(stopped=True, alreadyFinished=False,
-                    code=int(done.read_text()) if done.exists() else None)
+                    code=read_num(done, int, None) if done.exists() else None)
     offset = int(q['offset'])
-    code = int(done.read_text()) if done.exists() else None
+    code = read_num(done, int, None) if done.exists() else None
     active = False
     if code is None and pulse.exists():
-        last = read_pulse(None)
+        last = read_num(pulse, float, None)
         if last is not None:
             active = 0 <= time.time() - last < 12
     with open(folder/'output', 'rb') as f:
@@ -1740,7 +1777,7 @@ def directory(root, p, q, cache=None, retry=True):
     cacheable = stamp is not None
     with os.scandir(p) as entries:
         for e in entries:
-            if os.path.normcase(e.name) in METADATA:
+            if os.path.normcase(e.name) in METADATA or UNDECODABLE.search(e.name):
                 continue
             # A link target can change sort order without changing the parent stamp.
             if cacheable and e.is_symlink():
@@ -2024,8 +2061,7 @@ def handle(q, cache=None, cancelled=None):
         # directory can otherwise show unrelated additions on its deletion row.
         specs = []
         for name in paths:
-            if not name or any(part in ('', '.', '..') for part in name.split('/')):
-                raise ValueError('差异路径无效，请刷新 Git')
+            validate_file_name(name)
             # "name/" also excludes the gitlink itself. Match only children
             # and escape metacharacters in the literal portion of the glob.
             escaped = name.translate(str.maketrans({'[': '[[]', '*': '[*]', '?': '[?]', '\\': '\\\\'}))
@@ -2052,9 +2088,16 @@ def respond(raw, stream=False, cache=None, cancelled=None, git_stream=False):
             raise ValueError('只读目录通道')
         if cancelled is not None and q['op'] != 'search':
             raise ValueError('只读搜索通道')
-        return json.dumps({'data':handle(q, cache if stream else None, cancelled)})
+        return json.dumps({'data':handle(q, cache if stream else None, cancelled)}, ensure_ascii=False, separators=(',', ':'))
     except Exception as exc:
-        return json.dumps({'error':str(exc)})
+        return json.dumps({'error':str(exc)}, ensure_ascii=False, separators=(',', ':'))
+
+
+def write_reply(text):
+    out = sys.stdout.buffer
+    out.write(text.encode('utf-8'))
+    out.write(b'\n')
+    out.flush()
 
 
 if __name__ == '__main__':
@@ -2062,15 +2105,15 @@ if __name__ == '__main__':
         download_build_file(json.loads(sys.stdin.buffer.read()), sys.stdout.buffer)
     elif sys.argv[1:] == ['git-stream']:
         for raw in sys.stdin.buffer:
-            print('WB:' + respond(raw, git_stream=True), flush=True)
+            write_reply('WB:' + respond(raw, git_stream=True))
     elif sys.argv[1:] == ['stream']:
         cache = {}
         for raw in sys.stdin.buffer:
-            print('WB:' + respond(raw, True, cache), flush=True)
+            write_reply('WB:' + respond(raw, True, cache))
     elif sys.argv[1:] == ['search']:
-        print(respond(sys.stdin.buffer.readline(), cancelled=input_closed), flush=True)
+        write_reply(respond(sys.stdin.buffer.readline(), cancelled=input_closed))
     elif sys.argv[1:] == ['search-stream']:
         for raw in sys.stdin.buffer:
-            print('WB:' + respond(raw, cancelled=input_closed), flush=True)
+            write_reply('WB:' + respond(raw, cancelled=input_closed))
     else:
-        print(respond(sys.stdin.buffer.read()))
+        write_reply(respond(sys.stdin.buffer.read()))

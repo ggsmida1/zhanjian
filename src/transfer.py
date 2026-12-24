@@ -39,7 +39,14 @@ def read(inp):
 
 
 def linked(info):
-    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if not (getattr(info, "st_file_attributes", 0) & 1024):
+        return False
+    tag = getattr(info, "st_reparse_tag", 0)
+    if tag:
+        return bool(tag & 0x20000000) or tag == getattr(stat, "IO_REPARSE_TAG_APPEXECLINK", 0x8000001B)
+    return True
 
 
 def kind(path):
@@ -292,7 +299,7 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
 
 
 def receive(dest, name, policy, inp, out, tick, resume_key=None):
-    dest = directory(dest)
+    dest = os.path.realpath(directory(dest))
     meta = read(inp)
     tick(total=meta["total"])
     skipped, copied, done, resumed = meta["skipped"], 0, 0, 0
@@ -318,7 +325,7 @@ def receive(dest, name, policy, inp, out, tick, resume_key=None):
                 or size < 0 or size + done > meta["total"]):
             raise ValueError("无效的传输路径或大小")
         parent = dirs[parts[:-1]]
-        if kind(parent)[0] != "dir" or os.path.commonpath([os.path.realpath(parent), os.path.realpath(dest)]) != os.path.realpath(dest):
+        if kind(parent)[0] != "dir" or os.path.commonpath([os.path.realpath(parent), dest]) != dest:
             raise ValueError("目标目录已变化")
         path = destination(parent, parts[-1], t == "dir", policy)
         if len(parts) == 1:
@@ -396,7 +403,7 @@ def controller(q, script):
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as peer:
         def controls():
             while True:
-                cmd = os.read(0, 1)
+                cmd = sys.stdin.buffer.read(1)
                 if cmd == b"p":
                     running.clear()
                 elif cmd == b"r":

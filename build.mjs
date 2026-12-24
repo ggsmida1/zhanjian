@@ -42,14 +42,30 @@ await build({
   // Keep the CJK fonts out of the stylesheet so inactive panels cost no decode time.
   loader: { ".ttf": "file", ".woff2": "file" },
 });
-// Share each SVG across all rows and windows without a request per icon.
-const iconCSS = Object.entries(iconDefinitions).map(([id, { iconPath }]) => {
-  const svg = fs.readFileSync(path.join(theme, "icons", path.basename(iconPath)), "base64");
-  const light = id.endsWith("_light");
-  const selector = light ? "body:not(.dark) .mi-" + id.slice(0, -6) : ".mi-" + id;
-  return selector + "{background-image:url(data:image/svg+xml;base64," + svg + ")}";
-});
-fs.appendFileSync("ui/app.css", "\n" + iconCSS.join("\n"));
+// Emit only reachable Material icons into a separate stylesheet so floating
+// windows and Monaco shadow DOM do not re-parse 1.4 MB of file-tree icons.
+const reachable = new Set([
+  "file", "folder", "folder-open",
+  "folder-archive", "folder-dist", "folder-lib", "folder-connection", "folder-core",
+  "folder-mobile", "folder-assembly", "folder-android", "folder-linux", "folder-mappings",
+  "folder-config", "folder-debug", "folder-download", "folder-project",
+  "verified", "settings", "makefile", "android", "tree", "hex", "dll",
+  ...Object.values(fileNames),
+  ...Object.values(fileExtensions),
+  ...Object.values(folderNames),
+]);
+for (const id of [...reachable]) {
+  if (id.startsWith("folder")) reachable.add(id + "-open");
+}
+const iconCSS = Object.entries(iconDefinitions)
+  .filter(([id]) => reachable.has(id.endsWith("_light") ? id.slice(0, -6) : id))
+  .map(([id, { iconPath }]) => {
+    const svg = fs.readFileSync(path.join(theme, "icons", path.basename(iconPath)), "base64");
+    const light = id.endsWith("_light");
+    const selector = light ? "body:not(.dark) .mi-" + id.slice(0, -6) : ".mi-" + id;
+    return selector + "{background-image:url(data:image/svg+xml;base64," + svg + ")}";
+  });
+fs.writeFileSync("ui/icons.css", iconCSS.join("\n"));
 await build({
   entryPoints: ["monaco-editor/esm/vs/editor/editor.worker.js"],
   bundle: true,

@@ -476,7 +476,7 @@ fn run_inner(
     let mut out = c.stdout.take().unwrap();
     let err = c.stderr.take().unwrap();
     let child = Tracked::add(c)?;
-    let (errors, _) = diagnostics(err);
+    let (errors, stderr_done) = diagnostics(err);
     let (tx, rx) = mpsc::channel();
     // Move the writer to a mailbox after the request line is complete. Dropping
     // the receiver sends EOF even when cancellation raced the handoff.
@@ -527,6 +527,7 @@ fn run_inner(
             if status.success() {
                 return Ok(bytes);
             }
+            let _ = stderr_done.recv_timeout(Duration::from_millis(80));
             let detail = String::from_utf8_lossy(&errors.lock().unwrap())
                 .trim()
                 .to_owned();
@@ -627,7 +628,7 @@ pub fn transfer(q: &Value, progress: impl Fn(Value)) -> Result<Value, String> {
         .spawn().map_err(error)?;
     let mut input = proc.stdin.take().unwrap();
     let output = BufReader::new(proc.stdout.take().unwrap());
-    let (errors, _) = diagnostics(proc.stderr.take().unwrap());
+    let (errors, stderr_done) = diagnostics(proc.stderr.take().unwrap());
     let _child = Tracked::add(proc)?;
     input.write_all(TRANSFER).map_err(error)?;
     serde_json::to_writer(&mut input, q).map_err(error)?;
@@ -655,6 +656,7 @@ pub fn transfer(q: &Value, progress: impl Fn(Value)) -> Result<Value, String> {
     })();
     jobs.lock().unwrap().remove(id);
     result.map_err(|message| {
+        let _ = stderr_done.recv_timeout(Duration::from_millis(80));
         let bytes = errors.lock().unwrap();
         let details = String::from_utf8_lossy(&bytes);
         if details.is_empty() { message } else { format!("{message} · {}", details.trim()) }
@@ -671,15 +673,31 @@ pub fn run_helper(host: &str, q: &Value) -> Result<Vec<u8>, String> {
     )
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+        let mut chars = rest.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return matches!(c, '0'..='9' | '¹' | '²' | '³');
+        }
+    }
+    false
+}
+
 // Firmware can be several GiB. Keep it on the SSH pipe, out of JSON and WebView memory.
 pub fn download_build(q: &Value, folder: &std::path::Path, progress: impl Fn(u64)) -> Result<String, String> {
     let host = q["host"].as_str().ok_or("缺少主机")?;
     valid(host)?;
     let name = q["path"].as_str().unwrap_or("").rsplit('/').next().unwrap();
     let size = q["size"].as_u64().ok_or("无效的文件大小")?;
-    if host.is_empty() || name.is_empty() || name.ends_with(['.', ' '])
+    if host.is_empty() || name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' '])
         || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
         || name.chars().any(char::is_control)
+        || is_windows_reserved_name(name)
         || !folder.is_absolute() || !folder.is_dir()
     {
         return Err("请选择有效的远程文件和本地目录".into());
@@ -693,25 +711,50 @@ fn receive_build_file(
     mut cmd: Command, q: &Value, dest: &std::path::Path, size: u64, progress: impl Fn(u64),
 ) -> Result<String, String> {
     use std::os::windows::ffi::OsStrExt;
-    if dest.try_exists().map_err(error)? {
-        return Err("本地已存在同名文件，请另选目录".into());
+    match dest.symlink_metadata() {
+        Ok(_) => return Err("本地已存在同名文件，请另选目录".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(error(e)),
     }
     let mut proc = cmd
         .creation_flags(0x08000000)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn().map_err(error)?;
     let mut input = proc.stdin.take().unwrap();
     let mut reader = BufReader::new(proc.stdout.take().unwrap());
+    let (errors, stderr_done) = diagnostics(proc.stderr.take().unwrap());
     let child = Tracked::add(proc)?;
-    input.write_all(HELPER).map_err(error)?;
-    serde_json::to_writer(&mut input, q).map_err(error)?;
-    drop(input);
-    let mut header = String::new();
-    reader.by_ref().take(128).read_line(&mut header).map_err(error)?;
-    if header != format!("WB:{size}\n") {
-        return Err("无法读取远程文件，请刷新目录并检查连接".into());
+    let mut payload = HELPER.to_vec();
+    serde_json::to_writer(&mut payload, q).map_err(error)?;
+    thread::spawn(move || {
+        let _ = input.write_all(&payload);
+    });
+    let expected = format!("WB:{size}\n");
+    let mut matched = false;
+    let mut banner_bytes = 0usize;
+    let mut line = Vec::new();
+    while banner_bytes < 64 * 1024 {
+        line.clear();
+        let n = reader.by_ref().take(4096).read_until(b'\n', &mut line).map_err(error)?;
+        if n == 0 {
+            break;
+        }
+        banner_bytes += n;
+        if line == expected.as_bytes() {
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        let _ = stderr_done.recv_timeout(Duration::from_millis(80));
+        let detail = String::from_utf8_lossy(&errors.lock().unwrap()).trim().to_owned();
+        return Err(if detail.is_empty() {
+            "无法读取远程文件，请刷新目录并检查连接".into()
+        } else {
+            format!("无法读取远程文件 · {detail}")
+        });
     }
     let partial = dest.with_file_name(format!(".workbench-{}-{}.part", std::process::id(), child.0));
     let mut file = std::fs::File::create_new(&partial).map_err(error)?;
@@ -730,6 +773,7 @@ fn receive_build_file(
                 last = Instant::now();
             }
         }
+        progress(count);
         let end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < end {
             if let Some(status) = child.check()? {
@@ -740,7 +784,13 @@ fn receive_build_file(
             }
             thread::sleep(Duration::from_millis(25));
         }
-        Err("传输中断或远程文件已变化，请刷新后重试".into())
+        let _ = stderr_done.recv_timeout(Duration::from_millis(80));
+        let detail = String::from_utf8_lossy(&errors.lock().unwrap()).trim().to_owned();
+        Err(if detail.is_empty() {
+            "传输中断或远程文件已变化，请刷新后重试".into()
+        } else {
+            format!("传输中断 · {detail}")
+        })
     })();
     drop(file);
     if let Err(message) = result.and_then(|_| {
@@ -1345,7 +1395,7 @@ fn prewarm_pool(pool: &Pool, host: &str, idle: Duration, start: StartPipe) {
         return;
     }
     let mut map = pool.lock().unwrap();
-    if map.contains_key(host) {
+    if closing() || map.contains_key(host) {
         return;
     }
     let key = host.to_owned();
@@ -1409,6 +1459,9 @@ fn dispatch(
     let root = host.is_empty().then(|| volume(q));
     let mut job = (q.clone(), tx, deadline);
     let mut map = pool.lock().unwrap();
+    if closing() {
+        return Err("工作台正在退出".into());
+    }
     let (key, local_full) = match root {
         Some(root) => local_slot(&map, &root),
         None => (host, false),
@@ -1504,6 +1557,17 @@ fn spawn_read_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_build_rejects_windows_reserved_names() {
+        let dir = std::env::temp_dir();
+        for bad in ["CON", "NUL.img", "COM1", "LPT9.bin", "PRN .txt", "..", "."] {
+            let q = json!({"host": "lab-a", "path": format!("out/{bad}"), "size": 10});
+            assert!(download_build(&q, &dir, |_| {}).is_err(), "{bad}");
+        }
+        assert!(is_windows_reserved_name("con.txt"));
+        assert!(!is_windows_reserved_name("config.txt"));
+    }
 
     #[test]
     fn build_download_publishes_only_complete_files_without_overwriting() {
