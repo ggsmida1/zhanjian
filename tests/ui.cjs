@@ -178,6 +178,7 @@ function installMock() {
       case "buildFiles": return mock.outputs || [];
       case "buildSource": return mock.buildSource;
       case "start": return q.spec ? crypto.randomUUID() : "test-task";
+      case "cleanBuild": return true;
       case "stop":
         if (mock.failStop) throw Error(mock.failStop);
         if (mock.stopResult) return mock.stopResult;
@@ -9171,4 +9172,38 @@ test("diagnostics panel reports active workspaces, models, caches and reclaims i
   assert.match(before, /Git 共享缓存/);
   await p.locator('dialog [type=submit]').click();
   assert.match(await p.innerText("#toast"), /已清理：释放 1 个闲置工程/);
+});
+
+test("build collects all diagnostics list, remembers custom command history and cleans finished logs", async t => {
+  const ui = await app(t), {p, open, release, current} = ui;
+  await open();
+  await p.evaluate(() => {
+    mock.buildResult = {
+      offset: 100,
+      chunk: btoa("b.c:3:1: warning: unused\na.c:1:1: error: first\nb.c:2:1: error: second\n"),
+      code: 1,
+    };
+  });
+  await pendingTask(ui, "poll");
+  await release("poll");
+  await p.locator('[data-action="toggleIssues"]').waitFor({ state: "visible" });
+  assert.match(await p.innerText('[data-action="toggleIssues"]'), /2 错 \/ 1 警/);
+  await p.locator('[data-action="toggleIssues"]').click();
+  assert.equal(await p.locator(".issueRow").count(), 3);
+  await p.locator('[data-action="filterIssues"]').click();
+  assert.equal(await p.locator(".issueRow").count(), 2);
+  await p.locator(".issueRow").nth(1).click();
+  assert.equal(await current(), "b.c");
+  // Reopen custom build dialog and verify remembered command chip
+  await scene(p, "build").click();
+  await p.locator('#buildPane .logBar [data-action="build"]').click();
+  await p.locator('[data-action="pickBuildCmd"]').first().waitFor({ state: "visible" });
+  await p.locator('[data-action="pickBuildCmd"]').first().click();
+  assert.equal(await p.inputValue('dialog [name="command"]'), "fixture");
+  await p.keyboard.press("Escape");
+  // Clean finished logs
+  await p.locator('[data-action="cleanBuilds"]').click();
+  await p.locator('dialog [type=submit]').click();
+  await p.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("已清理 1 条"));
+  assert.equal(await p.locator(".taskRow").count(), 0);
 });

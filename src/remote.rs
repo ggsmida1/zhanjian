@@ -1700,7 +1700,7 @@ for raw in sys.stdin.buffer:
     #[test]
     fn ssh_search_reuses_one_host() {
         let pool = SearchPool::default();
-        for op in ["save", "ls", "start", "stop", "read", "poll"] {
+        for op in ["save", "ls", "start", "stop", "cleanBuild", "read", "poll"] {
             let q = json!({"op":op,"host":"mock-a","searchId":"denied"});
             let denied = Search::register(&q).unwrap().remote(
                 &q,
@@ -1866,7 +1866,7 @@ for line in sys.stdin:
         }
         let query = json!({"op":"search","root":root,"scope":"src","term":"host.py"});
         assert_eq!(crate::request(query).unwrap()["items"][0][0], "src/host.py");
-        for op in ["search", "save", "start", "stop", "poll"] {
+        for op in ["search", "save", "start", "stop", "cleanBuild", "poll"] {
             assert!(fetch("", &json!({"op":op})).unwrap_err().contains("只读"));
         }
     }
