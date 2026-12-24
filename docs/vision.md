@@ -1,6 +1,6 @@
 # 产品愿景
 
-[使用说明](../README.md) · [版本路线图](roadmap.md) · [设计依据](research/design-basis.md)
+[使用指南](guide.md) · [需求与验收](requirements.md) · [版本路线图](roadmap.md) · [交互研究](research/design-basis.md)
 
 **让在 Windows 上用 Linux 编译机开发 Android BSP 的人，能在一个轻量工作台读源码、处理编译错误、核对板端表现，随时知道正在操作哪个目标。** Workbench 是工作名。优先服务每天切换多棵源码树、多个 Git 仓库和本地开发板的工程师。
 

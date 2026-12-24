@@ -2,7 +2,20 @@
 .gitignore text eol=lf
 *.md text eol=lf
 *.html text eol=lf
+*.css text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.rs text eol=lf
 *.py text eol=lf
 *.cmd text eol=crlf
+*.ps1 text eol=crlf
 *.png binary
+*.ico binary
+*.woff2 binary
+*.ttf binary
 *.lnk binary
