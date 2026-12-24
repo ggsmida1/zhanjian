@@ -1051,20 +1051,8 @@ async function browseHost(path, mode = "browse", offset = 0) {
     let data, missing = false;
     if (position) {
       const {anchor, revision} = position;
-      try {
-        try {
-          data = await readPage({anchor, revision});
-        } catch (e) {
-          if (stale()) return;
-          if (!revision || !String(e).includes("目录已变化")) throw e;
-          data = await readPage({anchor});
-        }
-      } catch (e) {
-        if (stale()) return;
-        if (!String(e).includes("找不到指定目录项")) throw e;
-        missing = true;
-        data = await readPage();
-      }
+      data = await readPage({anchor, revision, fallback: true});
+      missing = !!data.anchorMissing;
     } else data = await readPage(mode === "page" ? {offset, revision: current.revision} : {});
     if (stale()) return;
     state.current = data;
@@ -1378,13 +1366,7 @@ async function loadProjectMenu(state, root, { offset = 0, open = false, anchor, 
     }
     const readPage = (options = {}) =>
       api({ host, root }, "ls", "", { limit: directoryPage, dirsOnly: true, ...options });
-    let data;
-    try {
-      data = await readPage(offset ? { offset, revision: state.revision } : { anchor });
-    } catch (error) {
-      if (stale() || !anchor || !String(error).includes("找不到指定目录项")) throw error;
-      data = await readPage();
-    }
+    const data = await readPage(offset ? { offset, revision: state.revision } : anchor ? { anchor, fallback: true } : {});
     if (stale()) return;
     state.revision = data.revision;
     state.root = data.root;

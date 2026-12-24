@@ -1694,15 +1694,19 @@ def directory(root, p, q, cache=None, retry=True):
     dirs_only = q.get('dirsOnly', False)
     if type(dirs_only) is not bool:
         raise ValueError('无效的目录筛选参数')
-    paged = any(key in q for key in ('limit', 'offset', 'revision', 'anchor'))
+    fallback = q.get('fallback', False)
+    if type(fallback) is not bool:
+        raise ValueError('无效的目录分页参数')
+    paged = any(key in q for key in ('limit', 'offset', 'revision', 'anchor', 'fallback'))
     limit, offset = q.get('limit'), q.get('offset', 0)
     revision, anchor = q.get('revision'), q.get('anchor')
     if paged and (type(limit) is not int or not 1 <= limit <= 1000
                   or type(offset) is not int or offset < 0
-                  or (offset and (not revision or anchor is not None))):
+                  or (offset and (not revision or anchor is not None))
+                  or (fallback and (anchor is None or offset != 0))):
         raise ValueError('无效的目录分页参数')
     stamp = dir_stamp(p) if paged and cache is not None else None
-    reveal = revision is None and anchor is not None and offset == 0
+    reveal = (revision is None or fallback) and anchor is not None and offset == 0
     if (cache and stamp is not None and (reveal or cache['revision'] == revision)
             and cache['dirs_only'] == dirs_only
             and cache['path'] == str(p) and cache['stamp'] == stamp
@@ -1738,7 +1742,7 @@ def directory(root, p, q, cache=None, retry=True):
         digest.update(b'\0d' if folder else b'\0f')
         digest.update(name.encode('utf8', 'surrogatepass'))
     current = digest.hexdigest()
-    if revision is not None and revision != current:
+    if revision is not None and revision != current and not fallback:
         raise ValueError('目录已变化，请刷新后重试')
     if stamp is not None and stamp != dir_stamp(p):
         # Recheck once. A file-only change may not affect a directory picker.
@@ -1749,10 +1753,11 @@ def directory(root, p, q, cache=None, retry=True):
     if cacheable and limit < len(items) <= 10000:
         cache.update(path=str(p), items=items, revision=current, dirs_only=dirs_only,
                      expires=time.monotonic()+5, stamp=stamp)
-    return slice_page(root, items, current, anchor, offset, limit)
+    return slice_page(root, items, current, anchor, offset, limit, fallback=fallback)
 
 
-def slice_page(root, items, current, anchor, offset, limit, verify_at=None):
+def slice_page(root, items, current, anchor, offset, limit, verify_at=None, fallback=False):
+    anchor_missing = False
     if anchor is not None:
         index = next((i for i, item in enumerate(items) if item[0] == anchor), None)
         if verify_at is not None:
@@ -1768,12 +1773,19 @@ def slice_page(root, items, current, anchor, offset, limit, verify_at=None):
             if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) != folder:
                 return None
         if index is None:
-            raise ValueError('找不到指定目录项，请刷新后重试')
-        offset = index // limit * limit
+            if not fallback:
+                raise ValueError('找不到指定目录项，请刷新后重试')
+            anchor_missing = True
+            offset = 0
+        else:
+            offset = index // limit * limit
     if offset > len(items):
         raise ValueError('目录分页位置超出范围')
-    return dict(root=str(root), items=items[offset:offset+limit], total=len(items),
+    page = dict(root=str(root), items=items[offset:offset+limit], total=len(items),
                 offset=offset, revision=current)
+    if anchor_missing:
+        page['anchorMissing'] = True
+    return page
 
 
 def blame_file(folder, name):

@@ -301,3 +301,30 @@ class Pages(unittest.TestCase):
                         host.handle(page, cache)
                     self.assertFalse(cache)
                 self.assertEqual(scan.call_count, 2)
+
+    def test_picker_fallback_returns_anchor_page_or_first_page_in_one_call(self):
+        q = dict(op='ls', root=str(self.root), limit=1, dirsOnly=True)
+        first = host.handle(q)
+        # Reordered parent directory: stale revision + fallback still locates anchor in one call.
+        (self.root / '000_added').mkdir()
+        moved = host.handle(dict(q, anchor='空', revision=first['revision'], fallback=True))
+        self.assertEqual(moved['items'], [['空', True]])
+        self.assertEqual(moved['offset'], 2)
+        self.assertNotIn('anchorMissing', moved)
+        # Deleted/renamed anchor: returns first page with anchorMissing flag in one call.
+        (self.root / '空').rmdir()
+        missing = host.handle(dict(q, anchor='空', revision=moved['revision'], fallback=True))
+        self.assertEqual(missing['offset'], 0)
+        self.assertTrue(missing['anchorMissing'])
+        self.assertEqual(missing['items'], [['000_added', True]])
+        # Empty directory fallback still returns offset 0 cleanly.
+        empty_dir = self.root / 'empty_parent'
+        empty_dir.mkdir()
+        empty = host.handle(dict(op='ls', root=str(empty_dir), limit=1, dirsOnly=True, anchor='gone', fallback=True))
+        self.assertEqual(empty['items'], [])
+        self.assertTrue(empty['anchorMissing'])
+        # Invalid fallback combinations are rejected.
+        with self.assertRaises(ValueError):
+            host.handle(dict(q, fallback=True))
+        with self.assertRaises(ValueError):
+            host.handle(dict(q, anchor='zDir', fallback='yes'))

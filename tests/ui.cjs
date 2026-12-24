@@ -135,15 +135,16 @@ function installMock() {
         if (mock.folderRev && q.host === "lab-a" && ["~", "/home"].includes(q.root)) {
           const revision = mock.folderRev;
           if (q.offset && (!q.revision || q.anchor != null)) throw Error("无效的目录分页参数");
-          if (q.revision && q.revision !== revision) throw Error("目录已变化，请刷新后重试");
+          if (q.revision && q.revision !== revision && !q.fallback) throw Error("目录已变化，请刷新后重试");
           const entries = Array.from({length:503}, (_, i) => [(mock.folderPrefix || revision) + i, true]);
           if (mock.prepend) entries.unshift(...Array.from({length:mock.prepend}, (_, i) => ["added" + i, true]));
           if (!q.dirsOnly) entries.push(["hidden.c", false]);
           const index = q.anchor == null ? 0 : entries.findIndex(([name]) => name === q.anchor);
-          if (index < 0) throw Error("找不到指定目录项，请刷新后重试");
-          const offset = q.offset || Math.floor(index / q.limit) * q.limit;
+          if (index < 0 && !q.fallback) throw Error("找不到指定目录项，请刷新后重试");
+          const anchorMissing = index < 0 && !!q.fallback;
+          const offset = anchorMissing ? 0 : (q.offset || Math.floor(index / q.limit) * q.limit);
           return {root:"/home", items:entries.slice(offset, offset+(q.limit ?? entries.length)),
-            total:entries.length, offset, revision};
+            total:entries.length, offset, revision, ...(anchorMissing ? {anchorMissing: true} : {})};
         }
         if (q.host === "lab-b" && q.root === "~")
           return { root: "/second", items: [["other", true]] };
@@ -7166,8 +7167,6 @@ for (const change of ['reordered', 'removed', 'focus', 'switched', 'failure']) {
     const parentCalls = await p.evaluate(() => mock.calls.filter(q => q.root === '/home' && q.op === 'ls').slice(1)
       .map(q => [q.anchor ?? null, q.revision ?? null, q.offset ?? null]));
     const expected = [['board437', 'board', null]];
-    if (['reordered','removed'].includes(change)) expected.push(['board437', null, null]);
-    if (change === 'removed') expected.push([null,null,null]);
     assert.deepEqual(parentCalls, expected);
     if (change === 'switched') {
       assert.equal(await p.inputValue('#jumpPath'), '/second');
