@@ -6,7 +6,7 @@ import { highlightHtml } from "./serial-format.mjs";
 // never over a global "current" panel that another click could change.
 export function createLogView(
   kind,
-  { root, btn, esc, icons, project, address, jump, notify, invalidate, commands, highlights, timestamps, asideDefault = true },
+  { root, btn, esc, icons, project, address, jump, notify, invalidate, commands, highlights, timestamps, autoReconnect, asideDefault = true },
 ) {
   const serial = kind === "serial";
   const content = document.createElement("div");
@@ -47,7 +47,9 @@ export function createLogView(
         'Filter" aria-label="过滤日志" placeholder="筛选日志" spellcheck="false">') +
     cmd("pause", "", "Pause", "暂停跟随") +
     (serial
-      ? btn("serialTimestamp", "", "Clock", "", "为新接收的串口行添加主机时间戳") +
+      ? btn("serialAutoReconnect", "", "RotateCcw", "", "掉线自动重连") +
+        btn("serialRecord", "", "Save", "", "实时录制原始串口日志到本地文件") +
+        btn("serialTimestamp", "", "Clock", "", "为新接收的串口行添加主机时间戳") +
         btn("serialHighlights", "", "Palette", "", "配置串口关键词高亮规则") +
         btn("serialLock", "", "Unlock", "", "锁定为只读，防止误输入") +
         btn("serialClear", "", "Eraser", "", "清空终端显示（保留导出缓冲）") +
@@ -128,12 +130,19 @@ export function createLogView(
     if (!serial || !target?.fit || !shown || filtering()) return;
     if (termHost.clientWidth > 0 && termHost.clientHeight > 0) target.fit.fit();
   }
-  function setPorts(portList, preferredPort = "", preferredBaud = "") {
+  function setPorts(portList, preferredPort = "", preferredBaud = "", labels = {}) {
     if (!serial || !portSelect) return;
     const prev = portSelect.value;
     const ports = Array.isArray(portList) ? portList : [];
+    const map = labels && typeof labels === "object" ? labels : {};
     portSelect.innerHTML = ports.length
-      ? ports.map((p) => '<option value="' + esc(p) + '">' + esc(p) + "</option>").join("")
+      ? ports
+          .map((p) => {
+            const desc = map[p];
+            const text = desc ? p + " · " + desc : p;
+            return '<option value="' + esc(p) + '">' + esc(text) + "</option>";
+          })
+          .join("")
       : '<option value="">无可用端口</option>';
     portSelect.disabled = !ports.length;
     if (ports.includes(prev)) portSelect.value = prev;
@@ -256,11 +265,14 @@ export function createLogView(
             ? "　请重试断开"
             : t.reconnecting
               ? "　重连中…"
-              : t.closed
-                ? "　已断开"
-                : t.locked
-                  ? "　只读"
-                  : "")
+              : t.autoWaiting
+                ? "　等待自动重连…"
+                : t.closed
+                  ? "　已断开"
+                  : t.locked
+                    ? "　只读"
+                    : "") +
+          (t.recordPath ? "　● 录制中" : "")
         : (t.label || project(t)) +
           " · " +
           t.state +
@@ -286,6 +298,22 @@ export function createLogView(
       }
       filterWrap.hidden = !t;
       button("clearSerialFilter").hidden = !isFiltering;
+      const autoBtn = button("serialAutoReconnect");
+      if (autoBtn) {
+        autoBtn.hidden = !t;
+        const autoOn = !!autoReconnect?.();
+        autoBtn.classList.toggle("on", autoOn);
+        autoBtn.setAttribute("aria-pressed", String(autoOn));
+        label(autoBtn, autoOn ? "已开启串口掉线自动重连，点击关闭" : "开启串口掉线自动重连");
+      }
+      const recBtn = button("serialRecord");
+      if (recBtn) {
+        recBtn.hidden = !t;
+        const recOn = !!t?.recordPath;
+        recBtn.classList.toggle("on", recOn);
+        recBtn.setAttribute("aria-pressed", String(recOn));
+        label(recBtn, recOn ? "正在实时录制到 " + t.recordPath + "，点击停止" : "实时录制原始串口日志到本地 .log 文件（不限行数）");
+      }
       const tsBtn = button("serialTimestamp");
       if (tsBtn) {
         tsBtn.hidden = !t;

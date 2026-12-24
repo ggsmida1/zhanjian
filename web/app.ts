@@ -3708,8 +3708,11 @@ async function refreshSerialPorts({ quiet = true } = {}) {
   if (serialPortsBusy || serial) return;
   serialPortsBusy = true;
   try {
-    const list = await io("", "ports");
-    if (!serial) logs.serial.setPorts(list, read("serialPort", ""), read("serialBaud", "115200"));
+    const [list, labels] = await Promise.all([
+      io("", "ports"),
+      io("", "portLabels").catch(() => ({})),
+    ]);
+    if (!serial) logs.serial.setPorts(list, read("serialPort", ""), read("serialBaud", "115200"), labels || {});
   } catch (e) {
     if (!quiet) notify(e, true);
   } finally {
@@ -3807,8 +3810,70 @@ function disposeSerialTerm(s) {
   s.el = null;
 }
 let serialTimestampOn = read("serialTimestamp", false) === true;
+let serialAutoReconnectOn = read("serialAutoReconnect", false) === true;
 let serialHighlightRules = normalizeRules(read("serialHighlights", []));
 let serialHighlightMatcher = buildMatcher(serialHighlightRules);
+function cancelSerialReconnect(s) {
+  if (!s) return;
+  if (s.reconnectTimer) {
+    clearTimeout(s.reconnectTimer);
+    s.reconnectTimer = 0;
+  }
+  s.autoWaiting = false;
+}
+function scheduleSerialReconnect(s, delay = 1500) {
+  if (!s || serial !== s || !s.closed || s.closing || s.closeFailed || !serialAutoReconnectOn) return;
+  cancelSerialReconnect(s);
+  s.autoWaiting = true;
+  logs.serial.status(s);
+  s.reconnectTimer = setTimeout(async () => {
+    s.reconnectTimer = 0;
+    if (serial !== s || !s.closed || s.closing || s.closeFailed || !serialAutoReconnectOn) {
+      s.autoWaiting = false;
+      if (serial === s) logs.serial.status(s);
+      return;
+    }
+    try {
+      const list = await io("", "ports").catch(() => []);
+      if (serial !== s || !s.closed || s.closing || !serialAutoReconnectOn) return;
+      if (Array.isArray(list) && list.includes(s.port)) {
+        const ok = await reconnectSerial({ silent: true });
+        if (ok) return;
+      }
+    } catch {}
+    if (serial === s && s.closed && !s.closing && !s.closeFailed && serialAutoReconnectOn) {
+      scheduleSerialReconnect(s, Math.min(4000, Math.round(delay * 1.4)));
+    } else {
+      s.autoWaiting = false;
+      if (serial === s) logs.serial.status(s);
+    }
+  }, delay);
+}
+async function toggleSerialRecord() {
+  const s = serial;
+  if (!s || s.closing || s.closeFailed) return;
+  if (s.recordPath) {
+    const prev = s.recordPath;
+    s.recordPath = "";
+    try {
+      if (!s.closed) await io(s.id, "recordStop");
+    } catch (e) {
+      notify("停止录制失败 · " + (e?.message || e), true);
+    }
+    logs.serial.status(s);
+    notify("已停止录制：" + prev);
+    return;
+  }
+  if (s.closed) return notify("串口已断开，重连后可开始录制", true);
+  const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
+  const defaultName = "serial-" + s.port.replace(/[^\w.-]+/g, "_") + "-" + stamp + ".log";
+  const picked = await invoke("api", { q: { op: "pickSaveLog", name: defaultName } });
+  if (!picked || serial !== s || s.closed || s.closing) return;
+  await io(s.id, "recordStart", { path: picked });
+  s.recordPath = picked;
+  logs.serial.status(s);
+  notify("已开始实时落盘录制：" + picked);
+}
 function setSerialHighlights(rules) {
   serialHighlightRules = normalizeRules(rules);
   serialHighlightMatcher = buildMatcher(serialHighlightRules);
@@ -3826,11 +3891,19 @@ function attachSerialChannel(s, ch) {
       append(s, s.dec.decode(), true);
       s.closed = true;
       s.inputEpoch++;
-      s.term?.writeln("\r\n\x1b[33m[串口已断开 · 可点顶部「重连」恢复连接]\x1b[0m");
+      s.term?.writeln(
+        serialAutoReconnectOn
+          ? "\r\n\x1b[33m[串口已断开 · 正在等待端口恢复自动重连…]\x1b[0m"
+          : "\r\n\x1b[33m[串口已断开 · 可点顶部「重连」恢复连接]\x1b[0m",
+      );
       if (serial === s) {
-        notify("串口已断开，历史数据仍可导出", true);
+        notify(
+          serialAutoReconnectOn ? "串口已断开，正在等待端口恢复自动重连" : "串口已断开，历史数据仍可导出",
+          true,
+        );
         logs.serial.status(s);
         sceneBadge("serial", "!", true);
+        if (serialAutoReconnectOn) scheduleSerialReconnect(s, 1200);
       }
       return;
     }
@@ -4050,9 +4123,10 @@ function mountSerialTerm(s) {
   for (const chunk of s.earlyBytes) term.write(chunk);
   s.earlyBytes = [];
 }
-async function reconnectSerial() {
+async function reconnectSerial({ silent = false } = {}) {
   const s = serial;
-  if (!s || !s.closed || s.closing || s.closeFailed || s.reconnecting) return;
+  if (!s || !s.closed || s.closing || s.closeFailed || s.reconnecting) return false;
+  cancelSerialReconnect(s);
   const previous = pendingSerial.get(s.port);
   s.reconnecting = true;
   logs.serial.status(s);
@@ -4068,17 +4142,26 @@ async function reconnectSerial() {
   })();
   pendingSerial.set(s.port, task);
   try {
-    if (!(await task)) return;
+    if (!(await task)) return false;
     s.id = id;
     s.closed = false;
+    s.autoWaiting = false;
     s.inputEpoch++;
     s.writes = Promise.resolve();
     attachSerialChannel(s, ch);
+    if (s.recordPath) {
+      await io(s.id, "recordStart", { path: s.recordPath }).catch((e) => {
+        s.recordPath = "";
+        notify("重连后恢复录制失败 · " + (e?.message || e), true);
+      });
+    }
     s.term?.writeln("\r\n\x1b[32m[已重新连接 " + s.port + " · " + s.baud + "]\x1b[0m");
     sceneBadge("serial", "●", false);
     if (dock.visible("serial") && !logs.serial.isFiltering()) s.term?.focus();
+    return true;
   } catch (e) {
-    notify("串口重连失败 · " + (e?.message || e), true);
+    if (!silent) notify("串口重连失败 · " + (e?.message || e), true);
+    return false;
   } finally {
     if (pendingSerial.get(s.port) === task) pendingSerial.delete(s.port);
     s.reconnecting = false;
@@ -4647,6 +4730,8 @@ async function action(a, v = "", trigger = null) {
       "断开",
       async () => {
         if (serial !== s || s.closing) return;
+        cancelSerialReconnect(s);
+        s.recordPath = "";
         s.inputEpoch++;
         s.closing = true;
         try {
@@ -4688,6 +4773,21 @@ async function action(a, v = "", trigger = null) {
     return;
   }
   if (a === "serialReconnect") return reconnectSerial();
+  if (a === "serialAutoReconnect") {
+    serialAutoReconnectOn = !serialAutoReconnectOn;
+    put("serialAutoReconnect", serialAutoReconnectOn);
+    if (serial) {
+      if (serialAutoReconnectOn && serial.closed && !serial.closing && !serial.closeFailed) {
+        scheduleSerialReconnect(serial, 600);
+      } else if (!serialAutoReconnectOn) {
+        cancelSerialReconnect(serial);
+      }
+      logs.serial.status(serial);
+    }
+    notify(serialAutoReconnectOn ? "已开启串口掉线自动重连" : "已关闭串口掉线自动重连");
+    return;
+  }
+  if (a === "serialRecord") return toggleSerialRecord();
   if (a === "serialTimestamp") {
     serialTimestampOn = !serialTimestampOn;
     put("serialTimestamp", serialTimestampOn);
@@ -5253,6 +5353,7 @@ const logs = Object.fromEntries(["build", "serial"].map(kind => [kind, createLog
   commands: kind === "serial" ? getSerialCommands : undefined,
   highlights: kind === "serial" ? () => serialHighlightMatcher : undefined,
   timestamps: kind === "serial" ? () => serialTimestampOn : undefined,
+  autoReconnect: kind === "serial" ? () => serialAutoReconnectOn : undefined,
   asideDefault: kind === "serial" ? read("serialAside", true) !== false : true,
 })]));
 logs.serial.setPorts([], read("serialPort", ""), read("serialBaud", "115200"));

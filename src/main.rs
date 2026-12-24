@@ -113,6 +113,31 @@ fn request(q: Value) -> Result<Value, String> {
             "#]).output().map_err(error)?;
         return serde_json::from_slice(&result.stdout).map_err(error);
     }
+    if q["op"] == "pickSaveLog" {
+        let suggested = q["name"].as_str().unwrap_or("serial.log");
+        let safe: String = suggested
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        let file_name = if safe.is_empty() { "serial.log".to_string() } else { safe };
+        let script = format!(
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); \
+             Add-Type -AssemblyName System.Windows.Forms; \
+             $f=New-Object System.Windows.Forms.SaveFileDialog; \
+             $f.Filter='Log files (*.log)|*.log|Text files (*.txt)|*.txt|All files (*.*)|*.*'; \
+             $f.DefaultExt='log'; \
+             $f.FileName='{file_name}'; \
+             if ($f.ShowDialog() -eq 'OK') {{ [Console]::Write($f.FileName) }}"
+        );
+        let result = Command::new("powershell.exe")
+            .creation_flags(0x08000000)
+            .args(["-NoLogo", "-NoProfile", "-Sta", "-Command", &script])
+            .output()
+            .map_err(error)?;
+        return Ok(json!(String::from_utf8_lossy(&result.stdout)
+            .trim_start_matches('\u{feff}')
+            .trim()));
+    }
     if q["op"] == "browse" {
         let result=Command::new("powershell.exe").creation_flags(0x08000000).args(["-NoLogo","-NoProfile","-Sta","-Command",r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8; $f=(New-Object -ComObject Shell.Application).BrowseForFolder(0,'Select project directory',0x51,0); if($f){[Console]::Write($f.Self.Path)}"#]).output().map_err(error)?;
         return Ok(json!(String::from_utf8_lossy(&result.stdout)
@@ -170,12 +195,14 @@ async fn build_download(q: Value, progress: Channel<u64>) -> Result<String, Stri
     .await
     .map_err(error)?
 }
+type Recorder = Arc<Mutex<Option<std::fs::File>>>;
 struct Session {
     write: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     stop: Arc<AtomicBool>,
     serial_released: Option<std::sync::mpsc::Receiver<()>>,
+    recorder: Recorder,
     // Let the writer and master close first, then wake a still-blocked reader.
     reader: ReaderGuard,
 }
@@ -264,6 +291,7 @@ fn serial_session(
         child: None,
         stop,
         serial_released: Some(rx),
+        recorder: Arc::new(Mutex::new(None)),
         reader: ReaderGuard(None),
     };
     (session, Box::new(reader))
@@ -355,10 +383,12 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             master: Some(pair.master),
             child: Some(killer),
             serial_released: None,
+            recorder: Arc::new(Mutex::new(None)),
             reader: ReaderGuard(None),
             stop: stop.clone(),
         }
     };
+    let recorder = session.recorder.clone();
     {
         let mut map = store.lock().unwrap();
         if remote::closing() {
@@ -385,7 +415,7 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             drop(master);
         });
     }
-    start_reader(read, stop, ch, id, store, q["port"].is_string());
+    start_reader(read, stop, ch, id, store, q["port"].is_string(), recorder);
     Ok(())
 }
 fn start_reader(
@@ -395,12 +425,14 @@ fn start_reader(
     id: String,
     store: Store,
     serial: bool,
+    recorder: Recorder,
 ) {
     let reading = Arc::new(Mutex::new(false));
     let active = reading.clone();
     let (registry, key, token) = (store.clone(), id.clone(), stop.clone());
     let reader = thread::spawn(move || {
         let mut buf = [0; 16384];
+        let mut dirty = false;
         loop {
             {
                 let mut reading = active.lock().unwrap();
@@ -414,12 +446,34 @@ fn start_reader(
             match result {
                 Ok(0) => break,
                 Ok(n) => {
+                    if let Ok(mut guard) = recorder.lock() {
+                        if let Some(file) = guard.as_mut() {
+                            if file.write_all(&buf[..n]).is_ok() {
+                                dirty = true;
+                            }
+                        }
+                    }
                     if ch.send(STANDARD.encode(&buf[..n])).is_err() {
                         break;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    if dirty {
+                        if let Ok(mut guard) = recorder.lock() {
+                            if let Some(file) = guard.as_mut() {
+                                let _ = file.flush();
+                            }
+                        }
+                        dirty = false;
+                    }
+                    continue;
+                }
                 Err(_) => break,
+            }
+        }
+        if let Ok(mut guard) = recorder.lock() {
+            if let Some(mut file) = guard.take() {
+                let _ = file.flush();
             }
         }
         drop(read);
@@ -470,6 +524,32 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
                 .map(|v| json!(v.into_iter().map(|p| p.port_name).collect::<Vec<_>>()))
                 .map_err(error);
         }
+        if q["op"] == "portLabels" {
+            return serialport::available_ports()
+                .map(|v| {
+                    let mut labels = serde_json::Map::new();
+                    for p in v {
+                        if let serialport::SerialPortType::UsbPort(usb) = p.port_type {
+                            let label = usb
+                                .product
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    usb.manufacturer
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                });
+                            if let Some(text) = label {
+                                labels.insert(p.port_name, json!(text));
+                            }
+                        }
+                    }
+                    Value::Object(labels)
+                })
+                .map_err(error);
+        }
         let id = q["id"].as_str().ok_or("缺少会话")?;
         if q["op"] == "close" {
             close_session(&store, id, Duration::from_millis(500))?;
@@ -477,6 +557,36 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
         }
         let mut map = store.lock().unwrap();
         let s = map.get_mut(id).ok_or("连接已断开")?;
+        if q["op"] == "recordStart" {
+            let path = q["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .ok_or("缺少录制文件路径")?
+                .to_owned();
+            let recorder = s.recorder.clone();
+            drop(map);
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(error)?;
+            let mut guard = recorder.lock().unwrap();
+            if let Some(mut prev) = guard.take() {
+                let _ = prev.flush();
+            }
+            *guard = Some(file);
+            return Ok(json!(true));
+        }
+        if q["op"] == "recordStop" {
+            let recorder = s.recorder.clone();
+            drop(map);
+            let mut guard = recorder.lock().unwrap();
+            if let Some(mut file) = guard.take() {
+                file.flush().map_err(error)?;
+            }
+            return Ok(json!(true));
+        }
         if let Some(t) = q["text"].as_str() {
             // An SSH peer can stop reading indefinitely. Never hold the session
             // registry while waiting for that peer or for another writer.
@@ -687,19 +797,64 @@ mod tests {
         assert!(store.try_lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn serial_recorder_streams_bytes_and_closes_cleanly() {
+        let path = std::env::temp_dir().join(format!(
+            "workbench-serial-rec-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (pipe_r, mut pipe_w) = std::io::pipe().unwrap();
+        let store = Store::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (session, reader) = serial_session(pipe_r, std::io::sink(), stop.clone());
+        let recorder = session.recorder.clone();
+        store.lock().unwrap().insert("rec".into(), session);
+        let (eof_tx, eof_rx) = mpsc::channel();
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                if s.trim_matches('"').is_empty() {
+                    let _ = eof_tx.send(());
+                }
+            }
+            Ok(())
+        });
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            *recorder.lock().unwrap() = Some(file);
+        }
+        start_reader(reader, stop, ch, "rec".into(), store.clone(), true, recorder.clone());
+        pipe_w.write_all(b"boot ok\nline 2\n").unwrap();
+        drop(pipe_w);
+        eof_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(recorder.lock().unwrap().is_none());
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(content, "boot ok\nline 2\n");
+    }
+
     fn fake_terminal(read: impl Read + Send + 'static, ch: Channel<String>) -> Store {
         let store = Store::default();
         let stop = Arc::new(AtomicBool::new(false));
+        let recorder = Arc::new(Mutex::new(None));
         let session = Session {
             write: Arc::new(Mutex::new(Box::new(std::io::sink()))),
             master: None,
             child: None,
             serial_released: None,
+            recorder: recorder.clone(),
             reader: ReaderGuard(None),
             stop: stop.clone(),
         };
         store.lock().unwrap().insert("pty".into(), session);
-        start_reader(Box::new(read), stop, ch, "pty".into(), store.clone(), false);
+        start_reader(Box::new(read), stop, ch, "pty".into(), store.clone(), false, recorder);
         store
     }
 
