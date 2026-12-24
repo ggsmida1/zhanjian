@@ -9180,6 +9180,8 @@ test("diagnostics panel reports active workspaces, models, caches and reclaims i
   const before = await p.innerText("dialog");
   assert.match(before, /2 工程/);
   assert.match(before, /Git 共享缓存/);
+  assert.match(before, /操作耗时 · 目录：最近 \d+ ms · 中位 \d+ ms/);
+  assert.match(before, /操作耗时 · 读文件：最近 \d+ ms/);
   await p.locator('dialog [type=submit]').click();
   assert.match(await p.innerText("#toast"), /已清理：释放 1 个闲置工程/);
 });
