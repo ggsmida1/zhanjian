@@ -530,7 +530,7 @@ function footer() {
   const p = ed.getPosition();
   const cursorText = p ? "　行 " + p.lineNumber + "，列 " + p.column + "　 UTF-8　" : "";
   const key =
-    (w ? (w.git?.status || "Git") : "") +
+    (w ? identity(w) + ":" + (w.git?.status || "Git") : "") +
     "|" + (w?.file?.dirty ? "1" : "0") +
     "|" + (serial ? serial.port + ":" + serial.name + ":" + (w && serial.key !== identity(w) ? "1" : "0") : "") +
     "|" + (left ? "1" : "0") +
@@ -3329,6 +3329,7 @@ const gitPanel = createGitPanel({
     gitPopup?.updateHint?.();
     const button = $("status").querySelector('[data-action="git"]');
     if (!button) return;
+    lastFooterKey = "";
     button.title = status;
     button.setAttribute("aria-label", status);
     button.querySelector("span").textContent = status;
