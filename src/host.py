@@ -1637,6 +1637,8 @@ def task(q, root):
         proc.stdin.close()
         return ident
     if not folder.exists():
+        if q['op'] == 'cleanBuild':
+            return True
         raise ValueError('找不到对应的构建任务')
     # Older builds did not store a project path.
     project = folder/'project'
@@ -1644,6 +1646,11 @@ def task(q, root):
         raise ValueError('构建日志不属于当前工程')
     done = folder/'exit'
     pulse = folder/'pulse'
+    if q['op'] == 'cleanBuild':
+        if not done.exists():
+            raise ValueError('只能清理已结束的构建日志')
+        shutil.rmtree(folder)
+        return True
     if q['op'] == 'stop':
         if done.exists():
             return dict(stopped=False, alreadyFinished=True, code=int(done.read_text()))
@@ -1839,7 +1846,7 @@ def handle(q, cache=None, cancelled=None):
     root = Path(q['root']).expanduser()
     if op == 'search':
         return search(root, q, cancelled)
-    if op in ('poll', 'stop') and root.is_absolute():
+    if op in ('poll', 'stop', 'cleanBuild') and root.is_absolute():
         return task(q, root.resolve())
     if not root.is_absolute() or not root.is_dir():
         raise ValueError('请输入存在的工程绝对路径')

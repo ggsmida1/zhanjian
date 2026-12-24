@@ -58,7 +58,7 @@ export function createLogView(
     "</div>" +
     (serial ? '<div class="serialTerm" hidden></div>' : "") +
     '<div class="logOutput" tabindex="0"></div><div class="logEmpty"></div>' +
-    (serial ? "" : '<div class="firstIssue"></div>') +
+    (serial ? "" : '<div class="issueList" hidden></div><div class="firstIssue"></div>') +
     "</div>" +
     (serial
       ? '<div class="logAside serialAside">' +
@@ -82,7 +82,9 @@ export function createLogView(
         "</div>"
       : '<div class="logAside"><div class="line logTitle">' +
         icons.History +
-        '任务记录</div><div class="logItems"></div></div>');
+        '任务记录<span class="grow"></span>' +
+        btn("cleanBuilds", "", "Trash2", "", "清理当前工程已结束的旧构建日志") +
+        '</div><div class="logItems"></div></div>');
   const find = (selector) => content.querySelector(selector);
   const button = (name) => find('[data-action="' + name + '"]');
   const output = find(".logOutput"),
@@ -99,8 +101,11 @@ export function createLogView(
     scratch = find("#serialScratch");
   const empty = find(".logEmpty"),
     items = find(".logItems"),
+    issueList = find(".issueList"),
     issue = find(".firstIssue");
   let showBar = false,
+    issuesOpen = false,
+    issuesErrorsOnly = false,
     asideOpen = serial ? !!asideDefault : true,
     connectingQuick = false;
   if (serial) {
@@ -316,10 +321,48 @@ export function createLogView(
       termHost.classList.toggle("serialLocked", locked);
     } else {
       button("bspRepeat").hidden = !t?.spec || t.code == null;
-      issue.hidden = !t?.first;
-      if (t?.first && issue.dataset.id !== t.id) {
-        issue.dataset.id = t.id;
-        issue.innerHTML = btn("first", "首错 · " + t.first, "ArrowUpRight", "row bad", t.first);
+      const cleanBtn = button("cleanBuilds");
+      if (cleanBtn) cleanBtn.hidden = !tasks.some((item) => item.code != null);
+      const listAll = t?.issues || [];
+      const errCount = listAll.filter((x) => x.error).length;
+      const warnCount = listAll.length - errCount;
+      const sig = (t?.id || "") + ":" + (t?.first || "") + ":" + listAll.length + ":" + Number(issuesOpen) + ":" + Number(issuesErrorsOnly);
+      issue.hidden = !t?.first && !listAll.length;
+      if (!issue.hidden && issue.dataset.sig !== sig) {
+        issue.dataset.sig = sig;
+        const summaryLabel = errCount && warnCount
+          ? `${errCount} 错 / ${warnCount} 警`
+          : errCount
+            ? `${errCount} 错`
+            : `${warnCount} 警`;
+        issue.innerHTML =
+          '<div class="line issueBar">' +
+          (t?.first ? btn("first", "首错 · " + t.first, "ArrowUpRight", "row bad grow", t.first) : '<span class="grow"></span>') +
+          (listAll.length
+            ? btn("toggleIssues", "全部问题 (" + summaryLabel + ")", "TriangleAlert", issuesOpen ? "on" : "", "展开或收起全部编译报错与警告")
+            : "") +
+          "</div>";
+      }
+      if (issueList) {
+        issueList.hidden = !issuesOpen || !listAll.length;
+        if (!issueList.hidden && issueList.dataset.sig !== sig) {
+          issueList.dataset.sig = sig;
+          const visibleIssues = issuesErrorsOnly ? listAll.filter((x) => x.error) : listAll;
+          issueList.innerHTML =
+            '<div class="line issueHead"><strong>编译诊断（' + visibleIssues.length + ' / ' + listAll.length + '）</strong><span class="grow"></span>' +
+            (errCount && warnCount
+              ? btn("filterIssues", issuesErrorsOnly ? "仅看错误" : "全部", "ListFilter", issuesErrorsOnly ? "on" : "", "切换仅显示错误或全部诊断")
+              : "") +
+            btn("toggleIssues", "", "X", "", "收起诊断列表") +
+            '</div><div class="issueRows">' +
+            visibleIssues.map((x, idx) =>
+              '<button type="button" class="row issueRow ' + (x.error ? "bad" : "warn") +
+              '" data-issue-index="' + listAll.indexOf(x) + '" title="' + esc(x.line) + '">' +
+              '<span class="issueTag">' + (x.error ? "ERR" : "WARN") + '</span>' +
+              '<span class="ellipsis grow">' + esc(x.path + ":" + x.row + "  " + x.line) + "</span></button>"
+            ).join("") +
+            "</div>";
+        }
       }
       const stopBtn = button("stopBuild");
       const canStop =
@@ -483,6 +526,15 @@ export function createLogView(
     const row = e.target.closest("[data-row]");
     if (row && target) jump(entries[+row.dataset.row], target).catch(notify);
   };
+  if (issueList) {
+    issueList.onclick = (e) => {
+      const row = e.target.closest("[data-issue-index]");
+      if (row && target?.issues) {
+        const item = target.issues[+row.dataset.issueIndex];
+        if (item) jump(item.line, target).catch(notify);
+      }
+    };
+  }
   input.oninput = () => {
     if (serial) {
       update();
@@ -556,6 +608,16 @@ export function createLogView(
     fit: fitTerm,
     status(t) {
       if (shown && (target === t || !serial)) update();
+    },
+    toggleIssues() {
+      if (serial) return;
+      issuesOpen = !issuesOpen;
+      update();
+    },
+    toggleIssuesFilter() {
+      if (serial) return;
+      issuesErrorsOnly = !issuesErrorsOnly;
+      update();
     },
     redraw() {
       if (shown && target && (!serial || filtering())) draw();

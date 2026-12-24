@@ -34,3 +34,10 @@ test("log cap retains first diagnostic and recent output",()=>{
   assert.equal(t.characters,t.lines.reduce((n,l)=>n+l.length+1,0));
   assert.ok(t.characters<=8388608);
 });
+test("collects deduplicated errors and warnings in issues while preserving first error",()=>{
+  const t=task();
+  bufferLog(t,"drv.c:10:2: warning: unused var\na.c:2:1: error: boom\na.c:2:1: error: boom\nb.c:7:4: error: fail2\n",true);
+  assert.equal(t.first,"a.c:2:1: error: boom");
+  assert.equal(t.issues.length,3);
+  assert.deepEqual(t.issues.map(x=>[x.path,x.row,x.error]),[["drv.c",10,false],["a.c",2,true],["b.c",7,true]]);
+});

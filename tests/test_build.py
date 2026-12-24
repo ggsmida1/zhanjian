@@ -163,3 +163,17 @@ class BuildTests(unittest.TestCase):
         (self.folder/'pid').write_text(json.dumps({'runner': 999999, 'child': 999999, 'pgid': None}), encoding='utf8')
         with self.assertRaisesRegex(ValueError, '心跳已超时'):
             self.request('stop')
+
+    def test_clean_build_deletes_finished_and_blocks_running(self):
+        self.folder.mkdir(parents=True)
+        (self.folder/'project').write_text(str(self.root), encoding='utf8')
+        (self.folder/'output').write_text('log', encoding='utf8')
+        with self.assertRaisesRegex(ValueError, '已结束'):
+            self.request('cleanBuild')
+        (self.folder/'exit').write_text('0', encoding='utf8')
+        with self.assertRaises(ValueError):
+            self.request('cleanBuild', root=str(self.home))
+        self.assertTrue(self.request('cleanBuild'))
+        self.assertFalse(self.folder.exists())
+        # Idempotent when already removed.
+        self.assertTrue(self.request('cleanBuild'))

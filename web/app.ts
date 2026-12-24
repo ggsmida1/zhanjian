@@ -3239,20 +3239,84 @@ async function startBuild(x, spec = null, command = "") {
     buildPanel.update();
   }
 }
+const buildHistoryKey = "buildCustomHistory.v1";
+function getBuildHistory(x) {
+  const all = read(buildHistoryKey, {});
+  const list = all[identity(x)];
+  return Array.isArray(list) ? list.filter((s) => typeof s === "string" && s.trim()) : [];
+}
+function recordBuildHistory(x, cmd) {
+  const clean = String(cmd || "").trim();
+  if (!clean) return;
+  const all = read(buildHistoryKey, {});
+  const k = identity(x);
+  const prev = Array.isArray(all[k]) ? all[k] : [];
+  all[k] = [clean, ...prev.filter((s) => s !== clean)].slice(0, 8);
+  put(buildHistoryKey, all);
+}
 function build() {
   if (!w) return projects();
   const x = w;
+  const hist = getBuildHistory(x);
   form(
     "启动编译",
     "<p>" +
       esc(address(x)) +
       "<br>" +
       (x.host ? "独立 bash -lc" : "本地 PowerShell") +
-      ' · 先保存改动。关闭输出不会终止任务。</p><textarea name=command rows=5 required placeholder="输入完整构建命令，包括所需的环境初始化"></textarea>',
+      ' · 先保存改动。关闭输出不会终止任务。</p><textarea name=command rows=5 required placeholder="输入完整构建命令，包括所需的环境初始化"></textarea>' +
+      (hist.length
+        ? '<div class="buildHistory"><small class="dim">本工程近期自定义命令（点击填入）</small>' +
+          hist.map((c, i) => btn("pickBuildCmd", c, "History", "row", c, String(i))).join("") +
+          "</div>"
+        : ""),
     "在 " + project(x) + " 运行",
     async (d) => {
       if (!d.command.trim()) return false;
+      recordBuildHistory(x, d.command);
       return startBuild(x, null, d.command);
+    },
+  );
+  for (const el of dialog.querySelectorAll('[data-action="pickBuildCmd"]')) {
+    el.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const area = dialog.querySelector("textarea[name=command]");
+      if (area) {
+        area.value = hist[+el.dataset.value] || "";
+        area.focus();
+      }
+    };
+  }
+}
+function cleanProjectBuilds() {
+  if (!w) return;
+  const x = w;
+  const finished = projectTasks().filter((t) => t.code != null);
+  if (!finished.length) return notify("当前工程没有可清理的已结束构建日志");
+  form(
+    "清理已结束构建日志",
+    "<p>将删除本工程 " + finished.length + " 条已结束构建记录及其主机日志目录（运行中的任务不受影响）。</p>",
+    "清理 " + finished.length + " 条日志",
+    async () => {
+      let removed = 0;
+      for (const t of finished) {
+        try {
+          await api(t, "cleanBuild", "", { id: t.id });
+          const idx = tasks.indexOf(t);
+          if (idx >= 0) tasks.splice(idx, 1);
+          if (active === t) active = projectTasks()[0] || null;
+          removed++;
+        } catch {
+          /* Keep entries whose host log could not be deleted. */
+        }
+      }
+      persist();
+      updateTaskBadge();
+      if (dock.visible("build")) logs.build.bind(active, true, projectTasks());
+      buildPanel.update();
+      dialog.close();
+      notify("已清理 " + removed + " 条已结束构建日志");
     },
   );
 }
@@ -4752,6 +4816,9 @@ async function action(a, v = "", trigger = null) {
     return poll(active);
   }
   if (a === "stopBuild" && active) return confirmStopBuild(active);
+  if (a === "toggleIssues") return logs.build.toggleIssues();
+  if (a === "filterIssues") return logs.build.toggleIssuesFilter();
+  if (a === "cleanBuilds") return cleanProjectBuilds();
   if (a === "first" && active?.first) return jump(active.first);
   if (a === "pause") return logs[v].pause();
   if (a === "export") return logs[v].download();

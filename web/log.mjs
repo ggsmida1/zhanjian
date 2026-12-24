@@ -17,7 +17,19 @@ export function bufferLog(t, text, flush = false) {
   for (let l of a) {
     l = tail(l);
     l = l.replace(/\x1b\[[\d;]*m/g, "");
-    if (!t.serial && !t.first && diag(l)?.error) t.first = l;
+    if (!t.serial) {
+      const hit = diag(l);
+      if (hit) {
+        if (!t.first && hit.error) t.first = l;
+        t.issues ??= [];
+        t.issueKeys ??= new Set();
+        const key = `${hit.path}:${hit.line}:${hit.column}:${hit.error ? "e" : "w"}`;
+        if (t.issues.length < 300 && !t.issueKeys.has(key)) {
+          t.issueKeys.add(key);
+          t.issues.push({ line: l, error: !!hit.error, path: hit.path, row: hit.line, col: hit.column });
+        }
+      }
+    }
     if (t.spec && (l.startsWith("日志 ") || l.startsWith("固件 "))) {
       const path = l.slice(3);
       if (path.startsWith(t.spec.folder + "/")) {
