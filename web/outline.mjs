@@ -196,6 +196,7 @@ export function extractOutline(text, path = "") {
 
   // Default: C / C++ / Header parser
   const state = { inComment: false };
+  let prevTrimmed = "";
   for (let i = 0; i < lines.length; i++) {
     const clean = stripCComments(lines[i], state);
     const trimmed = clean.trim();
@@ -203,20 +204,32 @@ export function extractOutline(text, path = "") {
 
     // Function-like #define macro
     const mac = /^#\s*define\s+([A-Za-z_]\w*)\s*\(/.exec(trimmed);
-    if (mac) { push("macro", mac[1], i + 1); continue; }
-    if (trimmed.startsWith("#")) continue;
+    if (mac) { push("macro", mac[1], i + 1); prevTrimmed = ""; continue; }
+    if (trimmed.startsWith("#")) { prevTrimmed = ""; continue; }
 
     // Top-level struct / union / enum / class
     const typeMatch = /^(?:typedef\s+)?(struct|union|enum|class)\s+([A-Za-z_]\w*)\s*(?::[^{;]+)?\{/.exec(trimmed);
-    if (typeMatch) { push(typeMatch[1], typeMatch[2], i + 1); continue; }
+    if (typeMatch) { push(typeMatch[1], typeMatch[2], i + 1); prevTrimmed = trimmed; continue; }
 
     // Function definition at column 0 or light indentation (C/C++ methods)
-    if (!/^[ \t]{0,4}\S/.test(clean) || trimmed.endsWith(";")) continue;
+    const leadingControl = /^(?:if|else|for|while|switch|do|return|catch|case|goto)\b/.test(trimmed);
+    if (leadingControl || !/^[ \t]{0,4}\S/.test(clean) || trimmed.endsWith(";")) {
+      prevTrimmed = trimmed;
+      continue;
+    }
     const fnMatch = /([A-Za-z_~][\w:~]*)\s*\([^;]*$/.exec(trimmed);
-    if (!fnMatch) continue;
+    if (!fnMatch) { prevTrimmed = trimmed; continue; }
     const name = fnMatch[1];
-    if (C_CONTROL.has(name) || name.startsWith("~") && name.length === 1) continue;
-    // Confirm opening brace on this line or within next 3 lines (multi-line parameter list)
+    if (C_CONTROL.has(name) || (name.startsWith("~") && name.length === 1)) {
+      prevTrimmed = trimmed;
+      continue;
+    }
+    const prefix = trimmed.slice(0, fnMatch.index).trim();
+    if (prefix.includes("(") || prefix.includes("=") || prefix.endsWith(".") || prefix.endsWith("->")) {
+      prevTrimmed = trimmed;
+      continue;
+    }
+    // Confirm opening brace on this line or within next 4 lines (multi-line parameter list)
     let hasBrace = trimmed.includes("{");
     if (!hasBrace) {
       let seenSemi = false;
@@ -226,14 +239,22 @@ export function extractOutline(text, path = "") {
         if (next.includes("{")) { hasBrace = true; break; }
         if (next.includes(";")) { seenSemi = true; break; }
       }
-      if (seenSemi) continue;
+      if (seenSemi) { prevTrimmed = trimmed; continue; }
     }
-    if (!hasBrace) continue;
-    // Reject obvious assignments or macro calls like foo(x) = ...
-    const prefix = trimmed.slice(0, fnMatch.index).trim();
-    if (!prefix && !name.includes("::") && !/^[A-Z0-9_]+$/.test(name)) continue;
-    if (prefix.includes("=") || prefix.endsWith(".") || prefix.endsWith("->")) continue;
+    if (!hasBrace) { prevTrimmed = trimmed; continue; }
+    // Allow Linux kernel two-line style: return type on previous line, name at col 0
+    const kernelSplit =
+      !prefix &&
+      !/^\s/.test(clean) &&
+      !!prevTrimmed &&
+      !/[;{}()=:]/.test(prevTrimmed) &&
+      /[A-Za-z0-9_*]$/.test(prevTrimmed);
+    if (!prefix && !kernelSplit && !name.includes("::") && !/^[A-Z0-9_]+$/.test(name)) {
+      prevTrimmed = trimmed;
+      continue;
+    }
     push("fn", name, i + 1);
+    prevTrimmed = trimmed;
   }
   return items;
 }

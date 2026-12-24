@@ -390,6 +390,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     gesture = { el, pointer: e.pointerId, id: el.dataset.drag, x: e.clientX, y: e.clientY };
     el.setPointerCapture(e.pointerId);
   }
+  let dragFrame = 0;
   function drag(e) {
     if (!gesture || gesture.pointer !== e.pointerId) return;
     const { el, id, x, y } = gesture;
@@ -398,7 +399,12 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
         h = el.axis === "x";
       const pos = h ? e.clientX - rect.left - el.rect.x : e.clientY - rect.top - el.rect.y;
       el.split.ratio = Math.max(0.08, Math.min(0.92, pos / (h ? el.rect.width : el.rect.height)));
-      draw();
+      if (!dragFrame) {
+        dragFrame = requestAnimationFrame(() => {
+          dragFrame = 0;
+          draw();
+        });
+      }
       return;
     }
     if (!gesture.moving) {
@@ -423,6 +429,11 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     cancel();
     if (!canChange()) return;
     if (!id) {
+      if (dragFrame) {
+        cancelAnimationFrame(dragFrame);
+        dragFrame = 0;
+        draw();
+      }
       persistSize(el);
       return;
     }

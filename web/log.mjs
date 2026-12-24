@@ -1,4 +1,10 @@
 import { diagnostic as diag } from "./diagnostic.mjs";
+const ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const pad2 = (n) => (n < 10 ? "0" + n : String(n));
+function clockPrefix() {
+  const d = new Date();
+  return "[" + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds()) + "] ";
+}
 export function bufferLog(t, text, flush = false) {
   let a = (t.carry + text).split(/\r?\n/);
   t.carry = a.pop() || "";
@@ -14,9 +20,10 @@ export function bufferLog(t, text, flush = false) {
   };
   t.carry = tail(t.carry);
   t.characters ??= 0;
+  const prefix = t.serial && a.length ? clockPrefix() : "";
   for (let l of a) {
     l = tail(l);
-    l = l.replace(/\x1b\[[\d;]*m/g, "");
+    l = l.replace(ANSI_RE, "").replace(/\r/g, "");
     if (!t.serial) {
       const hit = diag(l);
       if (hit) {
@@ -40,9 +47,7 @@ export function bufferLog(t, text, flush = false) {
           (t.outputs ??= {}).artifacts = relative;
       }
     }
-    t.lines.push(
-      t.serial ? "[" + new Date().toLocaleTimeString() + "] " + l : l,
-    );
+    t.lines.push(t.serial ? prefix + l : l);
     t.characters += t.lines.at(-1).length + 1;
   }
   if (t.lines.length > 150000 || t.characters > 8388608) {
@@ -50,6 +55,7 @@ export function bufferLog(t, text, flush = false) {
     while (t.lines.length - count > 120000 || t.characters > 6291456)
       t.characters -= t.lines[count++].length + 1;
     t.lines.splice(0, count);
+    t.trimSeq = (t.trimSeq || 0) + 1;
     t.trimmed = true;
   }
   if (flush) t.finalNewline = text.endsWith("\n") || (!text && !a.length);
