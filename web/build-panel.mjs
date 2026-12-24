@@ -11,7 +11,7 @@ const command = s => ["./build.sh", s.action, s.module, "-j", s.jobs, s.dry && "
 export const taskLabel = s => (s.dry ? "试运行 · " : "") + (s.module || labels[s.action]) +
   (s.action === "target" ? " (Target)" : "") + " · " + s.branch + " / " + s.variant;
 
-export function createBuildPanel({pane, api, btn, esc, icons, form, download, fileSize, start, active, current, busy}) {
+export function createBuildPanel({pane, api, btn, esc, icons, form, download, fileSize, start, stop, active, current, busy}) {
   const box = document.createElement("div");
   box.id = "buildControls";
   pane.querySelector(".logAside").prepend(box);
@@ -51,6 +51,13 @@ export function createBuildPanel({pane, api, btn, esc, icons, form, download, fi
       b.disabled = invalid || missing || pending;
     }
     find(".buildRun .primary span").textContent = pending ? "任务进行中" : "开始编译";
+    const stopBtn = find("[data-action=bspStop]");
+    if (stopBtn) {
+      const running = typeof pending === "object" && pending;
+      stopBtn.hidden = !running;
+      stopBtn.disabled = !!running?.stopping;
+      stopBtn.querySelector("span").textContent = running?.stopping ? "停止中…" : "停止";
+    }
     const idle = pane.querySelector(".logEmpty");
     if (!idle.hidden) {
       idle.innerHTML = icons.Hammer + "<h2>" + esc(selected.branch) + " · " + esc(selected.variant) +
@@ -82,7 +89,9 @@ export function createBuildPanel({pane, api, btn, esc, icons, form, download, fi
         esc(saved.module || "") + '">' + option("module") + (dual ? option("target") : "") + '</div>' : "") +
       '<h3>固件</h3>' + group(firmware) +
       '<code class="buildCommand"></code><div class="buildRun">' +
-      button("bspRun","试运行","","","dry","仅执行脚本的 --dry-run") + button("bspRun","开始编译","Play","primary","start") +
+      button("bspRun","试运行","","","dry","仅执行脚本的 --dry-run") +
+      button("bspRun","开始编译","Play","primary","start") +
+      button("bspStop","停止","Square","bad","","停止当前配置的编译任务") +
       '</div><div class="buildLinks">' + button("bspFiles","日志","FolderOpen","","logs") +
       button("bspFiles","产物","FolderOpen","","artifacts") + button("build","自定义","Terminal") + '</div></div>';
     choose(actions.includes(saved.action) ? saved.action : "incremental");
@@ -182,6 +191,11 @@ export function createBuildPanel({pane, api, btn, esc, icons, form, download, fi
       return browse({x,spec},output || v);
     }
     if (a === "bspRun") return run({...state(),dry:v==="dry"});
+    if (a === "bspStop" && stop) {
+      const running = busy(x, state());
+      if (typeof running === "object" && running) return stop(running);
+      return;
+    }
     if (a === "bspRepeat" && active()?.spec) {
       const spec = active().spec;
       const config = configs.find(c => c.folder === spec.folder && c.sdk === spec.sdk);

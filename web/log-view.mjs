@@ -32,6 +32,7 @@ export function createLogView(
       ? btn("serialReconnect", "重连", "Plug", "primary", "重新连接当前串口") +
         cmd("unplug", "断开", "Unplug")
       : cmd("poll", "重连", "RefreshCw") +
+        btn("stopBuild", "停止", "Square", "bad", "停止当前编译任务", kind) +
         cmd("build", "", "Plus", "自定义命令") +
         cmd("bspRepeat", "再次运行", "RotateCcw")) +
     '<small class="bad logTrim" role="status">日志已截断</small><span class="grow"></span>' +
@@ -252,7 +253,12 @@ export function createLogView(
                 : t.locked
                   ? "　只读"
                   : "")
-        : (t.label || project(t)) + " · " + t.state + (t.code != null ? " (" + t.code + ")" : "") + " · " + t.time;
+        : (t.label || project(t)) +
+          " · " +
+          t.state +
+          (t.code != null && !t.stopped ? " (" + t.code + ")" : "") +
+          " · " +
+          t.time;
     state.title = t && !serial ? t.error || address(t) + " · " + t.time : state.textContent;
     if (serial) {
       const sendBar = root.querySelector("#send");
@@ -297,6 +303,18 @@ export function createLogView(
         issue.dataset.id = t.id;
         issue.innerHTML = btn("first", "首错 · " + t.first, "ArrowUpRight", "row bad", t.first);
       }
+      const stopBtn = button("stopBuild");
+      const canStop =
+        !!t &&
+        !t.finished &&
+        !t.stored &&
+        t.code == null &&
+        (t.stopping || ["启动中", "运行中", "补读中", "正在停止"].includes(t.state));
+      if (!canStop && stopBtn.ownerDocument.activeElement === stopBtn) input.focus();
+      stopBtn.hidden = !canStop;
+      stopBtn.disabled = !!t?.stopping;
+      stopBtn.querySelector("span").textContent = t?.stopping ? "停止中…" : "停止";
+      label(stopBtn, t?.stopping ? "正在停止当前编译任务" : "停止当前编译任务");
       const retry = button("poll");
       if (!t?.error && retry.ownerDocument.activeElement === retry) input.focus();
       retry.hidden = !t?.error && !t?.stored && t?.state !== "状态未知";

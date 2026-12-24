@@ -2870,13 +2870,14 @@ const gitPanel = createGitPanel({
 function persist() {
   put(
     "tasks",
-    tasks.map(({ host, root, id, name, state, code, time, seen, spec, label, started, ended, outputs }) => ({
+    tasks.map(({ host, root, id, name, state, code, stopped, time, seen, spec, label, started, ended, outputs }) => ({
       host,
       root,
       id,
       name,
       state,
       code,
+      stopped,
       time,
       seen,
       spec, label, started, ended, outputs,
@@ -2888,8 +2889,9 @@ function projectTasks() {
 }
 const starting = new Set();
 function buildBusy(x, spec) {
-  return starting.has(JSON.stringify([x.host,spec.folder])) || tasks.some(t =>
-    t.host === x.host && t.spec?.folder === spec.folder && !t.stored && !t.finished && !t.error && t.state !== "状态未知");
+  if (starting.has(JSON.stringify([x.host,spec.folder]))) return true;
+  return tasks.find(t =>
+    t.host === x.host && t.spec?.folder === spec.folder && !t.stored && !t.finished && !t.error && t.state !== "状态未知") || false;
 }
 async function startBuild(x, spec = null, command = "") {
   if (x !== w) throw Error("工程已切换，请重新选择");
@@ -2951,10 +2953,60 @@ function append(t, text, flush = false) {
   bufferLog(t, text, flush);
   logs[t.serial ? "serial" : "build"].append(t, !trimmed && t.trimmed);
 }
+function confirmStopBuild(t) {
+  if (!t || t.finished || t.stopping || t.stored || t.code != null) return;
+  const title = t.label || project(t);
+  form(
+    "停止编译任务",
+    "<p>将终止该构建及其子进程，已输出的日志会保留。</p><code class=buildPath>" +
+      esc(title) +
+      "<br>" +
+      esc(address(t)) +
+      "</code>",
+    "停止编译",
+    () => stopBuild(t),
+  );
+}
+async function stopBuild(t) {
+  if (!t || t.finished || t.stopping || t.code != null) return;
+  const prevState = t.state;
+  t.stopping = true;
+  t.state = "正在停止";
+  t.error = "";
+  clearTimeout(t.timer);
+  logs.build.status(t);
+  buildPanel.update();
+  updateTaskBadge();
+  try {
+    const res = await api(t, "stop", "", { id: t.id });
+    if (res?.stopped) t.stopped = true;
+    t.stopping = false;
+    if (t.busy) {
+      t.repoll = true;
+    } else if (!t.finished) {
+      poll(t);
+    }
+    logs.build.status(t);
+    buildPanel.update();
+    updateTaskBadge();
+  } catch (e) {
+    t.stopping = false;
+    if (!t.finished) {
+      t.state = prevState;
+      t.error = String(e);
+      if (!t.busy) t.timer = setTimeout(() => poll(t), 1500);
+    }
+    logs.build.status(t);
+    buildPanel.update();
+    updateTaskBadge();
+    throw e;
+  }
+}
 async function poll(t) {
   if (t.busy || t.finished) return;
   const restored = t.stored;
   t.busy = true;
+  t.repoll = false;
   t.stored = false;
   logs.build.status(t);
   clearTimeout(t.timer);
@@ -2963,31 +3015,38 @@ async function poll(t) {
     const d = await api(t, "poll", "", { id: t.id, offset: t.offset });
     t.offset = d.offset;
     t.finished = !d.more && d.code != null;
+    if (d.stopped) t.stopped = true;
     append(
       t,
       t.decoder.decode(bytes(d.chunk), { stream: !t.finished }),
       t.finished,
     );
     t.code = d.code;
+    if (t.finished) t.stopping = false;
     t.state = d.more
       ? "补读中"
       : d.code == null
-        ? d.active
-          ? "运行中"
-          : "状态未知"
-        : d.code === 0
-          ? "成功"
-          : "失败";
+        ? t.stopping
+          ? "正在停止"
+          : d.active
+            ? "运行中"
+            : "状态未知"
+        : t.stopped
+          ? "已停止"
+          : d.code === 0
+            ? "成功"
+            : "失败";
     t.error = "";
     if (t.finished && !t.ended && !restored) {
       t.ended = Date.now();
-      if (t.spec && !dialog.open) notify((t.label || project(t)) + " · 编译" + t.state);
+      if (!dialog.open && (t.spec || t.stopped))
+        notify((t.label || project(t)) + " · " + (t.stopped ? "编译已停止" : "编译" + t.state));
     }
-    delay = d.more ? 50 : (d.active || Date.now() - t.started < 15000) ? 2000 : 0;
+    delay = d.more || t.repoll ? 50 : (d.active || t.stopping || Date.now() - t.started < 15000) ? 2000 : 0;
   } catch (e) {
-    t.state = "状态未知";
+    t.state = t.stopping ? "正在停止" : "状态未知";
     t.error = String(e);
-    delay = 0;
+    delay = t.repoll ? 50 : 0;
   }
   t.busy = false;
   persist();
@@ -4320,6 +4379,7 @@ async function action(a, v = "", trigger = null) {
     if (active.error) notify(active.error);
     return poll(active);
   }
+  if (a === "stopBuild" && active) return confirmStopBuild(active);
   if (a === "first" && active?.first) return jump(active.first);
   if (a === "pause") return logs[v].pause();
   if (a === "export") return logs[v].download();
@@ -4752,7 +4812,7 @@ const transfers = createTransfers({
 });
 const buildPanel = createBuildPanel({
   pane:$("buildPane"), api, btn, esc, icons:ICONS, form, download:transfers.download, fileSize,
-  start:startBuild, current:() => w, active:() => active, busy:buildBusy,
+  start:startBuild, stop:confirmStopBuild, current:() => w, active:() => active, busy:buildBusy,
 });
 // Monaco normally finds the active textarea by checking window focus. During
 // a WebView2 window transition both documents can report focus simultaneously.

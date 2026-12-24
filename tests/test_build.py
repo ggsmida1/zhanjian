@@ -104,3 +104,62 @@ class BuildTests(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(data['code'], 19)
         self.assertGreater(float(pulse.read_text()), before)
+
+    def test_stop_running_build_and_child_tree(self):
+        marker = self.root / 'should_not_exist.txt'
+        if os.name == 'nt':
+            command = (
+                'Write-Output "build-started"; '
+                f'cmd.exe /d /c "ping -n 15 127.0.0.1 >nul & echo late > `"{marker}`""'
+            )
+        else:
+            command = f'echo build-started; (sleep 15; echo late > "{marker}") & wait'
+        self.assertEqual(self.request('start', command=command), self.ident)
+        pid_file = self.folder / 'pid'
+        for _ in range(100):
+            if pid_file.exists():
+                break
+            time.sleep(.05)
+        self.assertTrue(pid_file.exists(), 'missing pid metadata')
+        t0 = time.monotonic()
+        res = self.request('stop')
+        elapsed = time.monotonic() - t0
+        self.assertTrue(res['stopped'])
+        self.assertFalse(res['alreadyFinished'])
+        self.assertLess(elapsed, 6.0)
+        final = None
+        for _ in range(60):
+            data = self.request()
+            if data['code'] is not None and not data['more']:
+                final = data
+                break
+            time.sleep(.05)
+        self.assertIsNotNone(final)
+        self.assertNotEqual(final['code'], 0)
+        self.assertTrue(final['stopped'])
+        self.assertFalse(final['active'])
+        text = base64.b64decode(final['chunk']).decode('utf8', 'replace')
+        self.assertIn('构建已手动停止', text)
+        self.assertFalse(marker.exists())
+        self.assertFalse(pid_file.exists())
+
+    def test_stop_finished_and_guards(self):
+        self.run_build('echo done')
+        again = self.request('stop')
+        self.assertFalse(again['stopped'])
+        self.assertTrue(again['alreadyFinished'])
+        self.assertEqual(again['code'], 0)
+        self.assertFalse(self.request()['stopped'])
+        with self.assertRaises(ValueError):
+            self.request('stop', root=str(self.home))
+        with self.assertRaises(ValueError):
+            self.request('stop', id='b'*32)
+
+    def test_stop_refuses_stale_heartbeat(self):
+        self.folder.mkdir(parents=True)
+        (self.folder/'project').write_text(str(self.root), encoding='utf8')
+        (self.folder/'output').touch()
+        (self.folder/'pulse').write_text(str(time.time() - 120), encoding='utf8')
+        (self.folder/'pid').write_text(json.dumps({'runner': 999999, 'child': 999999, 'pgid': None}), encoding='utf8')
+        with self.assertRaisesRegex(ValueError, '心跳已超时'):
+            self.request('stop')

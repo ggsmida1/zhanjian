@@ -1,5 +1,5 @@
 #buildPane { container:buildPane / inline-size; }
-#buildPane .logAside {
+#buildPane .logContent .logAside {
   display:flex;
   width:clamp(308px,27%,392px);
   overflow:auto;

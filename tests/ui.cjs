@@ -176,8 +176,15 @@ function installMock() {
       case "buildFiles": return mock.outputs || [];
       case "buildSource": return mock.buildSource;
       case "start": return q.spec ? crypto.randomUUID() : "test-task";
+      case "stop":
+        if (mock.failStop) throw Error(mock.failStop);
+        if (mock.stopResult) return mock.stopResult;
+        mock.stoppedTasks = (mock.stoppedTasks || new Set()).add(q.id);
+        return { stopped: true, alreadyFinished: false, code: -15 };
       case "poll":
         if (mock.pollOffline) throw Error("offline");
+        if (mock.stoppedTasks?.has(q.id))
+          return { offset: 32, chunk: btoa("running\n[Workbench] stopped\n"), code: -15, active: false, stopped: true };
         if (mock.buildResult) return mock.buildResult;
         return { offset: 3, chunk: btoa("ok\n"), code: 0 };
       case "read":
@@ -3199,6 +3206,47 @@ test('late build startup leaves the current project terminal active', async t =>
   assert.ok(await p.isVisible('#terms'));
   assert.equal(await p.locator('#tools [data-action=task]').count(),0);
   assert.deepEqual(await p.evaluate(()=>JSON.parse(localStorage.tasks).map(t=>[t.root,t.state])),[['/boardA','成功']]);
+});
+
+test('custom build can be stopped with confirmation and transitions to stopped state', async t => {
+  const ui = await app(t), {p, open, get, hold, waiting, release} = ui;
+  await open();
+  await p.evaluate(() => { mock.buildResult = { offset: 8, chunk: btoa("running\n"), code: null, active: true }; });
+  await pendingTask(ui, 'poll');
+  await release('poll');
+  await p.locator('#buildPane .logBar [data-action=stopBuild]').waitFor({ state: 'visible' });
+  await p.locator('#buildPane .logBar [data-action=stopBuild]').click();
+  assert.match(await p.innerText('dialog'), /停止编译任务/);
+  await p.keyboard.press('Escape');
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === 'stop').length), 0);
+  await hold('stopReq', { op: 'stop' });
+  await p.locator('#buildPane .logBar [data-action=stopBuild]').click();
+  await p.locator('dialog [type=submit]').click();
+  await waiting('stopReq');
+  assert.ok(await p.locator('#buildPane .logBar [data-action=stopBuild]').isDisabled());
+  assert.match(await p.innerText('#buildPane .logState'), /正在停止/);
+  await release('stopReq');
+  await p.waitForFunction(() => document.querySelector('#buildPane .logState')?.textContent?.includes('已停止'));
+  assert.equal(await p.locator('#buildPane .logBar [data-action=stopBuild]').isVisible(), false);
+  assert.equal(await p.locator('.taskRow.failed').count(), 0);
+  assert.deepEqual(await p.evaluate(() => JSON.parse(localStorage.tasks).map(x => [x.state, !!x.stopped])), [['已停止', true]]);
+});
+
+test('BSP build exposes stop control in config panel and re-enables start after stop', async t => {
+  const {p, click, get, hold, waiting, release} = await buildWorkspace(t);
+  await p.evaluate(() => { mock.buildResult = { offset: 4, chunk: btoa("run\n"), code: null, active: true }; });
+  await hold('poll1', { op: 'poll' });
+  await click('bspRun', 'start');
+  await waiting('poll1');
+  await release('poll1');
+  await p.locator('[data-action=bspStop]').waitFor({ state: 'visible' });
+  assert.ok(await get('bspRun', 'start').isDisabled());
+  await p.locator('[data-action=bspStop]').click();
+  await p.locator('dialog [type=submit]').click();
+  await p.waitForFunction(() => !document.querySelector('[data-action=bspRun][data-value=start]')?.disabled);
+  assert.equal(await p.locator('[data-action=bspStop]').isVisible(), false);
+  assert.equal(await p.locator('[data-action=bspRepeat]').isVisible(), true);
+  assert.match(await p.innerText('#buildPane .logState'), /已停止/);
 });
 
 test("serial draft keeps Chinese text and line ending across zoom, hide and terminal selection", async t => {
