@@ -278,6 +278,10 @@ function installMock() {
         if (mock.gitHistory) return mock.gitHistory;
         return ["a".repeat(40) + "\t2026-10-01\tTest\tCommit " + q.path];
       case "show": return mock.gitShow || "commit delta";
+      case "blame":
+        if (mock.failBlame) throw Error(mock.failBlame);
+        if (mock.gitBlame) return mock.gitBlame;
+        return { commits: [["b".repeat(40), "Bob", "2026-12-20", "fix driver init"]], lines: [0, 0] };
       case "diff":
         if (mock.gitDiff !== undefined) return mock.gitDiff;
         return q.stage ? "staged delta" : "working delta";
@@ -9058,4 +9062,43 @@ test("Git feedback a second save during verification invalidates the previous fu
   await release("second");
   await p.locator(".gitClean").waitFor();
   assert.equal(await get("stageFiles").count(),0);
+});
+
+test("Git file history popup lists scoped commits and opens commit preview", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.commits = [
+      "1".repeat(40) + "\t2026-12-24\tBob\tfix camera probe",
+      "2".repeat(40) + "\t2026-12-20\tAlice\tadd sensor driver",
+    ];
+    mock.gitShow = "commit " + "1".repeat(40) + "\ndiff --git a/a.c b/a.c\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+  });
+  await click("file", "a.c");
+  await p.locator('#crumb [data-action="fileHistory"]').click();
+  await p.locator('#gitPopup [data-action="fileHistoryCommit"]').first().waitFor();
+  assert.match(await p.innerText("#gitPopup"), /fix camera probe/);
+  await p.locator('#gitPopup [data-action="fileHistoryCommit"]').first().click();
+  await p.waitForFunction(() => document.querySelector("#crumb")?.textContent?.includes("11111111"));
+  assert.equal(await p.evaluate(() => mock.calls.find(q => q.op === "history" && q.file === "a.c")?.file), "a.c");
+});
+
+test("Git inline Blame displays current line author and opens commit detail on click", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitBlame = {
+      commits: [["c".repeat(40), "Carol", "2026-12-22", "tune mipi clock"]],
+      lines: [0, 0],
+    };
+    mock.gitShow = "commit " + "c".repeat(40) + "\ndiff --git a/a.c b/a.c\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+  });
+  await click("file", "a.c");
+  await p.locator('#crumb [data-action="fileBlame"]').click();
+  await p.locator('#blameBar .blameHash').waitFor({ state: 'visible' });
+  assert.match(await p.innerText("#blameBar"), /cccccccc[\s\S]*Carol[\s\S]*tune mipi clock/);
+  await p.locator('#blameBar .blameHash').click();
+  await p.waitForFunction(() => document.querySelector("#crumb")?.textContent?.includes("cccccccc"));
 });

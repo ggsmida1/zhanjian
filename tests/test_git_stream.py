@@ -643,3 +643,42 @@ class GitStatusDiagnostics(unittest.TestCase):
                 response = self.request()
                 self.assertNotIn('data', response)
                 self.assertIn(detail, response['error'])
+
+    def test_file_history_scoped_show_and_blame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = dict(os.environ, GIT_AUTHOR_NAME='Alice', GIT_AUTHOR_EMAIL='a@example.com',
+                       GIT_COMMITTER_NAME='Alice', GIT_COMMITTER_EMAIL='a@example.com')
+            sp.run(['git', 'init', '-b', 'main'], cwd=repo, check=True, capture_output=True)
+            (repo / 'drv.c').write_text('int a = 1;\nint b = 2;\n', encoding='utf8')
+            (repo / 'other.c').write_text('int x = 0;\n', encoding='utf8')
+            sp.run(['git', 'add', '.'], cwd=repo, check=True, capture_output=True)
+            sp.run(['git', 'commit', '-m', 'init driver'], cwd=repo, env=env, check=True, capture_output=True)
+            (repo / 'other.c').write_text('int x = 1;\n', encoding='utf8')
+            sp.run(['git', 'commit', '-am', 'touch other'], cwd=repo, env=env, check=True, capture_output=True)
+            env2 = dict(env, GIT_AUTHOR_NAME='Bob', GIT_COMMITTER_NAME='Bob')
+            (repo / 'drv.c').write_text('int a = 1;\nint b = 42;\n', encoding='utf8')
+            sp.run(['git', 'commit', '-am', 'fix sensor b'], cwd=repo, env=env2, check=True, capture_output=True)
+
+            hist = json.loads(host.respond(json.dumps(dict(op='history', root=str(repo), path='.', file='drv.c')), git_stream=True))['data']
+            self.assertEqual(len(hist), 2)
+            self.assertIn('fix sensor b', hist[0])
+            self.assertIn('init driver', hist[1])
+
+            top_hash = hist[0].split('\t')[0]
+            scoped = json.loads(host.respond(json.dumps(dict(op='show', root=str(repo), path='.', commit=top_hash, file='drv.c')), git_stream=True))['data']
+            self.assertIn('drv.c', scoped)
+            self.assertIn('+int b = 42;', scoped)
+
+            blame = json.loads(host.respond(json.dumps(dict(op='blame', root=str(repo), path='.', file='drv.c')), git_stream=True))['data']
+            self.assertEqual(len(blame['lines']), 2)
+            line1 = blame['commits'][blame['lines'][0]]
+            line2 = blame['commits'][blame['lines'][1]]
+            self.assertEqual(line1[1], 'Alice')
+            self.assertEqual(line1[3], 'init driver')
+            self.assertEqual(line2[1], 'Bob')
+            self.assertEqual(line2[3], 'fix sensor b')
+
+            (repo / 'untracked.c').write_text('int u = 0;\n', encoding='utf8')
+            err = json.loads(host.respond(json.dumps(dict(op='blame', root=str(repo), path='.', file='untracked.c')), git_stream=True))
+            self.assertIn('尚未提交', err['error'])

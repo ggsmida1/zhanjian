@@ -1016,7 +1016,7 @@ enum GitWorker {
 fn interactive_git(q: &Value) -> bool {
     match q["op"].as_str() {
         Some("status") => q["interactive"].as_bool() == Some(true),
-        Some("history" | "repos" | "show" | "diff") => q["prefetch"].as_bool() != Some(true),
+        Some("history" | "repos" | "show" | "diff" | "blame") => q["prefetch"].as_bool() != Some(true),
         _ => true,
     }
 }
@@ -1100,7 +1100,7 @@ pub fn git_operation(q: &Value) -> bool {
     git_write(q)
         || matches!(
             q["op"].as_str(),
-            Some("repos" | "status" | "history" | "diff" | "show" | "branches")
+            Some("repos" | "status" | "history" | "diff" | "show" | "branches" | "blame")
         )
 }
 pub fn fetch_git(q: &Value) -> Result<Value, String> {
@@ -2286,8 +2286,8 @@ for line in sys.stdin:
         assert!(mock_git(&pool, "", "status").is_err());
         assert!(mock_git(&pool, "-invalid", "status").is_err());
         for op in [
-            "repos", "status", "history", "diff", "show", "branches", "switch", "stageFiles",
-            "unstageFiles", "commitStaged",
+            "repos", "status", "history", "diff", "show", "branches", "blame", "switch",
+            "stageFiles", "unstageFiles", "commitStaged",
         ] {
             assert!(git_operation(&json!({"op":op})));
         }
