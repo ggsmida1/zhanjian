@@ -1,11 +1,12 @@
 import { diagnostic } from "./diagnostic.mjs";
 import { exportLog } from "./log.mjs";
+import { highlightHtml } from "./serial-format.mjs";
 
 // One controller per output pane. Event handlers close over the actual view,
 // never over a global "current" panel that another click could change.
 export function createLogView(
   kind,
-  { root, btn, esc, icons, project, address, jump, notify, invalidate, commands, asideDefault = true },
+  { root, btn, esc, icons, project, address, jump, notify, invalidate, commands, highlights, timestamps, asideDefault = true },
 ) {
   const serial = kind === "serial";
   const content = document.createElement("div");
@@ -46,7 +47,9 @@ export function createLogView(
         'Filter" aria-label="过滤日志" placeholder="筛选日志" spellcheck="false">') +
     cmd("pause", "", "Pause", "暂停跟随") +
     (serial
-      ? btn("serialLock", "", "Unlock", "", "锁定为只读，防止误输入") +
+      ? btn("serialTimestamp", "", "Clock", "", "为新接收的串口行添加主机时间戳") +
+        btn("serialHighlights", "", "Palette", "", "配置串口关键词高亮规则") +
+        btn("serialLock", "", "Unlock", "", "锁定为只读，防止误输入") +
         btn("serialClear", "", "Eraser", "", "清空终端显示（保留导出缓冲）") +
         btn("serialBar", "", "Send", "", "展开底部命令栏")
       : "") +
@@ -278,6 +281,21 @@ export function createLogView(
       }
       filterWrap.hidden = !t;
       button("clearSerialFilter").hidden = !isFiltering;
+      const tsBtn = button("serialTimestamp");
+      if (tsBtn) {
+        tsBtn.hidden = !t;
+        const tsOn = !!timestamps?.();
+        tsBtn.classList.toggle("on", tsOn);
+        tsBtn.setAttribute("aria-pressed", String(tsOn));
+        label(tsBtn, tsOn ? "已开启接收时间戳，点击关闭" : "开启串口接收时间戳");
+      }
+      const hlBtn = button("serialHighlights");
+      if (hlBtn) {
+        hlBtn.hidden = !t;
+        const hlCount = highlights?.()?.rules?.length || 0;
+        hlBtn.classList.toggle("on", hlCount > 0);
+        label(hlBtn, hlCount ? "串口关键词高亮（已启用 " + hlCount + " 条规则）" : "配置串口关键词高亮规则");
+      }
       const lock = button("serialLock");
       lock.hidden = !t;
       const locked = !!t?.locked;
@@ -339,6 +357,7 @@ export function createLogView(
     if (!target || !shown || (serial && !filtering())) return;
     const first = Math.max(0, Math.floor(output.scrollTop / 22) - 8);
     const lines = entries.slice(first, first + Math.ceil(output.clientHeight / 22) + 20);
+    const matcher = serial ? highlights?.() : null;
     output.innerHTML =
       '<div style="height:' +
       entries.length * 22 +
@@ -357,7 +376,7 @@ export function createLogView(
                   ? 'class="logWarning"'
                   : "") +
             ">" +
-            esc(s) +
+            (matcher ? highlightHtml(s, matcher, esc) : esc(s)) +
             "</div>",
         )
         .join("") +
@@ -537,6 +556,10 @@ export function createLogView(
     fit: fitTerm,
     status(t) {
       if (shown && (target === t || !serial)) update();
+    },
+    redraw() {
+      if (shown && target && (!serial || filtering())) draw();
+      if (shown && target) update();
     },
     append(t, trim) {
       if (!shown || target !== t) return;
