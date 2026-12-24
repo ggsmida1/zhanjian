@@ -491,6 +491,27 @@ mark.hl-red { background: rgba(239, 68, 68, 0.24); color: var(--bad); border-rad
 mark.hl-amber { background: rgba(245, 158, 11, 0.24); color: var(--ink); border-radius: 3px; padding: 0 2px; }
 mark.hl-green { background: rgba(34, 197, 94, 0.22); color: var(--ink); border-radius: 3px; padding: 0 2px; }
 mark.hl-cyan { background: rgba(6, 182, 212, 0.22); color: var(--accent); border-radius: 3px; padding: 0 2px; }
+.diagGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.diagCard {
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.diagCard small { display: block; color: var(--sub); font-size: 11px; }
+.diagCard strong { display: block; font: 600 14px/1.5 var(--mono-font); color: var(--ink); margin-top: 2px; }
+.diagList {
+  font-size: 12px;
+  color: var(--sub);
+  line-height: 1.7;
+  margin: 0;
+  padding-left: 16px;
+}
 #list {
   overflow: auto;
   flex: 1;

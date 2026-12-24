@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { scanReads, textCache } from "../web/git-cache.mjs";
+import { scanReads, textCache, cacheStats, clearAllCaches } from "../web/git-cache.mjs";
 
 test("cache counts UTF-8 bytes and keys, evicts by access, releases only its owner", () => {
   const c = textCache(1050, 10);
@@ -102,4 +102,18 @@ test("mutable patches never authorize a read, and invalidation isolates late rep
   a.invalidate(".");
   assert.equal(a.diff(".", second, async () => "new").cached, undefined);
   a.close();
+});
+
+test("cacheStats tracks shared Git cache usage and clearAllCaches resets bytes", async () => {
+  clearAllCaches();
+  const scan = scanReads();
+  await scan.commit(".", "a".repeat(40), async () => "commit patch payload");
+  const stats = cacheStats();
+  assert.ok(stats.commits.size >= 1);
+  assert.ok(stats.totalBytes > 0);
+  assert.equal(stats.budgetBytes, 32 * 1024 * 1024);
+  const freed = clearAllCaches();
+  assert.equal(freed, stats.totalBytes);
+  assert.equal(cacheStats().totalBytes, 0);
+  scan.close();
 });

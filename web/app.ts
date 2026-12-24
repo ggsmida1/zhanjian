@@ -6,6 +6,7 @@ import { createTransfers } from "./transfer.mjs";
 import { createDock, names as paneNames } from "./docking.mjs";
 import { registerWindow } from "monaco-editor/esm/vs/base/browser/dom.js";
 import { createGitPanel, matchAncestor, commitSources } from "./git.mjs";
+import { cacheStats, clearAllCaches } from "./git-cache.mjs";
 import { hunkHeader, newSideStart, sourceRanges } from "./git-gutter.mjs";
 import { extractOutline } from "./outline.mjs";
 import { BSP_HIGHLIGHT_PRESETS, buildMatcher, createSerialFormatter, normalizeRules } from "./serial-format.mjs";
@@ -433,6 +434,7 @@ function head() {
         : "") +
       fill +
       btn("search", "找文件　Ctrl P", "Search", "topSearch", "搜索 Ctrl+P · 上次结果 Ctrl+Shift+F · 下一条 F4 · 上一条 Shift+F4") +
+      btn("diagnostics", "", "ScrollText", "", "工作台资源与会话状态诊断") +
       btn("palette", "", "Palette", ocean ? "on" : "", ocean ? "切换到高对比度黑色" : "切换到深海蓝") +
       btn("theme", "", dark ? "Sun" : "Moon", "", dark ? "切换到清冽雾灰主题" : "切换到高对比度黑色主题") +
       btn(
@@ -834,6 +836,89 @@ function rememberFile() {
 function hasOpenFiles(x) {
   return x.tabs.some(f => !f.preview || f.dirty || f.busy);
 }
+function reclaimIdleMemory() {
+  const modelsBefore = monaco.editor.getModels().length;
+  const activeShellRoots = new Set(sessions.filter((s) => !s.closed).map((s) => identity(s)));
+  let droppedWorkspaces = 0;
+  for (const [key, x] of [...workspaces]) {
+    if (
+      x === w ||
+      activeShellRoots.has(key) ||
+      x.tabs.some((f) => f.dirty || f.busy) ||
+      x.gitWrite ||
+      x.unconfirmedGit?.size ||
+      x.gitDrafts?.size
+    ) continue;
+    if (x.git) gitPanel.stop(x, x.git);
+    x.git = null;
+    for (const f of x.tabs) f.m?.dispose();
+    x.tabs.length = 0;
+    x.dirs?.clear();
+    x.ages?.clear();
+    x.repoHints?.clear();
+    back = back.filter((entry) => entry.w !== x);
+    forward = forward.filter((entry) => entry.w !== x);
+    workspaces.delete(key);
+    droppedWorkspaces++;
+  }
+  const freedCache = clearAllCaches();
+  const freedModels = Math.max(0, modelsBefore - monaco.editor.getModels().length);
+  head();
+  return { droppedWorkspaces, freedModels, freedCache };
+}
+
+function openDiagnostics() {
+  const stats = cacheStats();
+  const models = monaco.editor.getModels().length;
+  let dirtyTabs = 0, totalTabs = 0;
+  for (const x of workspaces.values()) {
+    totalTabs += x.tabs.length;
+    dirtyTabs += x.tabs.filter((f) => f.dirty).length;
+  }
+  const liveShells = sessions.filter((s) => !s.closed).length;
+  const runningBuilds = tasks.filter((t) => !t.stored && !t.finished && !t.error).length;
+  const pendingTransfers = transfers.pending();
+  const mem = performance?.memory;
+  const heapText = mem
+    ? fileSize(mem.usedJSHeapSize) + " / " + fileSize(mem.jsHeapSizeLimit)
+    : "由 WebView2 管理";
+  const body =
+    '<div class="diagGrid">' +
+    '<div class="diagCard"><small>已加载工程 / 标签</small><strong>' +
+    workspaces.size + " 工程 · " + totalTabs + " 标签" + (dirtyTabs ? "（" + dirtyTabs + " 草稿）" : "") +
+    "</strong></div>" +
+    '<div class="diagCard"><small>Monaco 编辑器模型</small><strong>' + models + " 个</strong></div>" +
+    '<div class="diagCard"><small>Git 共享缓存（上限 32 MiB）</small><strong>' +
+    fileSize(stats.totalBytes) + " / 32 MiB</strong></div>" +
+    '<div class="diagCard"><small>JS 堆内存</small><strong>' + esc(heapText) + "</strong></div>" +
+    "</div>" +
+    '<ul class="diagList">' +
+    "<li>Git 缓存明细：提交 " + fileSize(stats.commits.bytes) + "（" + stats.commits.size + " 项） · 分支 " +
+    fileSize(stats.branches.bytes) + "（" + stats.branches.size + " 项） · 工作区差异 " +
+    fileSize(stats.work.bytes) + " · 暂存差异 " + fileSize(stats.staged.bytes) + "</li>" +
+    "<li>终端会话：活动 " + liveShells + " / 总计 " + sessions.length + " · 宿主连接：<span id=\"diagNative\">查询中…</span></li>" +
+    "<li>串口：" + (serial ? esc(serial.port + " (" + serial.baud + ") · 缓存 " + serial.lines.length + " 行" + (serial.closed ? " · 已断开" : "")) : "未连接") + "</li>" +
+    "<li>后台编译：运行中 " + runningBuilds + " / 记录 " + tasks.length + " · 文件传输待完成：" + pendingTransfers + " 项</li>" +
+    "</ul>";
+  form("工作台资源与会话诊断", body, "释放闲置工程与缓存", () => {
+    const { droppedWorkspaces, freedModels, freedCache } = reclaimIdleMemory();
+    dialog.close();
+    notify(
+      "已清理：释放 " + droppedWorkspaces + " 个闲置工程、" + freedModels + " 个模型、" + fileSize(freedCache) + " Git 缓存",
+    );
+  });
+  invoke("connected").then(
+    (n) => {
+      const el = dialog.querySelector("#diagNative");
+      if (el) el.textContent = String(n) + " 路";
+    },
+    () => {
+      const el = dialog.querySelector("#diagNative");
+      if (el) el.textContent = "无法读取";
+    },
+  );
+}
+
 function releaseIdleProjects() {
   const keep = new Set([...back, ...forward].map(entry => entry.w));
   for (const target of recent) keep.add(workspaces.get(identity(target)));
@@ -4370,6 +4455,7 @@ async function action(a, v = "", trigger = null) {
     if (!snapshot || snapshot !== w.lastSearch) return;
     return openResult(snapshot, Number(v), a === "previewResult");
   }
+  if (a === "diagnostics") return openDiagnostics();
   if (a === "theme" || a === "palette") {
     ocean = a === "palette" && !ocean;
     dark = a === "palette" || !dark;

@@ -39,6 +39,10 @@ export function textCache(budget, maxEntries, lifetime = Infinity, maxBytes = Mi
       for (const [key, entry] of entries)
         if (entry.owner === owner && matches(key)) remove(key);
     },
+    clear() {
+      entries.clear();
+      used = 0;
+    },
   };
 }
 
@@ -51,6 +55,25 @@ const branches = textCache(2 * MiB, 64, 5000);
 // Mutable patches are placeholders only. Callers always revalidate them.
 const work = textCache(10 * MiB, 128, 60000);
 const staged = textCache(4 * MiB, 64, 60000);
+export function cacheStats() {
+  const totalBytes = commits.bytes + branches.bytes + work.bytes + staged.bytes;
+  return {
+    totalBytes,
+    budgetBytes: 32 * MiB,
+    commits: { bytes: commits.bytes, size: commits.size, budget: 16 * MiB },
+    branches: { bytes: branches.bytes, size: branches.size, budget: 2 * MiB },
+    work: { bytes: work.bytes, size: work.size, budget: 10 * MiB },
+    staged: { bytes: staged.bytes, size: staged.size, budget: 4 * MiB },
+  };
+}
+export function clearAllCaches() {
+  const before = commits.bytes + branches.bytes + work.bytes + staged.bytes;
+  commits.clear();
+  branches.clear();
+  work.clear();
+  staged.clear();
+  return before;
+}
 let nextId = 0;
 export function scanReads() {
   const id = ++nextId;
