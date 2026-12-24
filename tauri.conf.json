@@ -7,7 +7,11 @@
     "windows": [
       {
         "label": "main",
-        "title": "Workbench  ·  0.2.20",
+        "onNewWindow": {
+          "action": "allowTauriWindow",
+          "urls": ["http://tauri.localhost/floating.html"]
+        },
+        "title": "Workbench",
         "width": 1320,
         "height": 850,
         "minWidth": 860,

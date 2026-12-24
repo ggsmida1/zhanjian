@@ -18,6 +18,16 @@ export function bufferLog(t, text, flush = false) {
     l = tail(l);
     l = l.replace(/\x1b\[[\d;]*m/g, "");
     if (!t.serial && !t.first && diag(l)?.error) t.first = l;
+    if (t.spec && (l.startsWith("日志 ") || l.startsWith("固件 "))) {
+      const path = l.slice(3);
+      if (path.startsWith(t.spec.folder + "/")) {
+        const relative = path.slice(t.spec.folder.length + 1);
+        if (/^logs\/[\w.-]+\/build\.log$/.test(relative))
+          (t.outputs ??= {}).logs = relative.slice(0, -10);
+        if (/^artifacts\/[\w.-]+\/[\w.-]+$/.test(relative))
+          (t.outputs ??= {}).artifacts = relative;
+      }
+    }
     t.lines.push(
       t.serial ? "[" + new Date().toLocaleTimeString() + "] " + l : l,
     );

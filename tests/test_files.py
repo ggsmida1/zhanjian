@@ -90,12 +90,73 @@ class Files(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call('save', path=self.path.name, text='oops', hash=a['hash'])
 
+    def test_editor_reports_size_and_previews_only_complete_utf8_characters(self):
+        prefix = b'a' * (host.PREVIEW_BYTES - 1)
+        data = prefix + '板'.encode() + b'\n' * host.LIMIT
+        self.path.write_bytes(data)
+        notice = self.call('read', path=self.path.name, view='editor')
+        self.assertEqual(notice, dict(problem='large', size=len(data), readonly=True))
+        preview = self.call('read', path=self.path.name, view='head')
+        self.assertEqual(preview, dict(text=prefix.decode(), size=len(data), truncated=True, readonly=True))
+        self.assertEqual(self.path.stat().st_size, len(data))
+        with self.assertRaisesRegex(ValueError, '4 MiB'):
+            self.call('save', path=self.path.name, hash='', text='truncated')
+
+    def test_editor_reports_binary_and_encoding_without_returning_content(self):
+        for data, kind in [(b'\x00' * (host.LIMIT + 1), 'binary'), (b'\x00abc', 'binary'),
+                           (b'\xff', 'encoding')]:
+            self.path.write_bytes(data)
+            for view in ('head', 'editor'):
+                with self.subTest(kind=kind, view=view):
+                    self.assertEqual(self.call('read', path=self.path.name, view=view),
+                                     dict(problem=kind, size=len(data), readonly=True))
+        self.path.write_bytes(b'a' * host.LIMIT)
+        reply = self.call('read', path=self.path.name, view='editor')
+        self.assertEqual(reply, self.call('read', path=self.path.name))
+
     def test_hardlink_detected_before_edit(self):
         os.link(self.path, self.root / 'another.c')
         a = self.call('read', path=self.path.name)
         self.assertTrue(a['readonly'])
         with self.assertRaises(ValueError):
             self.call('save', path=self.path.name, text='oops', hash=a['hash'])
+
+    def test_external_file_link_is_only_for_explicit_readonly_open(self):
+        project = self.root / 'project'
+        project.mkdir()
+        link = project / 'build.sh'
+        target = self.path.resolve()
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            # Windows without Developer Mode cannot create a real file symlink.
+            resolve = Path.resolve
+            with patch.object(Path, 'resolve', lambda p, **kw: target if p == link else resolve(p, **kw)), \
+                    patch.object(Path, 'is_symlink', lambda p: p == link):
+                self.check_external_link(project, target)
+        else:
+            self.check_external_link(project, target)
+
+    def check_external_link(self, project, target):
+        request = dict(root=str(project), path='build.sh', op='read', allowExternalLink=True)
+        result = host.handle(request)
+        self.assertTrue(result['readonly'] and result['link'])
+        self.assertEqual(result['externalLink'], str(target))
+        self.assertEqual(result['text'], target.read_bytes().decode())
+        restored = dict(request, allowExternalLink=False, expectedLink=str(target))
+        self.assertEqual(host.handle(restored), result)
+        for change in [dict(allowExternalLink=False), dict(allowExternalLink=False, expectedLink='other.sh'),
+                       dict(exactPath=True), dict(op='ls'),
+                       dict(op='save', text='oops', hash=result['hash']),
+                       dict(path='../' + target.name), dict(path=str(target)),
+                       dict(path='../project/build.sh')]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                host.handle({**request, **change})
+        target.write_bytes(b'\x00')
+        with self.assertRaisesRegex(ValueError, '二进制'):
+            host.handle(request)
 
     def test_stale_editor_cannot_overwrite_identical_replacement(self):
         original = self.call('read', path=self.path.name)

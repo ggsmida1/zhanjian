@@ -1,0 +1,47 @@
+#buildPane { container:buildPane / inline-size; }
+#buildPane .logAside {
+  display:flex;
+  width:clamp(308px,27%,392px);
+  overflow:auto;
+  scrollbar-width:thin;
+}
+#buildPane .logAside > * { flex:none; }
+#buildPane .logItems { overflow:visible; }
+#buildPane .logTitle svg { color:var(--accent); }
+#buildPane .logEmpty code {
+  display:block; font:12px/1.7 var(--mono-font); color:var(--sub);
+  user-select:text; overflow-wrap:anywhere;
+}
+#buildPane .logEmpty p { color:var(--sub); }
+#buildPane .logEmpty h2 { font-size:18px; }
+#buildControls { border-bottom:1px solid var(--line); }
+.buildFallback, .buildBody { padding:12px; }
+.buildBody { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; }
+.buildFields, .buildModule, .buildRun, .buildLinks { display:flex; align-items:center; gap:6px; }
+.buildFields label:first-child { flex:1; }
+.buildFields label:last-child { width:105px; }
+.buildBody label { display:flex; align-items:center; gap:9px; min-width:0; white-space:nowrap; color:var(--sub); font-size:13px; }
+.buildBody input,.buildBody select { font-size:13px; padding:6px; color:var(--ink); background:var(--bg); }
+.buildBody h3 { margin:6px 0 0; font-weight:500; font-size:13px; }
+.buildOptions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; }
+.buildBody button { font-size:13px; justify-content:center; min-width:0; height:32px; }
+.buildBody button:not(.primary), .buildFallback button { border:1px solid var(--line); }
+.buildBody button.on, .buildBody button:hover { border-color:var(--accent); }
+.buildBody .buildLinks button { flex:1; border:none; color:var(--sub); padding:4px; }
+.buildBody .buildLinks button:hover { color:var(--accent); }
+.buildCommand, .buildPath, #buildTransfer {
+  font:12px/1.6 var(--mono-font); overflow-wrap:anywhere; user-select:text;
+}
+.buildCommand { margin-top:5px; background:var(--bg); padding:8px 10px; border-radius:5px; color:var(--accent); }
+.buildRun button.primary { flex:2; }
+.buildRun button:first-child { flex:1; }
+.buildFiles { overflow:auto; max-height:46vh; }
+.buildFiles .row { width:100%; }
+.buildFiles .row svg { color:var(--accent); }
+#buildPane .taskRow { width:100%; font-size:13px; }
+@container buildPane (max-width:700px) {
+  #buildPane .logContent .logAside { width:100%; flex:1; border-left:none; border-top:1px solid var(--line); }
+  #buildPane .logMain { flex:1; }
+  #buildPane .logMain:has(.logEmpty:not([hidden])) { display:none; }
+  #buildPane .logContent { flex-direction:column; }
+}

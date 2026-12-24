@@ -88,8 +88,21 @@ pub fn closing() -> bool {
 }
 pub fn shutdown() {
     CLOSING.store(true, Ordering::Release);
+    // Give receivers a chance to remove the in-flight temporary file on exit.
+    if let Some(jobs) = TRANSFERS.get() {
+        for input in jobs.lock().unwrap().values_mut() {
+            let _ = input.write_all(b"c");
+        }
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while !jobs.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     if let Some(pool) = SEARCH_POOL.get() {
         pool.lock().unwrap().take();
+    }
+    if let Some(pool) = GIT_POOL.get() {
+        *pool.lock().unwrap() = GitQueue::default();
     }
     let open = std::mem::take(&mut *children().lock().unwrap());
     for child in open.into_values() {
@@ -98,9 +111,10 @@ pub fn shutdown() {
 }
 
 // Drain stderr continuously but keep the latest diagnostic bounded.
-fn diagnostics(mut input: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+fn diagnostics(mut input: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
     let tail = Arc::new(Mutex::new(Vec::new()));
     let output = tail.clone();
+    let (tx, done) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut block = [0; 4096];
         while let Ok(n) = input.read(&mut block) {
@@ -112,8 +126,9 @@ fn diagnostics(mut input: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
             let remove = bytes.len().saturating_sub(8192);
             bytes.drain(..remove);
         }
+        let _ = tx.send(());
     });
-    tail
+    (tail, done)
 }
 // A cancel IPC can overtake its search, or arrive just after the response.
 // Keep only a short bounded history. Live entries always have a guard.
@@ -461,7 +476,7 @@ fn run_inner(
     let mut out = c.stdout.take().unwrap();
     let err = c.stderr.take().unwrap();
     let child = Tracked::add(c)?;
-    let errors = diagnostics(err);
+    let (errors, _) = diagnostics(err);
     let (tx, rx) = mpsc::channel();
     // Move the writer to a mailbox after the request line is complete. Dropping
     // the receiver sends EOF even when cancellation raced the handoff.
@@ -539,27 +554,27 @@ fn command_for(host: &str, len: usize, mode: &str) -> Command {
     );
     if host.is_empty() {
         let mut cmd = Command::new("python.exe");
-        // The local stream uses only the standard library. Skip site hooks
-        // that can print to stdout or alter the long-lived interpreter.
-        if mode == "stream" {
-            cmd.arg("-S");
-        }
-        cmd.args(["-I", "-u", "-c", &bootstrap]);
+        // The helper uses only the standard library. Skip site hooks and
+        // bytecode writes that slow startup or print to stdout.
+        cmd.args(["-S", "-I", "-B", "-u", "-c", &bootstrap]);
         if !mode.is_empty() {
             cmd.arg(mode);
         }
         return cmd;
     }
-    let mut script = format!("python3 -I -u -c \"{bootstrap}\"");
+    let mut script = format!("python3 -S -I -B -u -c \"{bootstrap}\"");
     if !mode.is_empty() {
         script.push(' ');
         script.push_str(mode);
     }
     let mut cmd = Command::new("ssh.exe");
+    cmd.env("WB_SSH", "1");
     cmd.args([
         "-T",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "ClearAllForwardings=yes",
         "-o",
         "ConnectTimeout=10",
         "-o",
@@ -572,6 +587,80 @@ fn command_for(host: &str, len: usize, mode: &str) -> Command {
     cmd
 }
 
+const TRANSFER: &[u8] = include_bytes!("transfer.py");
+static TRANSFERS: OnceLock<Mutex<HashMap<String, ChildStdin>>> = OnceLock::new();
+
+pub fn transfer_list(host: &str, q: &Value) -> Result<Vec<u8>, String> {
+    let mut data = TRANSFER.to_vec();
+    serde_json::to_writer(&mut data, q).map_err(error)?;
+    data.push(b'\n');
+    run(command_for(host, TRANSFER.len(), "list"), data, Duration::from_secs(45))
+}
+
+pub fn transfer_control(q: &Value) -> Result<Value, String> {
+    let byte = match q["control"].as_str() {
+        Some("pause") => b'p',
+        Some("resume") => b'r',
+        Some("cancel") => b'c',
+        _ => return Err("无效的传输操作".into()),
+    };
+    let mut jobs = TRANSFERS.get_or_init(Default::default).lock().unwrap();
+    let input = jobs.get_mut(q["id"].as_str().unwrap_or("")).ok_or("传输尚未启动或已经结束")?;
+    input.write_all(&[byte]).map_err(error)?;
+    Ok(Value::Null)
+}
+
+pub fn transfer(q: &Value, progress: impl Fn(Value)) -> Result<Value, String> {
+    let host = q["host"].as_str().ok_or("缺少主机")?;
+    valid(host)?;
+    let id = q["id"].as_str().ok_or("缺少传输编号")?;
+    if id.is_empty() || host.is_empty() || !q["upload"].is_boolean()
+        || !matches!(q["policy"].as_str(), Some("skip" | "overwrite" | "rename"))
+    {
+        return Err("无效的传输参数".into());
+    }
+    let mut proc = command_for("", TRANSFER.len(), "controller")
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().map_err(error)?;
+    let mut input = proc.stdin.take().unwrap();
+    let output = BufReader::new(proc.stdout.take().unwrap());
+    let (errors, _) = diagnostics(proc.stderr.take().unwrap());
+    let _child = Tracked::add(proc)?;
+    input.write_all(TRANSFER).map_err(error)?;
+    serde_json::to_writer(&mut input, q).map_err(error)?;
+    input.write_all(b"\n").map_err(error)?;
+    let jobs = TRANSFERS.get_or_init(Default::default);
+    {
+        let mut map = jobs.lock().unwrap();
+        if map.contains_key(id) {
+            return Err("重复的传输编号".into());
+        }
+        map.insert(id.into(), input);
+    }
+    let result = (|| {
+        for line in output.lines() {
+            let event: Value = serde_json::from_str(&line.map_err(error)?).map_err(error)?;
+            if let Some(message) = event["error"].as_str() {
+                return Err(message.to_owned());
+            }
+            if event["result"].is_object() {
+                return Ok(event["result"].clone());
+            }
+            progress(event);
+        }
+        Err("传输连接已断开".to_string())
+    })();
+    jobs.lock().unwrap().remove(id);
+    result.map_err(|message| {
+        let bytes = errors.lock().unwrap();
+        let details = String::from_utf8_lossy(&bytes);
+        if details.is_empty() { message } else { format!("{message} · {}", details.trim()) }
+    })
+}
+
 pub fn run_helper(host: &str, q: &Value) -> Result<Vec<u8>, String> {
     let mut data = HELPER.to_vec();
     serde_json::to_writer(&mut data, q).map_err(error)?;
@@ -582,16 +671,113 @@ pub fn run_helper(host: &str, q: &Value) -> Result<Vec<u8>, String> {
     )
 }
 
+// Firmware can be several GiB. Keep it on the SSH pipe, out of JSON and WebView memory.
+pub fn download_build(q: &Value, folder: &std::path::Path, progress: impl Fn(u64)) -> Result<String, String> {
+    let host = q["host"].as_str().ok_or("缺少主机")?;
+    valid(host)?;
+    let name = q["path"].as_str().unwrap_or("").rsplit('/').next().unwrap();
+    let size = q["size"].as_u64().ok_or("无效的文件大小")?;
+    if host.is_empty() || name.is_empty() || name.ends_with(['.', ' '])
+        || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+        || !folder.is_absolute() || !folder.is_dir()
+    {
+        return Err("请选择有效的远程文件和本地目录".into());
+    }
+    let dest = folder.join(name);
+    let cmd = command_for(host, HELPER.len(), "build-download");
+    receive_build_file(cmd, q, &dest, size, progress)
+}
+
+fn receive_build_file(
+    mut cmd: Command, q: &Value, dest: &std::path::Path, size: u64, progress: impl Fn(u64),
+) -> Result<String, String> {
+    use std::os::windows::ffi::OsStrExt;
+    if dest.try_exists().map_err(error)? {
+        return Err("本地已存在同名文件，请另选目录".into());
+    }
+    let mut proc = cmd
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn().map_err(error)?;
+    let mut input = proc.stdin.take().unwrap();
+    let mut reader = BufReader::new(proc.stdout.take().unwrap());
+    let child = Tracked::add(proc)?;
+    input.write_all(HELPER).map_err(error)?;
+    serde_json::to_writer(&mut input, q).map_err(error)?;
+    drop(input);
+    let mut header = String::new();
+    reader.by_ref().take(128).read_line(&mut header).map_err(error)?;
+    if header != format!("WB:{size}\n") {
+        return Err("无法读取远程文件，请刷新目录并检查连接".into());
+    }
+    let partial = dest.with_file_name(format!(".workbench-{}-{}.part", std::process::id(), child.0));
+    let mut file = std::fs::File::create_new(&partial).map_err(error)?;
+    let result = (|| -> Result<(), String> {
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut count = 0;
+        let mut last = Instant::now();
+        loop {
+            let n = reader.read(&mut buf).map_err(error)?;
+            if n == 0 { break; }
+            count += n as u64;
+            if count > size { return Err("下载期间文件已变化".into()); }
+            file.write_all(&buf[..n]).map_err(error)?;
+            if last.elapsed() >= Duration::from_millis(250) {
+                progress(count);
+                last = Instant::now();
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if let Some(status) = child.check()? {
+                if status.success() && count == size {
+                    return file.sync_all().map_err(error);
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Err("传输中断或远程文件已变化，请刷新后重试".into())
+    })();
+    drop(file);
+    if let Err(message) = result.and_then(|_| {
+        let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (from, to) = (wide(&partial), wide(dest));
+        // Both paths are live NUL-terminated strings. MoveFileW never replaces
+        // an existing file, including one created while this transfer ran.
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+            return Err(error(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(message);
+    }
+    Ok(dest.display().to_string())
+}
+
 struct Pipe {
     _child: Tracked,
     requests: mpsc::Sender<Vec<u8>>,
-    lines: mpsc::Receiver<String>,
+    lines: mpsc::Receiver<Vec<u8>>,
     errors: Arc<Mutex<Vec<u8>>>,
+    stderr_done: mpsc::Receiver<()>,
 }
 impl Pipe {
     fn start(host: &str) -> Result<Self, String> {
-        let pipe = Self::spawn(helper_command(host, HELPER.len(), true))?;
-        pipe.requests.send(HELPER.to_vec()).map_err(error)?;
+        Self::with_helper(helper_command(host, HELPER.len(), true))
+    }
+    fn start_git(host: &str) -> Result<Self, String> {
+        Self::with_helper(command_for(host, HELPER.len(), "git-stream"))
+    }
+    fn with_helper(command: Command) -> Result<Self, String> {
+        let pipe = Self::spawn(command)?;
+        pipe.requests
+            .send(HELPER.to_vec())
+            .map_err(|_| pipe.failure_message(Instant::now()))?;
         Ok(pipe)
     }
     fn spawn(mut cmd: Command) -> Result<Self, String> {
@@ -603,8 +789,8 @@ impl Pipe {
             .spawn()
             .map_err(error)?;
         let mut input = proc.stdin.take().unwrap();
-        let reader = BufReader::new(proc.stdout.take().unwrap());
-        let errors = diagnostics(proc.stderr.take().unwrap());
+        let mut reader = BufReader::new(proc.stdout.take().unwrap());
+        let (errors, stderr_done) = diagnostics(proc.stderr.take().unwrap());
         let child = Tracked::add(proc)?;
         // Also bound the write when a remote helper stops consuming input.
         let (requests, rx) = mpsc::channel::<Vec<u8>>();
@@ -617,8 +803,16 @@ impl Pipe {
         });
         let (tx, lines) = mpsc::sync_channel(2);
         thread::spawn(move || {
-            for line in reader.lines().map_while(Result::ok) {
-                if line.starts_with("WB:") && tx.send(line).is_err() {
+            // Read raw bytes so non-UTF-8 SSH login banners or MOTDs before
+            // "WB:" never terminate the stdout reader early.
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                if matches!(reader.read_until(b'\n', &mut buf), Ok(0) | Err(_)) {
+                    break;
+                }
+                // Preserve WB bytes for strict JSON decoding, including paths.
+                if buf.starts_with(b"WB:") && tx.send(std::mem::take(&mut buf)).is_err() {
                     break;
                 }
             }
@@ -628,7 +822,24 @@ impl Pipe {
             requests,
             lines,
             errors,
+            stderr_done,
         })
+    }
+    fn failure_message(&self, deadline: Instant) -> String {
+        // A closing helper may flush stderr just after stdout. A stalled one
+        // must not extend the request's budget while we wait for diagnostics.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = self
+            .stderr_done
+            .recv_timeout(left.min(Duration::from_millis(80)));
+        let msg = String::from_utf8_lossy(&self.errors.lock().unwrap())
+            .trim()
+            .to_owned();
+        if msg.is_empty() {
+            "只读请求中断或超时，请重试".into()
+        } else {
+            msg
+        }
     }
     fn call(&mut self, q: &Value, timeout: Duration) -> Result<Value, String> {
         self.call_inner(q, timeout, None)
@@ -650,7 +861,9 @@ impl Pipe {
                 return Err(SEARCH_TIMEOUT.into());
             }
         }
-        self.requests.send(data).map_err(error)?;
+        if Instant::now() >= deadline || self.requests.send(data).is_err() {
+            return Err(self.failure_message(deadline));
+        }
         let result = loop {
             let wait = if let Some(flag) = cancel {
                 if flag.load(Ordering::Acquire) {
@@ -661,7 +874,7 @@ impl Pipe {
                     .ok_or(SEARCH_TIMEOUT)?
                     .min(SEARCH_POLL)
             } else {
-                timeout
+                deadline.saturating_duration_since(Instant::now())
             };
             match self.lines.recv_timeout(wait) {
                 Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_some() => continue,
@@ -670,23 +883,14 @@ impl Pipe {
         };
         match result {
             Ok(line) => {
-                let reply: Value = serde_json::from_str(&line[3..]).map_err(error)?;
+                let reply: Value = serde_json::from_slice(&line[3..]).map_err(error)?;
                 match (reply.get("data"), reply.get("error")) {
                     (Some(data), None) if !data.is_null() => Ok(reply),
                     (None, Some(Value::String(_))) => Ok(reply),
                     _ => Err("只读请求响应格式不正确，请重试".into()),
                 }
             }
-            Err(_) => {
-                let msg = String::from_utf8_lossy(&self.errors.lock().unwrap())
-                    .trim()
-                    .to_owned();
-                Err(if msg.is_empty() {
-                    "只读请求中断或超时，请重试".into()
-                } else {
-                    msg
-                })
-            }
+            Err(_) => Err(self.failure_message(deadline)),
         }
     }
 }
@@ -742,6 +946,275 @@ fn local_slot(map: &HashMap<String, Queue>, root: &str) -> (&'static str, bool) 
 }
 
 type Job = (Value, mpsc::Sender<Result<Value, String>>, Instant);
+
+// Only a read failing on a previously used pipe permits one retry.
+// A valid WB error is the final answer, even if the pipe was reused.
+type StartPipe = fn(&str) -> Result<Pipe, String>;
+fn read_reply(
+    cached: &mut Option<Pipe>,
+    host: &str,
+    q: &Value,
+    deadline: Instant,
+    per_call: Duration,
+    timeout: &str,
+    start: StartPipe,
+) -> Result<Value, String> {
+    loop {
+        if closing() || Instant::now() >= deadline {
+            return Err(timeout.into());
+        }
+        let reused = cached.is_some();
+        if !reused {
+            *cached = Some(start(host)?);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || closing() {
+            return Err(timeout.into());
+        }
+        match cached.as_mut().unwrap().call(q, left.min(per_call)) {
+            Ok(mut v) => {
+                return match v["error"].as_str() {
+                    Some(e) => Err(e.into()),
+                    None => Ok(v["data"].take()),
+                };
+            }
+            Err(e) => {
+                *cached = None;
+                if git_write(q) {
+                    return Err(format!("连接中断，Git 写入结果未确认，请先核对仓库状态。{e}"));
+                }
+                if !reused {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+// Independent of both the directory workers and the cancellable search.
+// All hosts share three Git workers and one bounded queue. Prefer interactive
+// work and warm hosts, but let the oldest job through after three bypasses.
+const GIT_BUDGET: Duration = Duration::from_secs(75);
+const GIT_TIMEOUT: &str = "Git 查询超时，请检查连接";
+const GIT_EXTRA_INTERACTIVE: usize = 8;
+const GIT_MAX_BYPASSES: usize = 3;
+type GitPool = Arc<Mutex<GitQueue>>;
+static GIT_POOL: OnceLock<GitPool> = OnceLock::new();
+#[derive(Default)]
+struct GitQueue {
+    workers: [GitWorker; 3],
+    pending: VecDeque<Job>,
+    bypasses: usize,
+}
+#[derive(Default)]
+enum GitWorker {
+    #[default]
+    Free,
+    Busy,
+    Idle(String, mpsc::Sender<Job>),
+}
+fn interactive_git(q: &Value) -> bool {
+    match q["op"].as_str() {
+        Some("status") => q["interactive"].as_bool() == Some(true),
+        Some("history" | "repos" | "show" | "diff") => q["prefetch"].as_bool() != Some(true),
+        _ => true,
+    }
+}
+impl GitQueue {
+    fn prune_expired(&mut self, now: Instant) {
+        if self.pending.front().is_some_and(|j| j.2 <= now) {
+            self.bypasses = 0;
+        }
+        self.pending.retain(|job| job.2 > now);
+    }
+    fn enqueue(&mut self, host: &str, job: Job) -> Result<Option<(usize, Job)>, String> {
+        let now = Instant::now();
+        if job.2 <= now {
+            return Err(GIT_TIMEOUT.into());
+        }
+        // Reuse the same host first, then fill a vacancy, then evict an
+        // idle connection to a different host. Never share a pipe across hosts.
+        let slot = self
+            .workers
+            .iter()
+            .position(|w| matches!(w, GitWorker::Idle(h, _) if h == host))
+            .or_else(|| {
+                self.workers
+                    .iter()
+                    .position(|w| matches!(w, GitWorker::Free))
+            })
+            .or_else(|| {
+                self.workers
+                    .iter()
+                    .position(|w| matches!(w, GitWorker::Idle(..)))
+            });
+        if let Some(i) = slot {
+            if let GitWorker::Idle(_, wake) =
+                std::mem::replace(&mut self.workers[i], GitWorker::Busy)
+            {
+                return Ok(wake.send(job).err().map(|e| (i, e.0)));
+            }
+            return Ok(Some((i, job)));
+        }
+        self.prune_expired(now);
+        // Leave room for clicks when background scans fill the normal queue.
+        let limit = if interactive_git(&job.0) {
+            QUEUE_LIMIT + GIT_EXTRA_INTERACTIVE
+        } else {
+            QUEUE_LIMIT
+        };
+        if self.pending.len() >= limit {
+            return Err("Git 查询过多，请稍后重试".into());
+        }
+        self.pending.push_back(job);
+        Ok(None)
+    }
+    fn pop_next(&mut self, current_host: &str) -> Option<Job> {
+        self.prune_expired(Instant::now());
+        if self.pending.len() <= 1 || self.bypasses >= GIT_MAX_BYPASSES {
+            self.bypasses = 0;
+            return self.pending.pop_front();
+        }
+        let pick = self
+            .pending
+            .iter()
+            .position(|j| interactive_git(&j.0) && j.0["host"].as_str() == Some(current_host))
+            .or_else(|| self.pending.iter().position(|j| interactive_git(&j.0)))
+            .or_else(|| {
+                self.pending
+                    .iter()
+                    .position(|j| j.0["host"].as_str() == Some(current_host))
+            })
+            .unwrap_or(0);
+        self.bypasses = if pick == 0 { 0 } else { self.bypasses + 1 };
+        self.pending.remove(pick)
+    }
+}
+fn git_write(q: &Value) -> bool {
+    matches!(
+        q["op"].as_str(),
+        Some("switch" | "stageFiles" | "unstageFiles" | "commitStaged")
+    )
+}
+pub fn git_operation(q: &Value) -> bool {
+    git_write(q)
+        || matches!(
+            q["op"].as_str(),
+            Some("repos" | "status" | "history" | "diff" | "show" | "branches")
+        )
+}
+pub fn fetch_git(q: &Value) -> Result<Value, String> {
+    let result = dispatch_git(
+        GIT_POOL.get_or_init(Default::default),
+        q,
+        Duration::from_secs(300),
+        GIT_BUDGET,
+        Pipe::start_git,
+    );
+    match result {
+        Err(e) if git_write(q) && e == GIT_TIMEOUT => {
+            Err("Git 写入超时，结果未确认，请先核对当前仓库".into())
+        }
+        other => other,
+    }
+}
+fn dispatch_git(
+    pool: &GitPool,
+    q: &Value,
+    idle: Duration,
+    budget: Duration,
+    start: StartPipe,
+) -> Result<Value, String> {
+    let host = q["host"].as_str().unwrap_or("");
+    if host.is_empty() || !git_operation(q) {
+        return Err("此通道仅支持远程 Git 操作".into());
+    }
+    valid(host)?;
+    let deadline = Instant::now() + budget;
+    let (tx, rx) = mpsc::channel();
+    let mut queue = pool.lock().unwrap();
+    if closing() {
+        return Err("工作台正在退出".into());
+    }
+    let spawn = queue.enqueue(host, (q.clone(), tx, deadline))?;
+    drop(queue);
+    if let Some((i, job)) = spawn {
+        let pool = pool.clone();
+        thread::spawn(move || git_worker(pool, i, job, idle, start));
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| GIT_TIMEOUT)?
+}
+fn git_worker(pool: GitPool, i: usize, mut job: Job, idle: Duration, start: StartPipe) {
+    let mut pipe = None;
+    let mut host = String::new();
+    loop {
+        let (q, reply, deadline) = job;
+        let result = if Instant::now() >= deadline {
+            // The job may expire between dequeue and wakeup. Keep the old host.
+            Err(GIT_TIMEOUT.into())
+        } else {
+            let requested = q["host"].as_str().unwrap();
+            if host != requested {
+                pipe = None;
+                host = requested.to_owned();
+            }
+            let result = read_reply(
+                &mut pipe,
+                &host,
+                &q,
+                deadline,
+                GIT_BUDGET,
+                GIT_TIMEOUT,
+                start,
+            );
+            // Startup can consume the last of a queued job's budget before
+            // its first write. Never offer that unconfirmed pipe for reuse.
+            if Instant::now() >= deadline {
+                pipe = None;
+                Err(GIT_TIMEOUT.into())
+            } else {
+                result
+            }
+        };
+        let mut queue = pool.lock().unwrap();
+        if closing() {
+            return;
+        }
+        if let Some(next) = queue.pop_next(&host) {
+            drop(queue);
+            job = next;
+            let _ = reply.send(result);
+            continue;
+        }
+        if pipe.is_none() {
+            queue.workers[i] = GitWorker::Free;
+            let _ = reply.send(result);
+            return;
+        }
+        // Publish availability before replying so a sequential caller reuses us.
+        let (wake, rx) = mpsc::channel();
+        queue.workers[i] = GitWorker::Idle(host.clone(), wake);
+        drop(queue);
+        let _ = reply.send(result);
+        job = match rx.recv_timeout(idle) {
+            Ok(next) => next,
+            Err(_) => {
+                pipe = None;
+                // Enqueue may have claimed this worker while the pipe was closing.
+                let mut queue = pool.lock().unwrap();
+                match rx.try_recv() {
+                    Ok(next) => next,
+                    Err(_) => {
+                        queue.workers[i] = GitWorker::Free;
+                        return;
+                    }
+                }
+            }
+        };
+    }
+}
+
 // One wake token per queued job. Always enqueue/dequeue under the pool lock,
 // never hold the lock while waiting on a token or doing IO. Keep one worker
 // per SSH host or local slot and alternate classes under contention, FIFO within each class.
@@ -825,16 +1298,87 @@ impl Queue {
 }
 type Pool = Arc<Mutex<HashMap<String, Queue>>>;
 static POOL: OnceLock<Pool> = OnceLock::new();
+#[cfg(not(test))]
+fn prewarm_host_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| std::path::PathBuf::from(base).join("local.bsp.workbench").join("prewarm_host"))
+}
+#[cfg(not(test))]
+fn remember_root_host(host: &str) {
+    let Some(path) = prewarm_host_path() else {
+        return;
+    };
+    if host.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, host.as_bytes());
+}
+#[cfg(test)]
+fn remember_root_host(_host: &str) {}
+
+pub fn prewarm_last_host() {
+    #[cfg(not(test))]
+    {
+        let Some(path) = prewarm_host_path() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let host = raw.trim();
+        if !host.is_empty() && valid(host).is_ok() {
+            prewarm_pool(
+                POOL.get_or_init(Default::default),
+                host,
+                Duration::from_secs(300),
+                Pipe::start,
+            );
+        }
+    }
+}
+fn prewarm_pool(pool: &Pool, host: &str, idle: Duration, start: StartPipe) {
+    if host.is_empty() || closing() || valid(host).is_err() {
+        return;
+    }
+    let mut map = pool.lock().unwrap();
+    if map.contains_key(host) {
+        return;
+    }
+    let key = host.to_owned();
+    let (queue, receive) = Queue::new();
+    map.insert(key.clone(), queue);
+    drop(map);
+    spawn_read_worker(pool.clone(), key.clone(), key, receive, idle, start, true);
+}
 pub fn fetch(host: &str, q: &Value) -> Result<Value, String> {
     // A second local worker starts only on contention across volumes.
     let idle = Duration::from_secs(if host.is_empty() { 60 } else { 300 });
-    dispatch(
+    let result = dispatch(
         POOL.get_or_init(Default::default),
         host,
         q,
         idle,
         Pipe::start,
-    )
+    );
+    if result.is_ok()
+        && q["op"] == "ls"
+        && q["path"].as_str().unwrap_or("").is_empty()
+        && q["dirsOnly"].as_bool() != Some(true)
+    {
+        remember_root_host(host);
+    }
+    result
+}
+fn read_timeout(q: &Value) -> &'static str {
+    if q["op"] == "read" {
+        "文件读取超时，请重试"
+    } else {
+        "目录查询超时，请重试"
+    }
 }
 fn dispatch(
     pool: &Pool,
@@ -849,14 +1393,7 @@ fn dispatch(
         return Err("此通道仅支持只读操作".into());
     }
     // Tree expansions and previews can already have waited in the UI queue.
-    let timeout = |q: &Value| {
-        if q["op"] == "read" {
-            "文件读取超时，请重试"
-        } else {
-            "目录查询超时，请重试"
-        }
-    };
-    let message = timeout(q);
+    let message = read_timeout(q);
     let waited = if matches!(q["op"].as_str(), Some("ls" | "read")) {
         q["queueWaitMs"].as_u64().unwrap_or(0)
     } else {
@@ -896,13 +1433,38 @@ fn dispatch(
     queue.push(job).map_err(error)?;
     map.insert(key.clone(), queue);
     drop(map);
-    let pool = pool.clone();
+    spawn_read_worker(pool.clone(), key, transport, receive, idle, start, false);
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| message)?
+}
+fn spawn_read_worker(
+    pool: Pool,
+    key: String,
+    transport: String,
+    receive: mpsc::Receiver<()>,
+    idle: Duration,
+    start: StartPipe,
+    warm_up: bool,
+) {
     thread::spawn(move || {
-        let mut pipe: Option<Pipe> = None;
+        let mut pipe: Option<Pipe> = if warm_up && !closing() {
+            start(&transport).ok()
+        } else {
+            None
+        };
+        let mut served = false;
         loop {
             // Keep the worker warm only when there is a connection to reuse.
             // A failed handshake should not reserve a thread for five minutes.
-            let wait = if pipe.is_some() { idle } else { Duration::ZERO };
+            let wait = if pipe.is_some() {
+                if warm_up && !served {
+                    idle.min(Duration::from_secs(60))
+                } else {
+                    idle
+                }
+            } else {
+                Duration::ZERO
+            };
             let (q, reply, deadline) = match receive.recv_timeout(wait) {
                 Ok(()) => pool
                     .lock()
@@ -922,52 +1484,47 @@ fn dispatch(
                     }
                 }
             };
-            let mut result = Err(timeout(&q).into());
-            let tries = if pipe.is_some() { 2 } else { 1 };
-            for _ in 0..tries {
-                if Instant::now() >= deadline || CLOSING.load(Ordering::Acquire) {
-                    break;
-                }
-                if pipe.is_none() {
-                    match start(&transport) {
-                        Ok(p) => pipe = Some(p),
-                        Err(e) => {
-                            result = Err(e);
-                            break;
-                        }
-                    }
-                }
-                match pipe.as_mut().unwrap().call(
-                    &q,
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_secs(20)),
-                ) {
-                    Ok(v) => {
-                        result = match v["error"].as_str() {
-                            Some(e) => Err(e.into()),
-                            None => Ok(v["data"].clone()),
-                        };
-                        break;
-                    }
-                    Err(e) => {
-                        pipe = None;
-                        result = Err(e)
-                    }
-                }
-            }
+            served = true;
+            let result = read_reply(
+                &mut pipe,
+                &transport,
+                &q,
+                deadline,
+                Duration::from_secs(20),
+                read_timeout(&q),
+                start,
+            );
             if transport.is_empty() {
                 pool.lock().unwrap().get_mut(&key).unwrap().running = None;
             }
             let _ = reply.send(result);
         }
     });
-    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| message)?
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_download_publishes_only_complete_files_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("wb-transfer-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("test.img");
+        let receive = |bytes| {
+            let mut cmd = Command::new("python.exe");
+            cmd.args(["-I", "-c", &format!(
+                "import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'WB:4096\\n'+b'x'*{bytes})"
+            )]);
+            receive_build_file(cmd, &json!({}), &dest, 4096, |_| {})
+        };
+        assert!(receive(100).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        receive(4096).unwrap();
+        assert!(receive(4096).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![b'x';4096]);
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn search_registry_bounds_and_expires_entries_without_evicting_live_requests() {
@@ -1132,7 +1689,7 @@ for raw in sys.stdin.buffer:
         p.requests.send(bytes).unwrap();
         drop(p.requests);
         let reply = p.lines.recv_timeout(budget).unwrap();
-        let value: Value = serde_json::from_str(&reply[3..]).unwrap();
+        let value: Value = serde_json::from_slice(&reply[3..]).unwrap();
         assert_eq!(value["data"]["reason"], "cancelled");
         assert!(matches!(
             p.lines.recv_timeout(budget),
@@ -1559,6 +2116,41 @@ for line in sys.stdin:
         assert!(start.elapsed() < Duration::from_secs(5));
     }
     #[test]
+    fn stream_ignores_non_utf8_banners_but_rejects_damaged_data() {
+        let mut pipe = Pipe::spawn(local(
+            r#"import sys
+sys.stdout.buffer.write(b'\xff welcome\n')
+for result in (b'valid', b'damaged\xff'):
+    sys.stdin.buffer.readline()
+    sys.stdout.buffer.write(b'WB:{"data":"' + result + b'"}\r\n')
+"#,
+        ))
+        .unwrap();
+        let timeout = Duration::from_secs(5);
+        let q = json!({"op": "status"});
+        assert_eq!(pipe.call(&q, timeout).unwrap()["data"], "valid");
+        assert!(pipe.call(&q, timeout).is_err());
+    }
+    #[test]
+    fn stream_returns_stderr_when_the_helper_exits_early() {
+        let mut pipe = Pipe::spawn(local(
+            "import sys; sys.stdin.buffer.readline(); sys.stderr.write('helper unavailable')",
+        ))
+        .unwrap();
+        let q = json!({"op": "history"});
+        let error = pipe.call(&q, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(error, "helper unavailable");
+    }
+    #[test]
+    fn stream_expired_call_never_writes_a_request() {
+        let mut pipe = echo("").unwrap();
+        assert!(pipe.call(&json!({"n":"expired"}), Duration::ZERO).is_err());
+        let reply = pipe
+            .call(&json!({"n":"next"}), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reply["data"][1], "next");
+    }
+    #[test]
     fn stream_timeout_includes_write_and_releases_process() {
         let mut pipe = Pipe::spawn(local("import time; time.sleep(30)")).unwrap();
         let id = pipe._child.0;
@@ -1611,6 +2203,9 @@ for line in sys.stdin:
         let pool = SEARCH_POOL.get_or_init(Default::default);
         mock_search(pool, "shutdown", "ready", Duration::from_secs(5)).unwrap();
         assert_eq!(children().lock().unwrap().len(), 4);
+        let git = GIT_POOL.get_or_init(Default::default);
+        mock_git(git, "shutdown", "ready").unwrap();
+        assert_eq!(children().lock().unwrap().len(), 5);
         let mark = search_mark("shutdown");
         let active =
             thread::spawn(move || mock_search(pool, "shutdown", "wait", Duration::from_secs(5)));
@@ -1620,6 +2215,7 @@ for line in sys.stdin:
         assert!(pool.lock().unwrap().is_none());
         std::fs::remove_file(mark).unwrap();
         assert!(mock_search(pool, "shutdown", "new", Duration::from_secs(5)).is_err());
+        assert!(mock_git(git, "shutdown", "new").is_err());
         assert!(children().lock().unwrap().is_empty());
         for pipe in [first, other] {
             assert!(matches!(
@@ -1659,6 +2255,267 @@ for line in sys.stdin:
             Duration::from_millis(500),
             mock_stream,
         )
+    }
+    fn mock_git(pool: &GitPool, host: &str, n: &str) -> Result<Value, String> {
+        dispatch_git(
+            pool,
+            &json!({"host":host, "op":"status", "n":n}),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            mock_stream,
+        )
+    }
+    #[test]
+    fn git_stream_accepts_only_remote_git_operations() {
+        let pool = GitPool::default();
+        for op in [
+            "ls",
+            "read",
+            "terminalDir",
+            "search",
+            "start",
+            "save",
+            "poll",
+            "commit",
+            "",
+        ] {
+            let q = json!({"op":op,"host":"mock"});
+            assert!(dispatch_git(&pool, &q, Duration::ZERO, GIT_BUDGET, |_| panic!()).is_err());
+        }
+        assert!(mock_git(&pool, "", "status").is_err());
+        assert!(mock_git(&pool, "-invalid", "status").is_err());
+        for op in [
+            "repos", "status", "history", "diff", "show", "branches", "switch", "stageFiles",
+            "unstageFiles", "commitStaged",
+        ] {
+            assert!(git_operation(&json!({"op":op})));
+        }
+        // Run the actual embedded Python protocol locally with no SSH or Git repo.
+        let mut p = Pipe::start_git("").unwrap();
+        for op in ["repos", "ls", "repos"] {
+            let q = json!({"op":op,"root":concat!(env!("CARGO_MANIFEST_DIR"), "/src")});
+            let reply = p.call(&q, Duration::from_secs(5)).unwrap();
+            if op == "repos" {
+                assert!(reply["data"]["dirs"].is_array());
+            } else {
+                assert!(reply["error"].is_string());
+            }
+        }
+    }
+    #[test]
+    fn git_writes_never_replay_after_transport_loss() {
+        for op in ["switch", "stageFiles", "unstageFiles", "commitStaged"] {
+            let pool = GitPool::default();
+            // An automatic replay on a new pipe would return success.
+            mock_git(&pool, "a", "disconnect").unwrap();
+            let result = dispatch_git(
+                &pool,
+                &json!({"host":"a","op":op,"n":"write"}),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                mock_stream,
+            );
+            assert!(result.unwrap_err().contains("结果未确认"));
+            assert_eq!(mock_git(&pool, "a", "next").unwrap()[1], "next");
+        }
+    }
+    #[test]
+    fn git_pool_reuses_only_matching_hosts_and_recovers_stale_transport() {
+        let pool = GitPool::default();
+        let first = mock_git(&pool, "a", "start").unwrap();
+        let other = mock_git(&pool, "b", "start").unwrap();
+        assert_ne!(first[0], other[0]);
+        assert_eq!(mock_git(&pool, "a", "file").unwrap_err(), "No such file");
+        assert_eq!(mock_git(&pool, "a", "disconnect").unwrap()[0], first[0]);
+        assert_ne!(mock_git(&pool, "a", "again").unwrap()[0], first[0]);
+        assert_eq!(mock_git(&pool, "b", "again").unwrap()[0], other[0]);
+        assert!(mock_git(&pool, "a", "garbled").is_err());
+        assert_eq!(mock_git(&pool, "a", "ok").unwrap()[1], "ok");
+    }
+    #[test]
+    fn git_pool_bounds_waiters_and_reuses_expired_slots_in_order() {
+        let mut q = GitQueue::default();
+        let job = |n| {
+            (
+                json!({"op":"status","host":"a","n":n}),
+                mpsc::channel().0,
+                Instant::now() + GIT_BUDGET,
+            )
+        };
+        for i in 0..3 {
+            assert_eq!(q.enqueue("a", job(i)).unwrap().unwrap().0, i);
+        }
+        for n in 0..QUEUE_LIMIT {
+            assert!(q.enqueue("a", job(n)).unwrap().is_none());
+        }
+        assert!(q.enqueue("a", job(99)).is_err());
+        q.pending[0].2 = Instant::now();
+        assert!(q.enqueue("a", job(99)).unwrap().is_none());
+        assert_eq!(q.pending.len(), QUEUE_LIMIT);
+        assert_eq!(q.pending.front().unwrap().0["n"], 1);
+        assert_eq!(q.pending.back().unwrap().0["n"], 99);
+        for n in 0..8 {
+            let mut click = job(n);
+            click.0["interactive"] = json!(true);
+            assert!(q.enqueue("a", click).unwrap().is_none());
+        }
+        let mut diff = job(100);
+        diff.0["op"] = json!("diff");
+        assert!(q.enqueue("a", diff).is_err());
+        assert_eq!(q.pending.len(), QUEUE_LIMIT + 8);
+    }
+    #[test]
+    fn git_clicks_precede_speculative_reads_on_a_warm_host() {
+        let mut q = GitQueue::default();
+        for (op, interactive) in [("repos", false), ("history", false), ("diff", true), ("history", true)] {
+            q.pending.push_back((
+                json!({"op":op, "host":"lab", "prefetch":!interactive}),
+                mpsc::channel().0,
+                Instant::now() + GIT_BUDGET,
+            ));
+        }
+        assert_eq!(q.pop_next("lab").unwrap().0["op"], "diff");
+        assert_eq!(q.pop_next("lab").unwrap().0["prefetch"], false);
+        assert_eq!(q.pop_next("lab").unwrap().0["op"], "repos");
+        assert_eq!(q.pop_next("lab").unwrap().0["op"], "history");
+    }
+    #[test]
+    fn git_priority_reuses_hosts_without_starving_older_requests() {
+        let mut q = GitQueue::default();
+        for (host, op, manual) in [
+            ("b", "status", false),
+            ("b", "history", false),
+            ("a", "status", false),
+            ("a", "status", true),
+            ("a", "diff", false),
+            ("a", "show", false),
+            ("a", "history", false),
+        ] {
+            q.pending.push_back((
+                json!({"op":op, "host":host, "interactive":manual}),
+                mpsc::channel().0,
+                Instant::now() + GIT_BUDGET,
+            ));
+        }
+        let first = q.pop_next("a").unwrap().0;
+        assert_eq!(first["interactive"], true);
+        assert_eq!(q.pop_next("a").unwrap().0["op"], "diff");
+        assert_eq!(q.pop_next("a").unwrap().0["op"], "show");
+        let oldest = q.pop_next("a").unwrap().0;
+        assert_eq!(oldest["host"], "b");
+        assert_eq!(oldest["op"], "status");
+        assert_eq!(q.pop_next("a").unwrap().0["host"], "a");
+        assert_eq!(q.pop_next("a").unwrap().0["op"], "history");
+        assert_eq!(q.pop_next("a").unwrap().0["op"], "status");
+    }
+    #[test]
+    fn git_queued_deadlines_are_checked_before_prioritizing_the_next_request() {
+        let mut q = GitQueue::default();
+        q.pending.push_back((
+            json!({"op":"diff","host":"a"}),
+            mpsc::channel().0,
+            Instant::now(),
+        ));
+        q.pending.push_back((
+            json!({"op":"status","host":"b"}),
+            mpsc::channel().0,
+            Instant::now() + GIT_BUDGET,
+        ));
+        assert_eq!(q.pop_next("a").unwrap().0["host"], "b");
+        assert!(q.pop_next("a").is_none());
+    }
+    #[test]
+    fn git_expired_job_cannot_evict_an_idle_connection() {
+        let mut queue = GitQueue::default();
+        let mut receivers = Vec::new();
+        for worker in &mut queue.workers {
+            let (tx, rx) = mpsc::channel();
+            *worker = GitWorker::Idle("a".into(), tx);
+            receivers.push(rx);
+        }
+        let expired = (
+            json!({"op":"status","host":"b"}),
+            mpsc::channel().0,
+            Instant::now(),
+        );
+        assert_eq!(queue.enqueue("b", expired).unwrap_err(), GIT_TIMEOUT);
+        for rx in receivers {
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
+    #[test]
+    fn git_timeout_during_launch_reaps_the_unconfirmed_child() {
+        use std::sync::atomic::AtomicU32;
+        static PID: AtomicU32 = AtomicU32::new(0);
+        fn slow_start(host: &str) -> Result<Pipe, String> {
+            let pipe = echo(host)?;
+            PID.store(pipe._child.0, Ordering::Release);
+            thread::sleep(Duration::from_millis(100));
+            Ok(pipe)
+        }
+        let pool = GitPool::default();
+        pool.lock().unwrap().workers[0] = GitWorker::Busy;
+        let (tx, rx) = mpsc::channel();
+        let worker_pool = pool.clone();
+        let worker = thread::spawn(move || {
+            let q = json!({"op":"status","host":"a","n":"launch"});
+            let job = (q, tx, Instant::now() + Duration::from_millis(50));
+            git_worker(worker_pool, 0, job, Duration::from_secs(5), slow_start);
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result.unwrap_err(), GIT_TIMEOUT);
+        let pid = PID.load(Ordering::Acquire);
+        assert_ne!(pid, 0);
+        let reaped = !children().lock().unwrap().contains_key(&pid);
+        let slot = std::mem::take(&mut pool.lock().unwrap().workers[0]);
+        let free = matches!(slot, GitWorker::Free);
+        drop(slot);
+        worker.join().unwrap();
+        assert!(reaped && free);
+    }
+    #[test]
+    fn git_worker_drains_pending_jobs_then_reaps_the_idle_child() {
+        let pool = GitPool::default();
+        let mut replies = Vec::new();
+        for n in ["first", "second", "third"] {
+            let (tx, rx) = mpsc::channel();
+            replies.push(rx);
+            pool.lock().unwrap().pending.push_back((
+                json!({"op":"status","host":"a","n":n}),
+                tx,
+                Instant::now() + GIT_BUDGET,
+            ));
+        }
+        let first = dispatch_git(
+            &pool,
+            &json!({"host":"a","op":"repos","n":"start"}),
+            Duration::from_millis(120),
+            GIT_BUDGET,
+            mock_stream,
+        )
+        .unwrap();
+        for (rx, n) in replies.into_iter().zip(["first", "second", "third"]) {
+            let result = rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(result[0], first[0]);
+            assert_eq!(result[1], n);
+        }
+        let id = first[0].as_u64().unwrap() as u32;
+        wait_for_search(|| !children().lock().unwrap().contains_key(&id));
+    }
+    #[test]
+    fn git_budget_includes_waiting_and_never_resets_on_retry() {
+        let pool = GitPool::default();
+        mock_git(&pool, "a", "warm").unwrap();
+        let q = json!({"host":"a","op":"diff","n":"delayed"});
+        let result = dispatch_git(
+            &pool,
+            &q,
+            Duration::from_secs(1),
+            Duration::from_millis(150),
+            mock_stream,
+        );
+        assert!(result.unwrap_err().contains("超时"));
+        assert_eq!(mock_git(&pool, "a", "next").unwrap()[1], "next");
     }
     #[test]
     fn expired_preview_does_not_open_a_connection() {
@@ -1833,5 +2690,60 @@ for line in sys.stdin:
         assert!(now.elapsed() < Duration::from_secs(1));
         drop(rx);
         assert_eq!(mock_call(&pool, "next").unwrap()[1], "next");
+    }
+
+    #[test]
+    fn prewarm_reuses_warm_pipe_and_recovers_after_failed_warmup() {
+        use std::sync::atomic::AtomicUsize;
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+        fn count_start(_host: &str) -> Result<Pipe, String> {
+            let n = STARTS.fetch_add(1, Ordering::SeqCst);
+            let script = format!(
+                "import json,sys\nfor l in sys.stdin:\n q=json.loads(l)\n print('WB:'+json.dumps({{'data':[{n},q['path']]}}),flush=True)\n"
+            );
+            Pipe::spawn(local(&script))
+        }
+        let pool = Pool::default();
+        prewarm_pool(&pool, "warm-host", Duration::from_secs(5), count_start);
+        let first = dispatch(
+            &pool,
+            "warm-host",
+            &json!({"op":"ls","path":"a"}),
+            Duration::from_secs(5),
+            count_start,
+        )
+        .unwrap();
+        let second = dispatch(
+            &pool,
+            "warm-host",
+            &json!({"op":"read","path":"b"}),
+            Duration::from_secs(5),
+            count_start,
+        )
+        .unwrap();
+        assert_eq!(first, json!([0, "a"]));
+        assert_eq!(second, json!([0, "b"]));
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+
+        static FAIL_ONCE: AtomicUsize = AtomicUsize::new(0);
+        fn fail_then_ok(_host: &str) -> Result<Pipe, String> {
+            if FAIL_ONCE.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("offline".into());
+            }
+            let script =
+                "import json,sys\nfor l in sys.stdin:\n q=json.loads(l)\n print('WB:'+json.dumps({'data':q['path']}),flush=True)\n";
+            Pipe::spawn(local(script))
+        }
+        prewarm_pool(&pool, "flaky-host", Duration::from_secs(5), fail_then_ok);
+        thread::sleep(Duration::from_millis(40));
+        let ok = dispatch(
+            &pool,
+            "flaky-host",
+            &json!({"op":"ls","path":"recovered"}),
+            Duration::from_secs(5),
+            fail_then_ok,
+        )
+        .unwrap();
+        assert_eq!(ok, json!("recovered"));
     }
 }

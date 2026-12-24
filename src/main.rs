@@ -33,6 +33,54 @@ fn error(e: impl ToString) -> String {
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace(char::from(39), "'\"'\"'"))
 }
+
+// A captured WebView pointer can be released outside the window. Resolve the
+// open directory without staging a potentially multi-GiB file for an OLE drag.
+fn transfer_drop_folder() -> Result<Value, String> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{GetAncestor, GetClassNameW, GetCursorPos, WindowFromPoint, GA_ROOT},
+    };
+    let mut point = POINT { x: 0, y: 0 };
+    let mut class = [0u16; 128];
+    // SAFETY: buffers are live and sized for these calls. The window handle
+    // is borrowed from the OS and only compared with Explorer's HWNDs.
+    let (window, len) = unsafe {
+        if GetCursorPos(&mut point) == 0 {
+            return Err("未能定位鼠标位置".into());
+        }
+        let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        (root, GetClassNameW(root, class.as_mut_ptr(), class.len() as i32))
+    };
+    let target = match String::from_utf16_lossy(&class[..len as usize]).as_str() {
+        "Progman" | "WorkerW" => "desktop".to_owned(),
+        "CabinetWClass" | "ExploreWClass" => (window as usize).to_string(),
+        _ => return Err("请将文件拖到桌面或资源管理器的文件夹窗口".into()),
+    };
+    let output = Command::new("powershell.exe")
+        .creation_flags(0x08000000)
+        .env("WB_DROP_TARGET", target)
+        .args(["-NoLogo", "-NoProfile", "-Sta", "-Command", r#"
+            [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+            if ($env:WB_DROP_TARGET -eq 'desktop') {
+                [Console]::Write([Environment]::GetFolderPath('DesktopDirectory'))
+            } else {
+                $shell = New-Object -ComObject Shell.Application
+                $matches = @($shell.Windows() | Where-Object { $_.HWND -eq [long]$env:WB_DROP_TARGET })
+                if ($matches.Count -eq 1) { [Console]::Write($matches[0].Document.Folder.Self.Path) }
+            }
+        "#])
+        .output().map_err(error)?;
+    let path = String::from_utf8(output.stdout).map_err(error)?;
+    let folder = std::path::Path::new(&path);
+    if folder.is_absolute() && folder.is_dir() {
+        Ok(json!(path))
+    } else {
+        // Multiple Explorer tabs can share a HWND. Never guess which one.
+        request(json!({"op":"browse"}))
+    }
+}
+
 fn request(q: Value) -> Result<Value, String> {
     let host = q["host"].as_str().unwrap_or("");
     valid(host)?;
@@ -42,7 +90,29 @@ fn request(q: Value) -> Result<Value, String> {
     if matches!(q["op"].as_str(), Some("ls" | "read" | "terminalDir")) {
         return remote::fetch(host, &q);
     }
+    if !host.is_empty() && remote::git_operation(&q) {
+        return remote::fetch_git(&q);
+    }
 
+    if q["op"] == "transferDrop" {
+        return transfer_drop_folder();
+    }
+    if q["op"] == "transferList" {
+        return unpack(remote::transfer_list(host, &q)?);
+    }
+    if q["op"] == "pickUploads" {
+        let result = Command::new("powershell.exe").creation_flags(0x08000000)
+            .args(["-NoLogo", "-NoProfile", "-Sta", "-Command", r#"
+                [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+                Add-Type -AssemblyName System.Windows.Forms
+                $f=New-Object System.Windows.Forms.OpenFileDialog
+                $f.Multiselect=$true
+                if ($f.ShowDialog() -eq 'OK') {
+                    [Console]::Write((ConvertTo-Json -Compress -InputObject @($f.FileNames)))
+                } else { [Console]::Write('[]') }
+            "#]).output().map_err(error)?;
+        return serde_json::from_slice(&result.stdout).map_err(error);
+    }
     if q["op"] == "browse" {
         let result=Command::new("powershell.exe").creation_flags(0x08000000).args(["-NoLogo","-NoProfile","-Sta","-Command",r#"[Console]::OutputEncoding=[Text.Encoding]::UTF8; $f=(New-Object -ComObject Shell.Application).BrowseForFolder(0,'Select project directory',0x51,0); if($f){[Console]::Write($f.Self.Path)}"#]).output().map_err(error)?;
         return Ok(json!(String::from_utf8_lossy(&result.stdout)
@@ -61,6 +131,9 @@ fn unpack(out: Vec<u8>) -> Result<Value, String> {
 }
 #[tauri::command]
 async fn api(q: Value) -> Result<Value, String> {
+    if q["op"] == "transferControl" {
+        return remote::transfer_control(&q);
+    }
     // Do not queue cancellation behind the work it needs to stop.
     if q["op"] == "cancelSearch" {
         remote::cancel_search(&q);
@@ -75,6 +148,27 @@ async fn api(q: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || request(q))
         .await
         .map_err(error)?
+}
+#[tauri::command]
+async fn transfer(q: Value, progress: Channel<Value>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        remote::transfer(&q, |data| { let _ = progress.send(data); })
+    }).await.map_err(error)?
+}
+#[tauri::command]
+async fn build_download(q: Value, progress: Channel<u64>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest = request(json!({"op":"browse"}))?;
+        let folder = dest.as_str().unwrap_or_default();
+        if folder.is_empty() {
+            return Ok(String::new());
+        }
+        remote::download_build(&q, std::path::Path::new(folder), |n| {
+            let _ = progress.send(n);
+        })
+    })
+    .await
+    .map_err(error)?
 }
 struct Session {
     write: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -246,6 +340,7 @@ fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), String> {
             c
         } else {
             let mut c = CommandBuilder::new("ssh.exe");
+            c.env("WB_SSH", "1");
             c.args(["-tt", host, &ssh_shell(&dir)]);
             c
         };
@@ -412,12 +507,79 @@ fn quit(app: tauri::AppHandle, state: tauri::State<'_, Store>) {
 fn connected(state: tauri::State<'_, Store>) -> usize {
     state.lock().unwrap().len()
 }
+#[tauri::command]
+fn focus_main(app: tauri::AppHandle) -> Result<(), String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主窗口不可用".to_string())?;
+    if main.is_minimized().map_err(error)? {
+        main.unminimize().map_err(error)?;
+    }
+    main.set_focus().map_err(error)
+}
+#[tauri::command]
+fn set_window_theme(app: tauri::AppHandle, dark: bool, ocean: bool) -> Result<(), String> {
+    for window in app.webview_windows().values() {
+        apply_window_theme(window, dark, ocean)?;
+    }
+    Ok(())
+}
+fn apply_window_theme(window: &tauri::WebviewWindow, dark: bool, ocean: bool) -> Result<(), String> {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    };
+    window
+        .set_theme(Some(if dark { tauri::Theme::Dark } else { tauri::Theme::Light }))
+        .map_err(error)?;
+    // Windows 11 can tint native captions with the user's accent even in
+    // dark mode. Older systems ignore these overrides and use set_theme.
+    let hwnd = window.hwnd().map_err(error)?.0;
+    // COLORREF uses 0x00BBGGRR. Match --frame and --ink in web/ui.css.
+    let (frame, text): (u32, u32) = if ocean {
+        (0x160f09, 0xf4e7da)
+    } else if dark {
+        (0, 0xffffff)
+    } else {
+        (0xf3ede8, 0x483528)
+    };
+    for (attribute, color) in [
+        (DWMWA_CAPTION_COLOR, frame),
+        (DWMWA_TEXT_COLOR, text),
+        (DWMWA_BORDER_COLOR, frame),
+    ] {
+        // SAFETY: the window owns hwnd and DWM copies one COLORREF synchronously.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                std::ptr::from_ref(&color).cast(),
+                std::mem::size_of_val(&color) as u32,
+            );
+        }
+    }
+    Ok(())
+}
 fn main() {
+    remote::prewarm_last_host();
     const EXIT_SCRIPT: &str =
         "window.requestExit ? window.requestExit() : window.__TAURI__.core.invoke('quit')";
     tauri::Builder::default()
         .manage(Store::default())
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::DragDrop(drag) = event {
+                use tauri::DragDropEvent::*;
+                let data = match drag {
+                    Enter { position, .. } | Over { position } => json!([position.x, position.y]),
+                    Drop { paths, position } => json!([position.x, position.y, paths]),
+                    _ => json!([]),
+                };
+                if let Some(web) = window.get_webview_window("main") {
+                    let _ = web.eval(&format!("window.workbenchDrop?.(...{data})"));
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if let Some(web) = window.get_webview_window("main") {
                     if web.eval(EXIT_SCRIPT).is_ok() {
@@ -426,7 +588,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![api, connect, io, quit, connected])
+        .invoke_handler(tauri::generate_handler![api, transfer, build_download, connect, io, quit, connected, focus_main, set_window_theme])
         .run(tauri::generate_context!())
         .expect("Workbench");
 }

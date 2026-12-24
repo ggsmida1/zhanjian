@@ -1,0 +1,538 @@
+import { diagnostic } from "./diagnostic.mjs";
+import { exportLog } from "./log.mjs";
+
+// One controller per output pane. Event handlers close over the actual view,
+// never over a global "current" panel that another click could change.
+export function createLogView(
+  kind,
+  { root, btn, esc, icons, project, address, jump, notify, invalidate, commands, asideDefault = true },
+) {
+  const serial = kind === "serial";
+  const content = document.createElement("div");
+  content.className = "logContent";
+  root.prepend(content);
+  const cmd = (action, label, icon, title = label) => btn(action, label, icon, "", title, kind);
+  content.innerHTML =
+    '<div class="logMain"><div class="logBar line">' +
+    (serial
+      ? '<div class="serialQuick line">' +
+        '<select id="serialPort" aria-label="串口端口"></select>' +
+        btn("serialRefreshPorts", "", "RefreshCw", "", "刷新串口列表") +
+        '<input id="serialBaud" list="serialBauds" aria-label="波特率" placeholder="115200" spellcheck="false">' +
+        '<datalist id="serialBauds">' +
+        ["115200", "921600", "1500000", "460800", "230400", "57600", "38400", "9600"]
+          .map((b) => '<option value="' + b + '"></option>')
+          .join("") +
+        "</datalist>" +
+        btn("serialQuickConnect", "连接", "Plug", "primary", "直接连接所选串口") +
+        "</div>"
+      : "") +
+    '<span class="logState ellipsis"></span>' +
+    (serial
+      ? btn("serialReconnect", "重连", "Plug", "primary", "重新连接当前串口") +
+        cmd("unplug", "断开", "Unplug")
+      : cmd("poll", "重连", "RefreshCw") +
+        cmd("build", "", "Plus", "自定义命令") +
+        cmd("bspRepeat", "再次运行", "RotateCcw")) +
+    '<small class="bad logTrim" role="status">日志已截断</small><span class="grow"></span>' +
+    (serial
+      ? '<div class="serialFilterWrap">' +
+        '<input class="logFilter" id="serialFilter" aria-label="过滤日志" placeholder="筛选日志" spellcheck="false">' +
+        btn("clearSerialFilter", "", "X", "serialFilterClear", "清除筛选，返回终端") +
+        "</div>"
+      : '<input class="logFilter" id="' +
+        kind +
+        'Filter" aria-label="过滤日志" placeholder="筛选日志" spellcheck="false">') +
+    cmd("pause", "", "Pause", "暂停跟随") +
+    (serial
+      ? btn("serialLock", "", "Unlock", "", "锁定为只读，防止误输入") +
+        btn("serialClear", "", "Eraser", "", "清空终端显示（保留导出缓冲）") +
+        btn("serialBar", "", "Send", "", "展开底部命令栏")
+      : "") +
+    cmd("export", "", "Download", "导出日志") +
+    (serial ? btn("serialAside", "", "PanelRight", "", "展开/收起右侧面板") : "") +
+    "</div>" +
+    (serial ? '<div class="serialTerm" hidden></div>' : "") +
+    '<div class="logOutput" tabindex="0"></div><div class="logEmpty"></div>' +
+    (serial ? "" : '<div class="firstIssue"></div>') +
+    "</div>" +
+    (serial
+      ? '<div class="logAside serialAside">' +
+        '<div class="serialCmdSection">' +
+        '<div class="line logTitle">' +
+        icons.Terminal +
+        '快捷指令<span class="grow"></span>' +
+        btn("addSerialCmd", "", "Plus", "", "添加快捷指令") +
+        "</div>" +
+        '<div class="serialCmdList"></div>' +
+        "</div>" +
+        '<div class="serialNoteSection">' +
+        '<div class="line logTitle">' +
+        icons.ScrollText +
+        '临时记事<span class="grow"></span>' +
+        btn("copySerialScratch", "", "Copy", "", "复制全部内容") +
+        btn("clearSerialScratch", "", "Trash2", "", "清空记事") +
+        "</div>" +
+        '<textarea id="serialScratch" class="serialScratch" spellcheck="false" aria-label="临时日志记事本" placeholder="在左侧划选文字或三击选中整行，直接拖到这里暂存；也可直接编辑备注"></textarea>' +
+        "</div>" +
+        "</div>"
+      : '<div class="logAside"><div class="line logTitle">' +
+        icons.History +
+        '任务记录</div><div class="logItems"></div></div>');
+  const find = (selector) => content.querySelector(selector);
+  const button = (name) => find('[data-action="' + name + '"]');
+  const output = find(".logOutput"),
+    termHost = find(".serialTerm"),
+    aside = find(".logAside"),
+    bar = find(".logBar"),
+    input = find(".logFilter"),
+    filterWrap = find(".serialFilterWrap"),
+    state = find(".logState"),
+    quickBox = find(".serialQuick"),
+    portSelect = find("#serialPort"),
+    baudInput = find("#serialBaud"),
+    noteSection = find(".serialNoteSection"),
+    scratch = find("#serialScratch");
+  const empty = find(".logEmpty"),
+    items = find(".logItems"),
+    issue = find(".firstIssue");
+  let showBar = false,
+    asideOpen = serial ? !!asideDefault : true,
+    connectingQuick = false;
+  if (serial) {
+    find(".logMain").append(root.querySelector("#send"));
+    aside.hidden = !asideOpen;
+  }
+  let target = null,
+    entries = [],
+    follow = true,
+    frame = null,
+    tasks = [],
+    shown = false;
+  const remembered = new WeakMap();
+  const filtering = () => !!(serial && input.value);
+  function label(el, title) {
+    el.title = title;
+    el.setAttribute("aria-label", title);
+  }
+  function fitTerm() {
+    if (!serial || !target?.fit || !shown || filtering()) return;
+    if (termHost.clientWidth > 0 && termHost.clientHeight > 0) target.fit.fit();
+  }
+  function setPorts(portList, preferredPort = "", preferredBaud = "") {
+    if (!serial || !portSelect) return;
+    const prev = portSelect.value;
+    const ports = Array.isArray(portList) ? portList : [];
+    portSelect.innerHTML = ports.length
+      ? ports.map((p) => '<option value="' + esc(p) + '">' + esc(p) + "</option>").join("")
+      : '<option value="">无可用端口</option>';
+    portSelect.disabled = !ports.length;
+    if (ports.includes(prev)) portSelect.value = prev;
+    else if (preferredPort && ports.includes(preferredPort)) portSelect.value = preferredPort;
+    else if (ports.length) portSelect.value = ports[0];
+    if (baudInput && !baudInput.value && preferredBaud) baudInput.value = String(preferredBaud);
+    const connectBtn = button("serialQuickConnect");
+    if (connectBtn) connectBtn.disabled = connectingQuick || !ports.length;
+  }
+  function setConnecting(busy) {
+    if (!serial) return;
+    connectingQuick = !!busy;
+    const connectBtn = button("serialQuickConnect");
+    if (connectBtn) {
+      connectBtn.disabled = connectingQuick || !portSelect?.value;
+      const span = connectBtn.querySelector("span");
+      if (span) span.textContent = connectingQuick ? "连接中…" : "连接";
+    }
+  }
+  function quickSelection() {
+    return {
+      port: portSelect?.value || "",
+      baud: Number((baudInput?.value || "115200").trim()),
+    };
+  }
+  function appendScratch(text) {
+    if (!scratch) return false;
+    const clean = String(text ?? "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      .replace(/\n+$/, "");
+    if (!clean) return false;
+    if (!asideOpen) toggleAside(true);
+    const cur = scratch.value;
+    scratch.value = cur ? (cur.endsWith("\n") ? cur : cur + "\n") + clean : clean;
+    scratch.scrollTop = scratch.scrollHeight;
+    scratch.classList.remove("dropFlash");
+    void scratch.offsetWidth;
+    scratch.classList.add("dropFlash");
+    return true;
+  }
+  function clearFilter(focusTerminal = true) {
+    if (!serial) return;
+    input.value = "";
+    update();
+    fitTerm();
+    const win = root.ownerDocument.defaultView;
+    win?.requestAnimationFrame(() => fitTerm());
+    if (focusTerminal && target?.term) target.term.focus();
+  }
+  function renderCommands() {
+    if (!serial) return;
+    const host = find(".serialCmdList");
+    if (!host) return;
+    const list = commands ? commands() : [];
+    const disabled = !target || target.closed || target.closing || target.closeFailed;
+    host.innerHTML = list.length
+      ? list
+          .map(
+            (s, i) =>
+              '<div class="serialCmdRow">' +
+              btn("runSerial", s, "Terminal", "row", "点击直接发送 · " + s, s) +
+              btn("fillSerial", "", "Send", "serialCmdIcon", "填入命令栏 · " + s, s) +
+              btn("delSerialCmd", "", "Trash2", "serialCmdIcon", "删除快捷指令", String(i)) +
+              "</div>",
+          )
+          .join("")
+      : '<div class="caption">暂无快捷指令，点右上角 + 添加</div>';
+    for (const b of host.querySelectorAll('[data-action="runSerial"],[data-action="fillSerial"]'))
+      b.disabled = disabled;
+  }
+  function list() {
+    if (serial) {
+      const disabled = !target || target.closed || target.closing || target.closeFailed;
+      const host = find(".serialCmdList");
+      if (host) {
+        for (const b of host.querySelectorAll('[data-action="runSerial"],[data-action="fillSerial"]'))
+          b.disabled = disabled;
+      }
+      return;
+    }
+    if (!tasks.length && items.querySelector(".caption")) return;
+    if (
+      items.children.length !== tasks.length ||
+      (tasks[0] && items.firstChild?.dataset.value !== tasks[0].id)
+    ) {
+      items.innerHTML =
+        tasks.map((t) => btn("task", project(t), "Hammer", "row taskRow", address(t), t.id)).join("") ||
+        '<div class="caption">暂无编译任务</div>';
+    }
+    tasks.forEach((t, i) => {
+      const row = items.children[i];
+      row.classList.toggle("on", t === target);
+      row.classList.toggle("failed", t.state === "失败");
+      const duration = t.ended && t.started ? " · " + Math.max(1, Math.round((t.ended - t.started) / 1000)) + " 秒" : "";
+      const suffix = t.state + duration + " · " + t.time;
+      if (row.dataset.state !== suffix) {
+        const text = row.querySelector("span");
+        text.innerHTML = esc(t.label || project(t)) + "<small>" + esc(suffix) + "</small>";
+        row.title = t.spec ? t.spec.folder + " · " + t.label : address(t);
+        row.dataset.state = suffix;
+      }
+    });
+  }
+  function update() {
+    const t = target;
+    const isFiltering = filtering();
+    list();
+    state.textContent = !t
+      ? serial
+        ? ""
+        : "编译"
+      : serial
+        ? t.port +
+          " · " +
+          t.name +
+          "　" +
+          t.baud +
+          (t.closeFailed
+            ? "　请重试断开"
+            : t.reconnecting
+              ? "　重连中…"
+              : t.closed
+                ? "　已断开"
+                : t.locked
+                  ? "　只读"
+                  : "")
+        : (t.label || project(t)) + " · " + t.state + (t.code != null ? " (" + t.code + ")" : "") + " · " + t.time;
+    state.title = t && !serial ? t.error || address(t) + " · " + t.time : state.textContent;
+    if (serial) {
+      const sendBar = root.querySelector("#send");
+      sendBar.hidden = !t || !showBar;
+      quickBox.hidden = !!t;
+      state.hidden = !t;
+      button("unplug").hidden = !t;
+      const reconnect = button("serialReconnect");
+      reconnect.hidden = !t || !t.closed || !!t.closing || !!t.closeFailed;
+      reconnect.disabled = !!t?.reconnecting;
+      if (t) {
+        termHost.hidden = isFiltering;
+        output.hidden = !isFiltering;
+      } else {
+        termHost.hidden = true;
+        output.hidden = true;
+      }
+      filterWrap.hidden = !t;
+      button("clearSerialFilter").hidden = !isFiltering;
+      const lock = button("serialLock");
+      lock.hidden = !t;
+      const locked = !!t?.locked;
+      lock.classList.toggle("on", locked);
+      lock.setAttribute("aria-pressed", String(locked));
+      lock.innerHTML = icons[locked ? "Lock" : "Unlock"];
+      label(lock, locked ? "串口已锁定为只读，点击解锁" : "锁定为只读，防止误输入");
+      button("serialClear").hidden = !t;
+      const barBtn = button("serialBar");
+      barBtn.hidden = !t;
+      barBtn.classList.toggle("on", showBar);
+      barBtn.setAttribute("aria-pressed", String(showBar));
+      label(barBtn, showBar ? "收起底部命令栏" : "展开底部命令栏（可选换行符）");
+      const asideBtn = button("serialAside");
+      asideBtn.classList.toggle("on", asideOpen);
+      asideBtn.setAttribute("aria-pressed", String(asideOpen));
+      aside.hidden = !asideOpen;
+      termHost.classList.toggle("serialLocked", locked);
+    } else {
+      button("bspRepeat").hidden = !t?.spec || t.code == null;
+      issue.hidden = !t?.first;
+      if (t?.first && issue.dataset.id !== t.id) {
+        issue.dataset.id = t.id;
+        issue.innerHTML = btn("first", "首错 · " + t.first, "ArrowUpRight", "row bad", t.first);
+      }
+      const retry = button("poll");
+      if (!t?.error && retry.ownerDocument.activeElement === retry) input.focus();
+      retry.hidden = !t?.error && !t?.stored && t?.state !== "状态未知";
+      retry.querySelector("span").textContent = t?.stored ? "读取日志" : "重连";
+      label(retry, t?.error || "读取已保存的任务日志");
+    }
+    find(".logTrim").hidden = !t?.trimmed;
+    label(button("export"), t?.trimmed ? "仅导出保留的日志" : "另存当前缓冲区");
+    const pause = button("pause"),
+      title = follow ? "暂停跟随" : "恢复跟随";
+    if (pause.title !== title) {
+      label(pause, title);
+      pause.innerHTML = icons[follow ? "Pause" : "Play"];
+    }
+    pause.hidden = !t || t.stored || (serial && !isFiltering);
+    if (!serial) input.hidden = !t || t.stored;
+    button("export").hidden = !t || t.stored;
+    const focus = bar.ownerDocument.activeElement;
+    if (bar.contains(focus)) focus.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  function draw() {
+    if (!target || !shown || (serial && !filtering())) return;
+    const first = Math.max(0, Math.floor(output.scrollTop / 22) - 8);
+    const lines = entries.slice(first, first + Math.ceil(output.clientHeight / 22) + 20);
+    output.innerHTML =
+      '<div style="height:' +
+      entries.length * 22 +
+      "px;padding-top:" +
+      first * 22 +
+      'px">' +
+      lines
+        .map(
+          (s, j) =>
+            "<div " +
+            (!serial && diagnostic(s)
+              ? 'class="hit" data-row="' + (first + j) + '"'
+              : serial && /\b(?:error|panic|fatal)\b/i.test(s)
+                ? 'class="logError"'
+                : serial && /\bwarn(?:ing)?\b/i.test(s)
+                  ? 'class="logWarning"'
+                  : "") +
+            ">" +
+            esc(s) +
+            "</div>",
+        )
+        .join("") +
+      "</div>";
+  }
+  function sync() {
+    if (!target || !shown || (serial && !filtering())) return;
+    const text = input.value.toLowerCase();
+    const match = (s) => s.toLowerCase().includes(text);
+    entries = text ? target.lines.filter(match) : follow ? target.lines : target.lines.slice();
+    if (target.carry && match(target.carry)) entries = entries.concat(target.carry);
+    draw();
+    if (follow) {
+      output.scrollTop = output.scrollHeight;
+      draw();
+    }
+  }
+  function toggleBar(force) {
+    if (!serial) return false;
+    showBar = typeof force === "boolean" ? force : !showBar;
+    update();
+    fitTerm();
+    return showBar;
+  }
+  function toggleAside(force) {
+    if (!serial) return false;
+    asideOpen = typeof force === "boolean" ? force : !asideOpen;
+    update();
+    fitTerm();
+    return asideOpen;
+  }
+  function resetConnection() {
+    if (!serial) return;
+    showBar = false;
+  }
+  function bind(t, visible, allTasks) {
+    tasks = allTasks;
+    const changed = target !== t,
+      becameVisible = !shown && visible;
+    shown = visible;
+    if (changed) {
+      if (target) remembered.set(target, { filter: input.value, follow, scroll: output.scrollTop });
+      target = t;
+      const old = t && remembered.get(t);
+      input.value = old?.filter || "";
+      follow = old?.follow ?? true;
+      entries = [];
+      output.replaceChildren();
+      if (old) output.dataset.restore = String(old.scroll);
+      else delete output.dataset.restore;
+      if (serial) renderCommands();
+    }
+    if (!visible) return;
+    const isFiltering = filtering();
+    if (serial) {
+      termHost.hidden = !t || isFiltering;
+      output.hidden = !t || !isFiltering;
+    } else {
+      output.hidden = !t;
+    }
+    empty.hidden = !!t;
+    if (!t && !empty.childElementCount)
+      empty.innerHTML = serial
+        ? icons.Usb +
+          "<h2>连接本机串口</h2><p>在上方直接选择端口和波特率点击「连接」，连接后可直接在画面输入。</p>" +
+          btn("ports", "弹窗选择", "Usb")
+        : icons.Hammer +
+          "<h2>编译输出</h2><p>选择编译目标，或从任务记录查看日志。</p>" +
+          btn("build", "自定义命令", "Terminal");
+    bar.hidden = !serial && !t;
+    update();
+    if (changed || becameVisible) {
+      if (!serial || isFiltering) {
+        sync();
+        if (!follow && output.dataset.restore) {
+          output.scrollTop = Number(output.dataset.restore);
+          draw();
+        }
+        delete output.dataset.restore;
+      } else {
+        fitTerm();
+      }
+    }
+  }
+  function pause() {
+    follow = !follow;
+    if (follow) sync();
+    else if (entries === target?.lines) entries = entries.slice();
+    update();
+  }
+  function download() {
+    if (!target) return;
+    const a = root.ownerDocument.createElement("a");
+    a.href = URL.createObjectURL(new Blob([exportLog(target)], { type: "text/plain" }));
+    a.download = (target.trimmed ? "log-partial-" : "log-") + Date.now() + ".txt";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+  output.addEventListener("scroll", draw);
+  output.addEventListener("wheel", (e) => {
+    if (e.deltaY < 0 && follow) pause();
+  });
+  output.onclick = (e) => {
+    const row = e.target.closest("[data-row]");
+    if (row && target) jump(entries[+row.dataset.row], target).catch(notify);
+  };
+  input.oninput = () => {
+    if (serial) {
+      update();
+      if (!input.value) {
+        fitTerm();
+        const win = root.ownerDocument.defaultView;
+        win?.requestAnimationFrame(() => fitTerm());
+        return;
+      }
+    }
+    output.scrollTop = 0;
+    sync();
+  };
+  if (serial) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && input.value && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        clearFilter(true);
+      }
+    });
+  }
+  root.addEventListener("focusin", (e) => {
+    if (e.target.closest("#send,.logFilter,.serialTerm,.serialQuick,.serialScratch")) invalidate();
+  });
+  if (serial && noteSection && scratch) {
+    const setDrop = (on) => scratch.classList.toggle("dropActive", on);
+    noteSection.addEventListener("dragover", (e) => {
+      if (!e.dataTransfer?.types?.includes("text/plain")) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setDrop(true);
+    });
+    noteSection.addEventListener("dragleave", (e) => {
+      if (!noteSection.contains(e.relatedTarget)) setDrop(false);
+    });
+    noteSection.addEventListener("drop", (e) => {
+      const text = e.dataTransfer?.getData("text/plain");
+      if (!text) return;
+      e.preventDefault();
+      setDrop(false);
+      appendScratch(text);
+    });
+  }
+  new ResizeObserver(() => {
+    if (shown && target) {
+      draw();
+      if (follow) output.scrollTop = output.scrollHeight;
+    }
+  }).observe(output);
+  if (termHost) {
+    new ResizeObserver(() => fitTerm()).observe(termHost);
+    renderCommands();
+  }
+  return {
+    bind,
+    pause,
+    download,
+    termHost,
+    noteSection,
+    scratch,
+    appendScratch,
+    clearFilter,
+    isFiltering: filtering,
+    toggleBar,
+    toggleAside,
+    renderCommands,
+    setPorts,
+    setConnecting,
+    quickSelection,
+    resetConnection,
+    fit: fitTerm,
+    status(t) {
+      if (shown && (target === t || !serial)) update();
+    },
+    append(t, trim) {
+      if (!shown || target !== t) return;
+      if (trim) update();
+      if (serial && !filtering()) return;
+      const win = root.ownerDocument.defaultView;
+      if (follow && win && frame !== win) {
+        frame = win;
+        win.requestAnimationFrame(() => {
+          if (frame !== win) return;
+          frame = null;
+          if (follow && shown && (!serial || filtering())) sync();
+        });
+      }
+    },
+  };
+}

@@ -1,0 +1,50 @@
+.txPanes { display:flex; min-height:0; flex:1; }
+#transferPane { container:transfer / size; }
+.txSide { display:flex; flex-direction:column; flex:1; min-width:0; min-height:0; }
+.txSide + .txSide { border-left:1px solid var(--line); }
+.txTitle, .txPath, .txFoot { padding:5px 10px; gap:7px; }
+.txTitle { font-size:13px; background:var(--soft); min-height:38px; border-bottom:1px solid var(--line); }
+.txTitle strong { font-weight:550; }
+.txTitle > svg, .txJob > svg { color:var(--accent); }
+.txTitle button, .txJob button { padding:5px; color:var(--sub); }
+.txTitle button:hover, .txJob button:hover { color:var(--accent); }
+.txPath { margin:3px 0; }
+.txPath input { flex:1; padding:6px 9px; border:1px solid var(--line); font:13px var(--mono-font); }
+.txEntries, .txJobs { flex:1; overflow:auto; scrollbar-width:thin; }
+.txEntries { padding:0 7px 6px; }
+.txEntry { display:flex; align-items:center; padding-left:7px; border-radius:5px; }
+.txEntry:hover { background:var(--soft); }
+.txEntry.chosen { background:var(--pick); color:var(--accent); }
+.txEntry input { width:15px; height:15px; padding:0; margin:0 5px 0 0; accent-color:var(--accent); cursor:pointer; }
+.txEntry button { flex:1; gap:9px; text-align:left; height:33px; }
+.txEntry button:hover { background:none; }
+.txEntry svg { width:13px; color:var(--sub); }
+.txEntry small, .txStat { font:12px var(--mono-font); }
+.txFoot { border-top:1px solid var(--line); padding:7px 14px; }
+.txFoot .primary { padding:6px 16px; font-size:13px; }
+.txFoot .primary:disabled { opacity:1; color:var(--sub); background:var(--soft); }
+.txQueue { display:flex; flex-direction:column; border-top:1px solid var(--line); height:clamp(115px,24%,245px); }
+.txEmpty { display:flex; gap:10px; flex-direction:column; align-items:center; justify-content:center; min-height:100%; color:var(--sub); padding:12px; font-size:13px; overflow-wrap:anywhere; }
+.txEmpty button { color:var(--accent); }
+.txJob { display:flex; gap:10px; align-items:center; padding:7px 13px; font-size:13px; border-bottom:1px solid var(--line); }
+.txJob small { display:block; user-select:text; margin-top:3px; }
+.txStat { display:grid; gap:5px; color:var(--sub); max-width:55%; text-align:right; }
+.txStat progress { width:100%; height:5px; accent-color:var(--accent); }
+.txTarget { outline:2px solid var(--accent); outline-offset:-2px; background:var(--pick); }
+.txDragging, .txDragging button { cursor:copy; }
+.txConfirm { font:13px/1.7 var(--mono-font); padding:9px 12px; border:1px solid var(--line); border-radius:5px; overflow-wrap:anywhere; max-height:22vh; overflow:auto; user-select:text; }
+.txPolicy { gap:12px; margin:14px 0 8px; }
+.txPolicy select { flex:1; }
+.fileMenu .txQuick { max-width:270px; }
+@container transfer (width < 580px) {
+  .txPanes { flex-direction:column; }
+  .txSide + .txSide { border-top:1px solid var(--line); border-left:none; }
+  .txTitle, .txFoot, .txPath { margin:0; padding:2px 6px; min-height:28px; }
+  .txEntry button { height:29px; }
+  .txStat { max-width:40%; }
+}
+@container transfer (height < 420px) {
+  .txQueue { height:94px; }
+  .txPanes { flex-direction:row; }
+  .txTitle, .txFoot, .txPath { min-height:24px; margin:0; padding:1px 4px; gap:1px; }
+}

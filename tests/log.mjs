@@ -2,6 +2,12 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {bufferLog, exportLog} from "../web/log.mjs";
 const task = () => ({lines:[],carry:""});
+test("BSP build records the script log and final artifact paths for this configuration only",()=>{
+  const t={...task(),spec:{folder:"/work/board/Linux"}};
+  bufferLog(t,"日志 /work/board/Linux/logs/20261224-120000-full-123/build.log\n固件 /work/board/Linux/artifacts/");
+  bufferLog(t,"version-1/20261224-120000-full-123\n固件 /work/other/artifacts/v/run\n",true);
+  assert.deepEqual(t.outputs,{logs:"logs/20261224-120000-full-123",artifacts:"artifacts/version-1/20261224-120000-full-123"});
+});
 test("export preserves final newline and split CRLF",()=>{
   for(const raw of ["", "one", "one\n", "one\r\ntwo", "\n\n", "two\nthree\n"]) {
     const t=task();

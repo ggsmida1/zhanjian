@@ -1,0 +1,151 @@
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from src import transfer as tr
+
+
+class TransferTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.local = self.root / "local"
+        self.remote = self.root / "remote"
+        self.local.mkdir()
+        self.remote.mkdir()
+
+    def copy(self, path, dest, upload=True, policy="skip", **opts):
+        q = dict(upload=upload, source=str(path), dest=str(dest), policy=policy,
+                 name=path.name, **opts)
+        args = [sys.executable, "-S", "-I", "-B", "-u", tr.__file__, "peer"]
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as peer:
+            tr.send(peer.stdin, q)
+            try:
+                result = tr.exchange(q, True, peer.stdout, peer.stdin, lambda *a, **k: None)
+                self.assertEqual(0, peer.wait(timeout=5))
+                return result
+            finally:
+                if peer.poll() is None:
+                    peer.terminate()
+
+    def test_recursive_both_ways(self):
+        folder = self.local / "构建 1"
+        (folder / "empty").mkdir(parents=True)
+        (folder / "blank").touch()
+        data = os.urandom(5 * 1024 * 1024 + 7)
+        (folder / "boot.img").write_bytes(data)
+        result = self.copy(folder, self.remote)
+        self.assertEqual(result["copied"], 2)
+        self.assertEqual(result["total"], len(data))
+        self.assertTrue((self.remote / folder.name / "empty").is_dir())
+        download = self.copy(self.remote / folder.name, self.local, False, "rename")
+        self.assertEqual((Path(download["path"]) / "boot.img").read_bytes(), data)
+        self.assertEqual(tr.listing(str(self.local))["items"][1][0], "构建 1 (1)")
+
+    def test_conflicts(self):
+        src, dst = self.local / "item.txt", self.remote / "item.txt"
+        src.write_bytes(b"new")
+        dst.write_bytes(b"original")
+        self.assertEqual(self.copy(src, self.remote)["skipped"], 1)
+        self.assertEqual(dst.read_bytes(), b"original")
+        self.copy(src, self.remote, policy="rename")
+        self.assertEqual((self.remote / "item (1).txt").read_bytes(), b"new")
+        self.copy(src, self.remote, policy="overwrite")
+        self.assertEqual(dst.read_bytes(), b"new")
+        self.assertFalse(list(self.remote.glob("*.part")))
+
+    def interrupt(self, path, dest, prefix, token="same"):
+        stream = io.BytesIO()
+        tr.send(stream, dict(total=path.stat().st_size, skipped=0))
+        tr.send(stream, dict(kind="file", parts=[path.name], size=path.stat().st_size))
+        stream.write(prefix)
+        stream.seek(0)
+        with self.assertRaises(EOFError):
+            tr.receive(str(dest), path.name, "overwrite", stream, io.BytesIO(),
+                       lambda *a, **kw: None, token)
+
+    def test_resume_both_directions_validates_prefix_and_preserves_target(self):
+        for upload in [False, True]:
+            src, dest = (self.local, self.remote) if upload else (self.remote, self.local)
+            path = src / ("upload.img" if upload else "download.img")
+            data = os.urandom(3 * tr.BLOCK + 31)
+            path.write_bytes(data)
+            target = dest / path.name
+            target.write_bytes(b"previous")
+            prefix = data[:tr.BLOCK + 7]
+            self.interrupt(path, dest, prefix)
+            self.assertEqual(target.read_bytes(), b"previous")
+            self.assertFalse(any(row[0].endswith(".part") for row in tr.listing(str(dest))["items"]))
+            result = self.copy(path, dest, upload, "overwrite", resumeKey="same")
+            self.assertEqual(result["resumed"], len(prefix))
+            self.assertEqual(target.read_bytes(), data)
+            self.assertFalse(list(dest.glob("*.part")))
+
+    def test_rebuilt_firmware_restarts_on_mismatch(self):
+        path = self.remote / "new.img"
+        path.write_bytes(b"a" * (tr.BLOCK + 19))
+        self.interrupt(path, self.local, b"a" * tr.BLOCK)
+        path.write_bytes(b"b" * (tr.BLOCK + 19))
+        result = self.copy(path, self.local, False, resumeKey="same")
+        self.assertEqual(result["resumed"], 0)
+        self.assertEqual((self.local / path.name).read_bytes(), path.read_bytes())
+
+    def test_incomplete_checkpoint_does_not_accept_hardlinks(self):
+        token = "9" * 64
+        original = self.local / "keep"
+        original.write_bytes(b"keep")
+        os.link(original, self.local / (".wb-resume-" + token + ".part"))
+        with self.assertRaises(ValueError):
+            tr.partial_file(str(self.local / "out"), token)
+        self.assertEqual(original.read_bytes(), b"keep")
+
+    def test_build_file_must_still_match_the_selected_size(self):
+        path = self.remote / "firmware.img"
+        path.write_bytes(b"boot")
+        with self.assertRaisesRegex(ValueError, "编译输出"):
+            self.copy(path, self.local, False, buildSize=5)
+        self.assertFalse((self.local / path.name).exists())
+        self.assertEqual(self.copy(path, self.local, False, buildSize=4)["copied"], 1)
+
+    def test_directory_merge_keeps_unrelated_and_skips_existing(self):
+        for folder in [self.local, self.remote]:
+            (folder / "out").mkdir()
+            (folder / "out" / "old").write_bytes(folder.name.encode())
+        (self.remote / "out" / "new").touch()
+        (self.local / "out" / "keep").touch()
+        result = self.copy(self.remote / "out", self.local, False)
+        self.assertEqual((result["skipped"], result["copied"]), (1, 1))
+        self.assertEqual((self.local / "out" / "old").read_bytes(), b"local")
+        self.assertTrue((self.local / "out" / "keep").exists())
+        self.assertTrue((self.local / "out" / "new").exists())
+
+    def test_reject_truncated_or_corrupt_and_keep_original(self):
+        dst = self.local / "item"
+        dst.write_bytes(b"original")
+        for data in [b"a", b'abc{"sha256":"bad"}\n']:
+            with self.assertRaises((ValueError, EOFError)):
+                tr.receive_file(io.BytesIO(data), str(dst), 3, "overwrite", lambda *a: None)
+            self.assertEqual(dst.read_bytes(), b"original")
+            self.assertEqual(list(self.local.iterdir()), [dst])
+
+    def test_path_confinement(self):
+        for name in ("..", "../x", "a\\b", "/root", "x\0z"):
+            with self.assertRaises(ValueError):
+                tr.component(name)
+        for name in ("C:foo", "NUL.txt", "a:stream", "con ", "a."):
+            with patch.object(tr.os, "name", "nt"), self.assertRaises(ValueError):
+                tr.component(name)
+        for parts in [["alien"], ["item", "..", "oops"], ["item", "bad"]]:
+            inp = io.BytesIO()
+            tr.send(inp, dict(total=0, skipped=0))
+            tr.send(inp, dict(parts=parts, kind="dir", size=0))
+            inp.seek(0)
+            with self.assertRaises(ValueError):
+                tr.receive(str(self.local), "item", "overwrite", inp, io.BytesIO(), lambda **kw: None)
+        self.assertEqual(list(self.local.iterdir()), [])

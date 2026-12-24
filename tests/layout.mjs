@@ -1,0 +1,86 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  defaultLayout,
+  panes,
+  zones,
+  group,
+  halves,
+  leaf,
+  place,
+  remove,
+  split,
+  validateLayout,
+  zoneAt,
+} from "../web/layout.mjs";
+
+test("dock beside source and split just the right-hand side", () => {
+  const tree = place(leaf("source"), "serial", "source", "right");
+  tree.ratio = 0.62;
+  const nested = place(tree, "build", "serial", "bottom");
+  assert.deepEqual(nested, split("x", leaf("source"), split("y", leaf("serial"), leaf("build")), 0.62));
+  assert.deepEqual(remove(nested, "build"), tree);
+  const combined = place(nested, "build", "serial", "center");
+  assert.deepEqual(group(combined, "serial"), { tabs: ["serial", "build"], active: "build" });
+  assert.deepEqual(place(combined, "build", "build", "bottom"), nested);
+  assert.deepEqual(remove(remove(combined, "serial"), "build"), leaf("source"));
+  assert.deepEqual(remove(leaf("source"), "source"), null);
+});
+
+test("all docking targets keep every pane unique and leave prior trees intact", () => {
+  let t = defaultLayout("git");
+  for (const id of panes) if (!group(t, id)) t = place(t, id, "source", "bottom");
+  for (const zone of zones)
+    for (const target of panes)
+      for (const pane of panes) {
+        const before = structuredClone(t);
+        const result = place(t, pane, target, zone);
+        assert.deepEqual(t, before);
+        assert.ok(validateLayout(result));
+        for (const id of panes) assert.ok(group(result, id));
+        t = result;
+      }
+});
+
+test("reject broken or duplicate panes and invalid saved dimensions", () => {
+  const source = leaf("source"),
+    serial = leaf("serial");
+  for (const t of [
+    null,
+    {},
+    leaf("unknown"),
+    { tabs: ["build"], active: "serial" },
+    { tabs: ["source", "source"], active: "source" },
+    split("x", source, source),
+    split("z", source, serial),
+    split("y", source, serial, 0),
+    split("x", source, serial, NaN),
+    split("y", source, serial, 1.1),
+    split("x", source, serial, "0.5"),
+  ]) {
+    assert.equal(validateLayout(t), false);
+  }
+});
+
+test("edge hit-testing and nested rectangles respect the parent origin", () => {
+  assert.deepEqual(
+    [
+      [0, 0.5],
+      [0.99, 0.5],
+      [0.5, 0.1],
+      [0.5, 0.99],
+      [0.5, 0.5],
+    ].map(([x, y]) => zoneAt(x, y)),
+    zones,
+  );
+  const r = { x: 300, y: 125, width: 604, height: 358 };
+  for (const axis of ["x", "y"]) {
+    const length = axis === "x" ? "width" : "height";
+    const [a, h, b] = halves(r, axis, 0.99);
+    assert.equal(a[axis], r[axis]);
+    assert.equal(a[axis] + a[length], h[axis]);
+    assert.equal(h[axis] + 6, b[axis]);
+    assert.equal(b[axis] + b[length], r[axis] + r[length]);
+    assert.equal(b[length], axis === "x" ? 215 : 125);
+  }
+});
