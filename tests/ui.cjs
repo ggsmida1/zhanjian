@@ -9321,3 +9321,36 @@ test("terminal clear button and serial RX byte counter work cleanly", async t =>
   await p.locator('[data-action="serialClear"]').click();
   await p.waitForFunction(() => !document.querySelector("#serialPane .logState")?.textContent?.includes("RX "));
 });
+
+test("tab middle-click closes tabs and shells, Ctrl+Tab cycles tabs and serial TX echo records sent lines", async t => {
+  const ui = await app(t), {p, open, click, release, current} = ui;
+  await open();
+  await click("file", "a.c");
+  await click("file", "b.c");
+  assert.equal(await current(), "b.c");
+  // Ctrl+Tab cycles open source tabs
+  await p.keyboard.press("Control+Tab");
+  assert.equal(await current(), "a.c");
+  // Middle-click closes source tab
+  await p.locator("#tabs .tab").nth(1).click({ button: "middle" });
+  assert.equal(await p.locator("#tabs .tab").count(), 1);
+  // Middle-click closes terminal session tab
+  await scene(p, "shell").click();
+  await release("connect");
+  assert.equal(await p.locator("#bar .sessionTab").count(), 1);
+  await p.locator("#bar .sessionTab").first().click({ button: "middle" });
+  await p.waitForFunction(() => document.querySelectorAll("#bar .sessionTab").length === 0);
+  // Serial TX local echo logs sent lines into buffer when enabled
+  await scene(p, "serial").click();
+  await p.waitForFunction(() => !!document.querySelector("#serialPort")?.value);
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  await p.locator('[data-action="serialBar"]').click();
+  await p.check("#serialEcho");
+  await p.fill("#line", "setenv bootdelay 0");
+  await p.locator('[data-action="send"]').click();
+  await p.fill("#serialFilter", "[TX]");
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPane .logOutput")?.textContent?.includes("[TX] setenv bootdelay 0")
+  );
+});
