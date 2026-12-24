@@ -13,31 +13,34 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn aliases() -> Value {
+fn parse_ssh_config(data: &str) -> Vec<String> {
     let mut names = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        let path = std::path::PathBuf::from(home).join(".ssh/config");
-        if let Ok(data) = std::fs::read_to_string(path) {
-            for line in data.trim_start_matches('\u{feff}').lines() {
-                let mut parts = line
-                    .split('#')
-                    .next()
-                    .unwrap_or("")
-                    .split(|c: char| c.is_whitespace() || c == '=')
-                    .filter(|s| !s.is_empty());
-                if parts.next().is_some_and(|s| s.eq_ignore_ascii_case("host")) {
-                    for name in parts {
-                        let name = name.trim_matches('"');
-                        if !name.is_empty() && valid(name).is_ok() {
-                            names.push(name.to_string())
-                        }
-                    }
+    for line in data.trim_start_matches('\u{feff}').lines() {
+        let mut parts = line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split(|c: char| c.is_whitespace() || c == '=')
+            .filter(|s| !s.is_empty());
+        if parts.next().is_some_and(|s| s.eq_ignore_ascii_case("host")) {
+            for name in parts {
+                let name = name.trim_matches('"');
+                if !name.is_empty() && valid(name).is_ok() {
+                    names.push(name.to_string())
                 }
             }
         }
     }
     names.sort();
     names.dedup();
+    names
+}
+
+pub fn aliases() -> Value {
+    let names = std::env::var_os("USERPROFILE")
+        .and_then(|home| std::fs::read_to_string(std::path::PathBuf::from(home).join(".ssh/config")).ok())
+        .map(|data| parse_ssh_config(&data))
+        .unwrap_or_default();
     json!(names)
 }
 
@@ -1567,6 +1570,55 @@ mod tests {
         }
         assert!(is_windows_reserved_name("con.txt"));
         assert!(!is_windows_reserved_name("config.txt"));
+    }
+
+    #[test]
+    fn parse_ssh_config_handles_bom_comments_equals_quotes_wildcards_and_dedup() {
+        let cfg = "\u{feff}# top comment\nHost lab-b \"lab-a\" * *.internal -bad\n  User dev\nhost = lab-a lab-c # inline\nHostName 10.0.0.1\n";
+        assert_eq!(parse_ssh_config(cfg), vec!["lab-a", "lab-b", "lab-c"]);
+    }
+
+    #[test]
+    fn receive_build_file_skips_banner_rejects_oversize_and_reports_stderr() {
+        let dir = std::env::temp_dir().join(format!("wb-banner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("boot.img");
+
+        // Banner before WB:<size> succeeds and reports final progress
+        let mut cmd = Command::new("python.exe");
+        cmd.args([
+            "-I",
+            "-c",
+            "import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'MOTD welcome\\nWB:8\\n12345678')",
+        ]);
+        let ticks = Mutex::new(Vec::new());
+        receive_build_file(cmd, &json!({}), &dest, 8, |n| ticks.lock().unwrap().push(n)).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"12345678");
+        assert_eq!(ticks.lock().unwrap().last(), Some(&8));
+        std::fs::remove_file(&dest).unwrap();
+
+        // Oversize stream fails cleanly without leaving .part files
+        let mut over = Command::new("python.exe");
+        over.args([
+            "-I",
+            "-c",
+            "import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'WB:4\\n123456')",
+        ]);
+        assert!(receive_build_file(over, &json!({}), &dest, 4, |_| {}).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Failed remote process surfaces stderr details
+        let mut fail = Command::new("python.exe");
+        fail.args([
+            "-I",
+            "-c",
+            "import sys;sys.stderr.write('ssh auth denied\\n');sys.exit(1)",
+        ]);
+        let err = receive_build_file(fail, &json!({}), &dest, 4, |_| {}).unwrap_err();
+        assert!(err.contains("ssh auth denied"), "{err}");
+
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

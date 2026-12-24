@@ -155,3 +155,15 @@ class TransferTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tr.receive(str(self.local), "item", "overwrite", inp, io.BytesIO(), lambda **kw: None)
         self.assertEqual(list(self.local.iterdir()), [])
+
+    def test_windows_readonly_overwrite_cleans_up_on_corrupt_stream(self):
+        dst = self.local / "readonly.bin"
+        dst.write_bytes(b"keep")
+        os.chmod(dst, 0o444)
+        try:
+            with self.assertRaises(ValueError):
+                tr.receive_file(io.BytesIO(b'abc{"sha256":"bad"}\n'), str(dst), 3, "overwrite", lambda *a: None)
+            self.assertEqual(dst.read_bytes(), b"keep")
+            self.assertEqual(list(self.local.iterdir()), [dst])
+        finally:
+            os.chmod(dst, 0o666)

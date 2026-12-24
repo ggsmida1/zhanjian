@@ -1190,3 +1190,12 @@ class Directory(unittest.TestCase):
             data = host.search(self.root, dict(term='needle', content=True), closed)
         self.assertEqual(closed.call_count, 2)
         self.assertEqual(data, dict(items=[], partial=True, reason='cancelled', skipped=0))
+
+    def test_cjk_fast_path_content_search_and_unicode_case_edge_cases(self):
+        (self.root / 'cn.c').write_bytes('// 相机驱动初始化\nint CameraProbe(void);\n'.encode('utf8'))
+        (self.root / 'turkish.txt').write_bytes('İ Kelvin\n'.encode('utf8'))
+        (self.root / 'miss.c').write_bytes('// 串口日志\nint uart_init(void);\n'.encode('utf8'))
+        self.assertEqual([r[0] for r in self.query('cameraprobe', True)['items']], ['cn.c'])
+        self.assertEqual([r[0] for r in self.query('相机驱动', True)['items']], ['cn.c'])
+        self.assertIn('turkish.txt', [r[0] for r in self.query('i', True)['items']])
+        self.assertEqual([r[0] for r in self.query('kelvin', True)['items']], ['turkish.txt'])
