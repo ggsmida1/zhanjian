@@ -6422,7 +6422,11 @@ dock = createDock({
     if (id === "git") {
       if (sb && !sb.hidden && sb.parentElement === shell) {
         const r = sb.getBoundingClientRect();
-        if (inside(r)) {
+        const inSidebar = e.clientY >= r.top - 4 && e.clientY <= innerHeight + 4 &&
+          (left
+            ? e.clientX >= -4 && e.clientX <= r.right + 5
+            : e.clientX >= r.left - 5 && e.clientX <= innerWidth + 4);
+        if (inSidebar) {
           const panelEl = $("panel");
           const pr = panelEl?.getBoundingClientRect();
           if (pr && pr.width > 0 && pr.height > 0 &&
