@@ -24,8 +24,9 @@ const box = (element, r) =>
 const node = (tag, cls) => Object.assign(document.createElement(tag), { className: cls });
 
 // Panes are long-lived DOM nodes. Only split handles and tab strips are rebuilt.
-export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide }) {
+export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide, shellZone, shellDrop }) {
   const area = document.getElementById("workspace"),
+    shell = document.getElementById("workspaceShell") || area,
     chrome = document.getElementById("dockChrome");
   const hint = document.getElementById("dropHint"),
     nav = document.getElementById("tools");
@@ -363,24 +364,30 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     for (const id of [...floats.keys()]) dockBack(id, false);
   }
   function zone(e, dragId = gesture?.id) {
-    const rect = area.getBoundingClientRect();
+    const rect = area.getBoundingClientRect(),
+      shellRect = shell.getBoundingClientRect();
     let x = e.clientX - rect.left,
       y = e.clientY - rect.top;
     if (e.clientX < 0 || e.clientY < 0 || e.clientX >= innerWidth || e.clientY >= innerHeight)
-      return { out: true };
+      return dragId === "files" ? null : { out: true };
+    const custom = shellZone?.(e, dragId);
+    if (custom) return custom.cancel ? null : custom;
+    if (dragId === "files") return null;
     // When the cursor slides slightly onto the outer file sidebar beside the
     // docking area, snap cleanly to the adjacent workspace edge instead of
     // dropping the preview or covering the folder panel.
     if (y >= 0 && y <= rect.height && (x < 0 || x > rect.width) && rect.width > 0) {
       x = Math.max(1, Math.min(rect.width - 1, x));
     }
+    const ox = rect.left - shellRect.left,
+      oy = rect.top - shellRect.top;
     for (const [target, r] of regions) {
       const rx = (x - r.x) / r.width,
         ry = (y - r.y) / r.height;
       if (rx < 0 || rx > 1 || ry < 0 || ry > 1) continue;
       if (dragId && target === dragId && group(tree(), target)?.tabs.length === 1) return null;
       const where = zoneAt(rx, ry),
-        preview = { ...r };
+        preview = { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height };
       if (where === "left" || where === "right") preview.width /= 2;
       else if (where !== "center") preview.height /= 2;
       if (where === "right") preview.x += preview.width;
@@ -392,7 +399,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
   function start(e) {
     if (e.button !== 0 || !e.isPrimary || gesture || !canChange()) return;
     const el = e.target.closest(".dockDivider,[data-drag]");
-    if (!el || e.target.closest(".dockControl") || (!nav.contains(el) && !chrome.contains(el))) return;
+    if (!el || e.target.closest(".dockControl") || (!nav.contains(el) && !chrome.contains(el) && !shell.contains(el))) return;
     skipClick = null;
     gesture = { el, pointer: e.pointerId, id: el.dataset.drag, x: e.clientX, y: e.clientY };
     el.setPointerCapture(e.pointerId);
@@ -422,12 +429,14 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     const dest = zone(e, id);
     hint.hidden = !dest;
     if (!dest) return;
-    box(hint, dest.preview || { x: 0, y: 0, width: area.clientWidth, height: 46 });
-    hint.textContent = dest.out
-      ? names[id] + " · 拖出为独立窗口"
-      : dest.where === "center"
-        ? names[id] + " · 与「" + names[dest.target] + "」合并为标签"
-        : names[id] + " · 放到「" + names[dest.target] + "」" + zoneNames[dest.where];
+    box(hint, dest.preview || { x: 0, y: 0, width: shell.clientWidth, height: 46 });
+    hint.textContent = dest.label
+      ? dest.label
+      : dest.out
+        ? names[id] + " · 拖出为独立窗口"
+        : dest.where === "center"
+          ? names[id] + " · 与「" + names[dest.target] + "」合并为标签"
+          : names[id] + " · 放到「" + names[dest.target] + "」" + zoneNames[dest.where];
   }
   function persistSize(el) {
     if (transient && el.split === transient && transient.axis === "y") {
@@ -452,11 +461,20 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     skipClick = e.pointerId;
     setTimeout(() => (skipClick = null), 0);
     const dest = zone(e, id);
-    if (dest?.out) pop(id, e.screenX, e.screenY);
-    else if (dest) move(id, dest.target, dest.where);
+    if (dest?.shell) shellDrop?.(id, dest);
+    else if (dest?.out) {
+      if (id !== "files") {
+        shellDrop?.(id, { out: true });
+        pop(id, e.screenX, e.screenY);
+      }
+    } else if (dest) {
+      shellDrop?.(id, { toWorkspace: true, target: dest.target, where: dest.where });
+      move(id, dest.target, dest.where);
+    }
   }
   nav.addEventListener("pointerdown", start);
   chrome.addEventListener("pointerdown", start);
+  shell.addEventListener("pointerdown", start);
   document.addEventListener("pointermove", drag, true);
   document.addEventListener("pointerup", end, true);
   document.addEventListener("pointercancel", cancel, true);

@@ -1,7 +1,71 @@
 /* Positions are maintained independently of the lifetime of editors and sessions. */
-#workspaceShell { display:flex; flex:1; min-height:0; min-width:0; gap:5px; margin:0 6px 6px; }
+#workspaceShell { position:relative; display:flex; flex:1; min-height:0; min-width:0; gap:5px; margin:0 6px 6px; }
 #workspace { position:relative; flex:1; min-width:0; min-height:0; margin:0; isolation:isolate; }
 #workspaceShell > aside { max-width:45%; }
+#workspaceShell > #gitSideHost {
+  width: var(--git-side, 300px);
+  display: flex;
+  flex-direction: column;
+  min-width: 215px;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 7px;
+  background: var(--bg);
+}
+#workspaceShell > #gitSideHost[hidden] { display: none; }
+#gitSideHead {
+  position: relative;
+  height: 30px;
+  flex: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 7px 7px 0 0;
+}
+#gitSideHost #gitSidebar,
+#sidebar #gitSidebar {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
+.sidebarTabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+#panel .sidebarTab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--sub);
+  border-radius: 5px;
+  flex: none;
+}
+#panel .sidebarTab svg { width: 14px; height: 14px; color: var(--sub); }
+#panel .sidebarTab.on {
+  color: var(--ink);
+  background: var(--pick);
+  box-shadow: inset 0 -2px var(--accent);
+}
+#panel .sidebarTab.on svg { color: var(--accent); }
+#panel .sidebarTab:hover:not(.on) { color: var(--ink); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.sidebarTabBadge {
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 16px;
+  background: var(--soft);
+  color: var(--accent);
+}
+.dark #workspaceShell > #gitSideHost { border: 1px solid var(--accent); border-radius: 8px; }
 body:not(.dark) #sourcePane.solo :is(#upper, aside),
 body:not(.dark) #workspaceShell > aside { border:1px solid var(--line); border-radius:7px; }
 .brand { display:inline-flex; gap:8px; align-items:center; font-size:15px; font-weight:650; letter-spacing:1px; padding:0 14px 0 4px; border-right:1px solid var(--line); margin-right:4px; }
@@ -79,7 +143,7 @@ body.ocean {
 #sourcePane aside { max-width:52%; }
 #gitPane aside { width:100%; flex:1; border:0; border-radius:0 0 7px 7px; }
 #gitPane .sidegrip, #gitPane #panel { display:none; }
-#panel .fileHeading { gap:7px; padding:0 7px; font-size:13px; font-weight:500; }
+#panel .fileHeading { gap:7px; padding:0 7px; font-size:13px; font-weight:500; user-select:none; }
 #panel .fileHeading svg { color:var(--accent); width:15px; height:15px; }
 #gitPane:has(#gitSidebar[hidden])::after { content:"打开工程后查看 Git 仓库"; margin:auto; color:var(--sub); }
 #workspace.emptyDock::after { content:"面板已在独立窗口打开，可点击顶部入口收回"; margin:auto; color:var(--sub); }
