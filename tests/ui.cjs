@@ -677,24 +677,24 @@ test("history keeps the latest selected repository", async (t) => {
   await click("history", "1");
   await click("history", "0");
   await release("history");
-  assert.match(await p.locator("#list").innerText(), /Commit kernel/);
+  assert.match(await p.locator("#gitList").innerText(), /Commit kernel/);
 });
 test("Git panel distinguishes no repositories, discovery failure and a clean repository", async (t) => {
   const { open, click, p } = await app(t);
   await open();
   await p.evaluate(() => { mock.gitDirs = []; });
   await click("git");
-  assert.match(await p.innerText("#list"), /未识别 Git 仓库/);
+  assert.match(await p.innerText("#gitList"), /未识别 Git 仓库/);
   await p.evaluate(() => { mock.gitError = { op: "repos", message: "repo listing failed" }; });
   await click("refresh");
-  assert.match(await p.innerText("#list"), /repo listing failed/);
+  assert.match(await p.innerText("#gitList"), /repo listing failed/);
   await p.evaluate(() => {
     mock.gitError = null;
     mock.gitDirs = ["."];
     mock.gitStatus = { ".": [] };
   });
   await click("refresh");
-  const list = await p.innerText("#list");
+  const list = await p.innerText("#gitList");
   assert.match(await p.innerText("#status"), /1\/1/);
   assert.match(list, /0 项|干净|无改动/);
   assert.doesNotMatch(list, /未识别|失败/);
@@ -712,7 +712,7 @@ test("Git panel shows incomplete discovery even when every listed repository is 
     mock.gitStatus = { vendor: [] };
   });
   await click("git");
-  const list = await p.innerText("#list");
+  const list = await p.innerText("#gitList");
   assert.match(list, /未检出或无法访问/);
   assert.match(list, /project\.list/);
   assert.match(await p.innerText("#status"), /部分|未查完|不完整|未完成|未覆盖/);
@@ -726,14 +726,14 @@ test("Git panel keeps changes on a status warning and clears the warning after r
   await p.evaluate(() => { mock.gitWarnings = { vendor: "could not open directory 'vendor/logs'" }; });
   await click("git");
   await click("gitOverview");
-  assert.match(await p.innerText("#list"), /could not open directory/);
+  assert.match(await p.innerText("#gitList"), /could not open directory/);
   assert.match(await p.innerText("#status"), /不完整/);
   await click("work", "1,0");
   assert.match(await current(), /vendor\/a\.c/);
   await p.evaluate(() => { mock.gitWarnings = {}; });
   await click("retry", "1");
   assert.equal(await get("retry").count(), 0);
-  assert.doesNotMatch(await p.innerText("#list"), /could not open directory|不完整/);
+  assert.doesNotMatch(await p.innerText("#gitList"), /could not open directory|不完整/);
   assert.match(await p.innerText("#status"), /2 项.*2\/2/);
   const checks = await p.evaluate(() => mock.calls.filter(q => q.op === "status" && q.path === "vendor"));
   assert.deepEqual(checks.map(q => q.reportWarnings), [true, true]);
@@ -749,7 +749,7 @@ test("Git panel reports a parent repository without silently scanning outside th
     };
   });
   await click("git");
-  assert.match(await p.innerText("#list"), /上级仓库.*\/workspace\/kernel/);
+  assert.match(await p.innerText("#gitList"), /上级仓库.*\/workspace\/kernel/);
   assert.equal(await p.evaluate(() => mock.calls.some(q => q.op === "status")), false);
   assert.equal(await p.evaluate(() => mock.calls.some(q => q.root === "/workspace/kernel")), false);
 });
@@ -824,7 +824,7 @@ test("Git panel shares a root history read between recent commits and the full h
   await release("status");
   assert.ok(await get("changes").isVisible());
   await click("changes");
-  assert.match(await p.innerText("#list"), /new\.c/);
+  assert.match(await p.innerText("#gitList"), /new\.c/);
   const calls = await p.evaluate(() => mock.calls.filter(q => q.op === "history" || q.op === "show"));
   assert.deepEqual(calls.map(q => [q.op, q.path, q.commit]), [
     ["history", ".", undefined],
@@ -841,26 +841,26 @@ test("Git panel restores recent commits after a successful root history retry", 
     mock.gitError = { op: "history", message: "history timed out" };
   });
   await click("git");
-  assert.match(await p.innerText("#list"), /history timed out/);
+  assert.match(await p.innerText("#gitList"), /history timed out/);
   await p.evaluate(() => { mock.gitError = null; });
   await click("repoHistory", "0");
   assert.ok(await get("commit", "0").isVisible());
   await click("changes");
-  assert.doesNotMatch(await p.innerText("#list"), /history timed out/);
+  assert.doesNotMatch(await p.innerText("#gitList"), /history timed out/);
   assert.ok(await get("recentCommit", "0").isVisible());
   await click("repoHistory", "0");
   assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "history").length), 2);
 });
 test("Git panel shows a tracked diff immediately and replaces it with the full result", async (t) => {
   const { click, current, release, p } = await rootGitScan(t);
-  const initial = await p.innerText("#list");
+  const initial = await p.innerText("#gitList");
   assert.match(initial, /tracked\.c/);
   assert.match(initial, /未跟踪/);
   assert.doesNotMatch(initial, /new\.c/);
   await click("work");
   assert.match(await current(), /tracked\.c/);
   await release("status");
-  const complete = await p.innerText("#list");
+  const complete = await p.innerText("#gitList");
   assert.match(complete, /new\.c/);
   assert.doesNotMatch(complete, /tracked\.c/);
   assert.match(await p.innerText("#status"), /1\/1/);
@@ -874,14 +874,14 @@ test("Git panel preserves tracked changes when full status fails", async (t) => 
     mock.gitError = { op: "status", path: ".", message: "full scan timed out" };
   });
   await release("status");
-  const partial = await p.innerText("#list");
+  const partial = await p.innerText("#gitList");
   assert.match(partial, /tracked\.c/);
   assert.match(partial, /full scan timed out/);
   assert.match(partial, /未跟踪|部分|不完整/);
   assert.ok(await get("work").isVisible());
   await p.evaluate(() => { mock.gitError = null; });
   await click("retry");
-  const complete = await p.innerText("#list");
+  const complete = await p.innerText("#gitList");
   assert.match(complete, /new\.c/);
   assert.doesNotMatch(complete, /full scan timed out|tracked\.c/);
 });
@@ -896,7 +896,7 @@ test("Git panel snapshot retains a tracked warning and a later full status error
     mock.gitError = { op: "status", path: ".", message: "full status timed out" };
   });
   await release("full");
-  const list = await p.innerText("#list");
+  const list = await p.innerText("#gitList");
   assert.match(list, /tracked\.c/);
   assert.match(list, /full status timed out/);
   assert.match(list, /tracked paths inaccessible/);
@@ -905,16 +905,16 @@ test("Git panel snapshot retries full status directly and keeps untracked files 
   const { click, hold, release, waiting, phases, p } = await rootGitScan(t);
   await p.evaluate(() => { mock.gitWarnings = { ".": "incomplete directory listing" }; });
   await release("status");
-  assert.match(await p.innerText("#list"), /incomplete directory listing/);
+  assert.match(await p.innerText("#gitList"), /incomplete directory listing/);
   await hold("retry", { op: "status", path: ".", trackedOnly: false });
   await click("retry");
   await waiting("retry");
-  const pending = await p.innerText("#list");
+  const pending = await p.innerText("#gitList");
   await p.evaluate(() => {
     mock.gitError = { op: "status", path: ".", message: "retry timed out" };
   });
   await release("retry");
-  const list = await p.innerText("#list");
+  const list = await p.innerText("#gitList");
   assert.deepEqual(await phases(), [true, false, false]);
   assert.match(pending, /\?\?\s+new\.c/);
   assert.match(list, /\?\?\s+new\.c/);
@@ -937,7 +937,7 @@ test("Git skips the second status lookup when leaving a project during tracked l
   await open("/boardB");
   await release("status");
   assert.deepEqual(await phases(), [true]);
-  assert.doesNotMatch(await p.innerText("#list"), /tracked\\.c/);
+  assert.doesNotMatch(await p.innerText("#gitList"), /tracked\\.c/);
 });
 test("Git panel exposes both diff layers and a failed repo before the slow repo finishes", async (t) => {
   const { open, click, hold, waiting, release, current, p } = await app(t);
@@ -950,7 +950,7 @@ test("Git panel exposes both diff layers and a failed repo before the slow repo 
   await click("git");
   await click("gitOverview");
   await waiting("slow");
-  const list = await p.innerText("#list");
+  const list = await p.innerText("#gitList");
   assert.match(list, /vendor failed/);
   assert.match(list, /1\/3/);
   await click("stage", "0,0");
@@ -958,8 +958,8 @@ test("Git panel exposes both diff layers and a failed repo before the slow repo 
   await click("work", "0,0");
   assert.match(await current(), /未暂存.*kernel\/a\.c/);
   await release("slow");
-  assert.match(await p.innerText("#list"), /2\/3/);
-  assert.match(await p.innerText("#list"), /vendor failed/);
+  assert.match(await p.innerText("#gitList"), /2\/3/);
+  assert.match(await p.innerText("#gitList"), /vendor failed/);
 });
 test("Git panel deduplicates an in-flight retry and only refreshes that repository", async (t) => {
   const { open, click, get, hold, waiting, release, p } = await app(t);
@@ -979,8 +979,8 @@ test("Git panel deduplicates an in-flight retry and only refreshes that reposito
   await release("retry");
   const paths = await p.evaluate(() => mock.calls.filter(q => q.op === "status").map(q => q.path));
   assert.deepEqual(paths.sort(), ["kernel", "kernel", "vendor"]);
-  assert.match(await p.innerText("#list"), /2\/2/);
-  assert.doesNotMatch(await p.innerText("#list"), /kernel failed/);
+  assert.match(await p.innerText("#gitList"), /2\/2/);
+  assert.doesNotMatch(await p.innerText("#gitList"), /kernel failed/);
 });
 test("Git drops queued lookups and ignores late results after opening another project", async (t) => {
   const { open, click, hold, waiting, release, p } = await app(t);
@@ -997,7 +997,7 @@ test("Git drops queued lookups and ignores late results after opening another pr
   await release("kernel");
   await release("vendor");
   assert.equal(await p.evaluate(() => mock.calls.some(q => q.op === "status" && q.path === "queued")), false);
-  const list = await p.innerText("#list");
+  const list = await p.innerText("#gitList");
   assert.match(list, /current/);
   assert.doesNotMatch(list, /kernel|vendor|已停止/);
 });
@@ -1014,7 +1014,7 @@ test("Git panel still reports the current repository's history failure and allow
   await p.locator("#toast").filter({ hasText: "history unavailable" }).waitFor();
   await p.evaluate(() => { mock.gitError = null; });
   await click("history", "1");
-  await p.locator("#list [data-action=commit]").filter({ hasText: "Commit vendor" }).waitFor();
+  await p.locator("#gitList [data-action=commit]").filter({ hasText: "Commit vendor" }).waitFor();
   assert.deepEqual(await p.evaluate(() => mock.calls.filter(q => q.op === "history").map(q => q.path)), ["kernel", "vendor", "vendor"]);
   assert.doesNotMatch(await p.innerText("#toast"), /history unavailable/);
 });
@@ -1030,7 +1030,7 @@ test("Git history success in a different repo leaves the original failure visibl
   const error = p.locator("#toast").filter({ hasText: "vendor unavailable" });
   await error.waitFor();
   await click("repoHistory", "0");
-  await p.locator("#list [data-action=commit]").filter({ hasText: "Commit kernel" }).waitFor();
+  await p.locator("#gitList [data-action=commit]").filter({ hasText: "Commit kernel" }).waitFor();
   assert.ok(await error.isVisible());
 });
 for (const [op, action, value] of [
@@ -1083,7 +1083,7 @@ test("Git panel discards an old commit preview after choosing another repository
   await click("changes");
   await click("history", "1");
   await release("show");
-  assert.match(await p.innerText("#list"), /Commit vendor/);
+  assert.match(await p.innerText("#gitList"), /Commit vendor/);
   assert.equal(await current(), "a.c");
 });
 test("Git panel ignores late history after a newer diff selection in another repository", async (t) => {
@@ -1181,7 +1181,7 @@ test("Git panel paging puts keyboard focus on the first new file and keeps scan 
   for (const offset of [100, 200]) {
     await get("gitMore").press("Enter");
     assert.ok(await get("changed", "0," + offset).evaluate(b => {
-      const view = b.closest("#list").getBoundingClientRect();
+      const view = b.closest("#gitList").getBoundingClientRect();
       const rect = b.getBoundingClientRect();
       return document.activeElement === b && rect.top >= view.top && rect.bottom <= view.bottom;
     }));
@@ -1219,7 +1219,7 @@ test("Git batch bounds requests and prioritizes a repository filter during a sca
   const calls = await requests();
   assert.ok(calls.every(q => q.paths.length <= 4));
   assert.deepEqual(calls.flatMap(q => q.paths).sort(), await p.evaluate(() => [...mock.gitDirs].sort()));
-  assert.equal(await p.locator("#list [data-action=history]:visible").count(), 1);
+  assert.equal(await p.locator("#gitList [data-action=history]:visible").count(), 1);
   assert.ok(await p.locator("#gitRepoFilter").evaluate(el => document.activeElement === el));
   assert.match(await p.innerText("#status"), /20\/20/);
 });
@@ -1237,7 +1237,7 @@ test("Git batch queries the current repository separately and retries one failed
   assert.ok(await get("stage", "0,0").isVisible());
   await release("slow");
   await p.locator("#tools [data-drag=git][aria-busy=false]").waitFor();
-  assert.match(await p.innerText("#list"), /repo0 failed/);
+  assert.match(await p.innerText("#gitList"), /repo0 failed/);
   assert.match(await p.innerText("#status"), /8\/9.*失败 1/);
   await click("retry");
   const retry = (await requests()).at(-1);
@@ -1258,9 +1258,9 @@ test("Git batch leaves another project's controls intact after delayed results",
   await click("git");
   await click("gitOverview");
   await click("gitFilter");
-  const before = await p.innerText("#list");
+  const before = await p.innerText("#gitList");
   await release("old");
-  assert.equal(await p.innerText("#list"), before);
+  assert.equal(await p.innerText("#gitList"), before);
   assert.match(await p.innerText("#status"), /0 项.*2\/2/);
 });
 test("Git batch treats missing and malformed members as individual failures", async t => {
@@ -1275,7 +1275,7 @@ test("Git batch treats missing and malformed members as individual failures", as
   assert.match(await p.innerText("#status"), /6\/8.*失败 2/);
   assert.ok(await get("retry", "1").isVisible());
   assert.ok(await get("retry", "7").isVisible());
-  assert.equal(await p.locator('#list [data-action="retry"]').count(), 2);
+  assert.equal(await p.locator('#gitList [data-action="retry"]').count(), 2);
 });
 test("Git batch excludes unmerged states from staged counts and repository filters", async t => {
   const { p, click, get } = await gitBatchApp(t, 8);
@@ -7477,7 +7477,7 @@ test("Git restores a fresh status when a save finishes in a background project",
   assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==="repos").length), 1);
   await click("back");
   await get("work","0,0").waitFor({timeout:1300});
-  assert.match(await p.innerText("#list"), /saved\.c/);
+  assert.match(await p.innerText("#gitList"), /saved\.c/);
   assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==="repos").length), 2);
 });
 test("Git recent commits stay within reach below a long list and can be collapsed", async t => {
@@ -7488,7 +7488,7 @@ test("Git recent commits stay within reach below a long list and can be collapse
   }));});
   await release("status");
   const last = get("recentCommit","2");
-  assert.ok(await last.evaluate(b=>b.getBoundingClientRect().bottom <= b.closest("#list").getBoundingClientRect().bottom));
+  assert.ok(await last.evaluate(b=>b.getBoundingClientRect().bottom <= b.closest("#gitList").getBoundingClientRect().bottom));
   await p.locator("#gitRecent summary").click();
   assert.equal(await get("recentCommit").count(), 0);
   await click("repoHistory");
@@ -7509,7 +7509,7 @@ test("Git SSH multi-repo scan leaves capacity for history and checks the rest as
   await waiting("kernel");
   await waiting("vendor");
   await click("repoHistory","2");
-  assert.match(await p.innerText("#list"), /Commit hal/);
+  assert.match(await p.innerText("#gitList"), /Commit hal/);
   await click("changes");
   assert.equal(await p.evaluate(() => mock.calls.filter(q=>q.op==="status").length),2);
   await release("vendor");
@@ -7728,7 +7728,7 @@ for (const scenario of ["known", "hinted child", "partial", "failed", "busy", "o
       mock.calls.slice(start).filter(q => q.op === "status" || q.op === "repos"), start);
     if (scenario === "known" || scenario === "hinted child") {
       assert.deepEqual(requests.map(q => [q.op, q.path, q.interactive]), [["status", "repo3", true]]);
-      assert.match(await p.innerText("#list"), /new\.c/);
+      assert.match(await p.innerText("#gitList"), /new\.c/);
     } else {
       assert.equal(requests[0].op, "repos");
     }
@@ -7768,7 +7768,7 @@ test("Git paging shares duplicate requests and ignores the next page after leavi
   await click("repoHistory", "1");
   await release("page");
   assert.equal(await p.locator("[data-action=commit]").count(), 40);
-  assert.match(await p.innerText("#list"), /vendor/);
+  assert.match(await p.innerText("#gitList"), /vendor/);
 });
 test("Git grouped file buttons keep the original file after staged entries move up", async t => {
   const { p, open, click, current } = await app(t);
@@ -7895,7 +7895,7 @@ test("Git SSH preloads while browsing files, keeps history and branch after a tr
     mock.gitError = { op: "status", message: "检查已跟踪文件超过 45 秒，改动尚未确认" };
   });
   await release("first");
-  assert.match(await p.innerText("#list"), /已跟踪文件超过 45 秒/);
+  assert.match(await p.innerText("#gitList"), /已跟踪文件超过 45 秒/);
   assert.ok(await get("commitStaged").isDisabled());
   await click("branchPicker");
   await p.locator("#gitPopup [data-branch]").last().click();
@@ -8001,7 +8001,7 @@ test("Git SSH save shows the saved path first, waits for full status before stag
   await p.keyboard.press("Control+s");
   await waiting("full");
   await click("git");
-  assert.match(await p.innerText("#list"), /a\.c/);
+  assert.match(await p.innerText("#gitList"), /a\.c/);
   assert.ok(await get("stageFiles").isDisabled());
   await release("full");
   assert.ok(await get("stageFiles").isEnabled());
@@ -8077,7 +8077,7 @@ test("Git refuses to stage an unsaved draft or submit with unresolved conflicts"
   await click("stageFiles","0,0");
   assert.match(await p.innerText("#toast"), /先保存/);
   await p.fill("#gitMessage","resolve");
-  assert.match(await p.innerText("#list"), /未解决冲突/);
+  assert.match(await p.innerText("#gitList"), /未解决冲突/);
   assert.ok(await get("commitStaged").isDisabled());
   await p.press("#gitMessage","Control+Enter");
   assert.equal(await p.evaluate(() => mock.calls.filter(q => q.expected).length), 0);
@@ -8125,7 +8125,7 @@ test("Git history wheel scrolls a bounded list without moving the changes or edi
   await p.mouse.wheel(0,520);
   await p.waitForFunction(() => document.querySelector("#gitLogRows").scrollTop > 0);
   assert.deepEqual(await p.evaluate(() => [document.querySelector(".gitUpper").scrollTop,
-    document.querySelector("#list").scrollTop, monaco.editor.getEditors()[0].getScrollTop()]), [0,0,0]);
+    document.querySelector("#gitList").scrollTop, monaco.editor.getEditors()[0].getScrollTop()]), [0,0,0]);
 });
 
 test("Git history source is available for a commit with a text patch", async t => {
@@ -8337,7 +8337,7 @@ test("Git uses one scene entry and one dock header with working refresh", async 
   await get("repoHistory","0").waitFor();
   const header = strip(p,"git");
   assert.equal(await header.locator("[data-dock=tab]").count(), 1);
-  assert.equal(await p.locator("#panel:visible").count(), 0);
+  assert.equal(await p.locator("#gitPane #panel").count(), 0);
   assert.equal(await p.locator("#gitPane [data-action=refresh]").count(), 0);
   const scans = () => p.evaluate(() => mock.calls.filter(q => q.op === "repos").length);
   await p.locator("#tools [data-drag=git][aria-busy=false]").waitFor();
@@ -9375,4 +9375,27 @@ test("docking terminal below source keeps full-height file sidebar uncovered bes
   assert.equal(await p.locator("#sidebar").isVisible(), false);
   await scene(p, "source").click();
   assert.equal(await p.locator("#sidebar").isVisible(), true);
+});
+
+test("Git and full-height file sidebar coexist side-by-side and toggle/refresh independently", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("file", "a.c");
+  // Switch to Git scene: source + Git panel + full-height file sidebar all visible together!
+  await scene(p, "git").click();
+  await p.locator("#gitList .gitSplit").waitFor({ state: "visible" });
+  assert.equal(await pane(p, "source").isVisible(), true);
+  assert.equal(await pane(p, "git").isVisible(), true);
+  assert.equal(await p.locator("#sidebar").isVisible(), true);
+  assert.equal(await p.locator('#list [data-action="file"][data-value="a.c"]').isVisible(), true);
+  const gitBox = await pane(p, "git").boundingBox();
+  const sideBox = await p.locator("#sidebar").boundingBox();
+  assert.ok(gitBox.x + gitBox.width <= sideBox.x + 2, `git=${JSON.stringify(gitBox)} side=${JSON.stringify(sideBox)}`);
+  // Ctrl+B toggles only the file sidebar while keeping Git panel open!
+  await p.keyboard.press("Control+b");
+  assert.equal(await p.locator("#sidebar").isVisible(), false);
+  assert.equal(await pane(p, "git").isVisible(), true);
+  await p.keyboard.press("Control+b");
+  assert.equal(await p.locator("#sidebar").isVisible(), true);
+  assert.equal(await pane(p, "git").isVisible(), true);
 });

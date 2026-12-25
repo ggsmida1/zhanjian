@@ -591,7 +591,7 @@ $("bottom").addEventListener("focusin", (event) => {
   nextTabRequest();
 });
 for (const type of ["focusin", "input"]) {
-  $("list").addEventListener(type, event => {
+  $("gitList").addEventListener(type, event => {
     if (event.target.id === "gitRepoFilter" || event.target.id === "gitMessage") nextTabRequest();
   });
 }
@@ -777,7 +777,7 @@ function showFile(f, line = 0, column = 1, result = null) {
   w.file = f;
   if (f?.path) w.lastSourcePath = f.path;
   syncTreeSelection();
-  if (side === "git") gitPanel.syncPreview(w);
+  if (dock.visible("git")) gitPanel.syncPreview(w);
   tabs();
   hide("welcome", !!f);
   hide("editor", !f?.m);
@@ -1873,7 +1873,7 @@ async function save() {
     if (wrote) {
       if (f.gutter && !f.m.isDisposed()) setSourceGutter(f, "");
       if (x.git && pendingRead?.scan === x.git) nextTabRequest();
-      if (x === w && (side === "git" || x.host || x.git)) {
+      if (x === w && (dock.visible("git") || x.host || x.git)) {
         if (!gitPanel.refreshFile(x, f.path)) gitPanel.scan(x);
       } else if (!x.gitWrite) {
         if (x.git) gitPanel.stop(x, x.git);
@@ -2581,7 +2581,7 @@ function tree(folder = "", depth = 0, start = 0) {
   const label = "继续显示 · 还有 " + (entries.length - limit) + " 项";
   return rows + btn("moreFiles", label, "ChevronDown", "row", label, folder);
 }
-let displayedPanel = null;
+let displayedPanel = null, displayedGit = null;
 function rowSelector(action, value) {
   return '[data-action="' + action + '"][data-value="' + CSS.escape(value) + '"]';
 }
@@ -2651,17 +2651,65 @@ function savePanelScroll() {
   if (!previous || !list.clientHeight) return;
   previous.top = list.scrollTop;
   if (previous.paging) previous.anchor = pageAnchor(list, previous);
+}
+function saveGitScroll() {
+  const list = $("gitList"), previous = displayedGit;
+  if (!previous || !list.clientHeight) return;
+  previous.top = list.scrollTop;
   if (previous.gitRepo && $("gitLogRows")) {
     previous.gitRepo.logTop = $("gitLogRows").scrollTop;
     previous.gitRepo.upperTop = list.querySelector(".gitUpper").scrollTop;
   }
 }
-function panel(pageFocus = null, change = null) {
+function saveWorkspaceSide() {
+  if (!w) return;
+  w.side = side;
+  const sides = read("workspaceSides", {});
+  const saved = dock.visible("git") && dock.scene === "git" ? "git" : w.side;
+  if (sides[identity(w)] !== saved) {
+    sides[identity(w)] = saved;
+    put("workspaceSides", sides);
+  }
+}
+function renderGitPanel() {
   closeGitPopup();
-  savePanelScroll();
-  const list = $("list"), previous = displayedPanel;
+  saveGitScroll();
+  const list = $("gitList"), previous = displayedGit;
   const previousRepo = previous?.gitRepo;
   if (previous) previous.gitRepo = null;
+  displayedGit = null;
+  saveWorkspaceSide();
+  const showGit = !!w && dock.visible("git");
+  $("gitSidebar").hidden = !showGit;
+  if (!showGit) {
+    if (w) updateGitBadge(w);
+    return;
+  }
+  if (!w.git) {
+    const owner = w;
+    queueMicrotask(() => {
+      if (w === owner && dock.visible("git") && !owner.git) gitPanel.scan(owner);
+    });
+  }
+  w.positions ??= {};
+  displayedGit = w.positions.git ??= { top: 0 };
+  updateGitBadge(w);
+  const top = displayedGit.top;
+  html("gitList", gitPanel.view(w));
+  list.scrollTop = top;
+  const log = $("gitLogRows");
+  if (log) {
+    gitPanel.syncPreview(w);
+    const repo = displayedGit.gitRepo = w.git.selected;
+    if (repo !== previousRepo) gitPanel.checkActive();
+    log.scrollTop = repo.logTop || 0;
+    log.lastTop = log.scrollTop;
+    list.querySelector(".gitUpper").scrollTop = repo.upperTop || 0;
+  }
+}
+function panel(pageFocus = null, change = null) {
+  savePanelScroll();
+  const list = $("list"), previous = displayedPanel;
   let focused;
   if (previous && list.clientHeight) {
     if (side === "tree" && list.contains(list.ownerDocument.activeElement)) {
@@ -2671,18 +2719,9 @@ function panel(pageFocus = null, change = null) {
     }
   }
   displayedPanel = null;
-  const dedicated = dock.visible("git");
-  if (w) {
-    if (!dedicated) w.side = side;
-    const sides = read("workspaceSides", {});
-    const saved = dedicated && dock.scene === "git" ? "git" : w.side;
-    if (sides[identity(w)] !== saved) {
-      sides[identity(w)] = saved;
-      put("workspaceSides", sides);
-    }
-  }
+  saveWorkspaceSide();
   const sidebarEl = $("sidebar");
-  const showSidebar = !!w && !!side && (dock.visible("git") || dock.visible("source"));
+  const showSidebar = !!w && side === "tree" && (dock.visible("git") || dock.visible("source"));
   const wasHidden = sidebarEl.hidden;
   sidebarEl.hidden = !showSidebar;
   if (wasHidden !== sidebarEl.hidden && sidebarEl.parentElement === $("workspaceShell")) {
@@ -2692,20 +2731,11 @@ function panel(pageFocus = null, change = null) {
     if (w) updateGitBadge(w);
     return;
   }
-  // A background save invalidates its old Git snapshot. Back/forward may
-  // restore a different side in the same turn, so wait for the final view.
-  if (side === "git" && !w.git) {
-    const owner = w;
-    queueMicrotask(() => {
-      if (w === owner && side === "git" && !owner.git) gitPanel.scan(owner);
-    });
-  }
   w.positions ??= {};
-  displayedPanel = w.positions[side] ??= { top: 0 };
+  displayedPanel = w.positions.tree ??= { top: 0 };
   if (previous !== displayedPanel) html(
     "panel",
-    side === "git" ? "" :
-      '<span class="line fileHeading">' + ICONS.Folder + '文件</span>' + nameHint +
+    '<span class="line fileHeading">' + ICONS.Folder + '文件</span>' + nameHint +
       btn("refresh", "", "RefreshCw", "", "刷新") +
       btn("toggle", "", "X", "", "收起"),
   );
@@ -2715,19 +2745,10 @@ function panel(pageFocus = null, change = null) {
     ? btn("retryDirectory", w.dirs.has("") ? "根目录刷新失败，显示缓存 · 重试" : "根目录读取失败 · 重试", "RefreshCw", "bad row", w.errors.get(""), "")
     : "";
   if (!change || previous !== displayedPanel || updateBranch(list, change) === false)
-    html("list", side === "tree" ? '<div class="line treeHeading">' + cap(project(w)) + fill +
-    (w.host ? btn("transferPick", "", "Upload", "", "上传到工程根目录") : "") +
-    '</div>' + warning + tree() : gitPanel.view(w));
+    html("list", '<div class="line treeHeading">' + cap(project(w)) + fill +
+      (w.host ? btn("transferPick", "", "Upload", "", "上传到工程根目录") : "") +
+      '</div>' + warning + tree());
   list.scrollTop = top;
-  const log = $("gitLogRows");
-  if (log) {
-    gitPanel.syncPreview(w);
-    const repo = displayedPanel.gitRepo = w.git.selected;
-    if (repo !== previousRepo) gitPanel.checkActive();
-    log.scrollTop = repo.logTop || 0;
-    log.lastTop = log.scrollTop;
-    list.querySelector(".gitUpper").scrollTop = repo.upperTop || 0;
-  }
   const anchor = displayedPanel.anchor;
   if (anchor && list.clientHeight) {
     const row = list.querySelector(anchor.selector);
@@ -3334,9 +3355,10 @@ function updateGitBadge(x) {
   tab.setAttribute("aria-busy", String(!!g?.busy || !!g?.repos.some(r => r.loading || r.checkingFile)));
 }
 const gitPanel = createGitPanel({
-  api, btn, item, cap, esc, project, panel, icon: ICONS, notify, el: $,
+  api, btn, item, cap, esc, project, panel: renderGitPanel, icon: ICONS, notify,
+  el: (id) => (id === "list" ? $("gitList") : $(id)),
   isCurrent: x => x === w,
-  visible: x => x === w && side === "git",
+  visible: x => x === w && dock.visible("git"),
   switching: () => switchingBranch,
   updateFooter(x, status, repo) {
     if (x !== w) return;
@@ -3647,26 +3669,25 @@ const ioTheme = () => ({
   selectionBackground: getComputedStyle(document.body).getPropertyValue("--selection").trim(),
 });
 function displayTool(focusTerminal = false) {
-  const dedicated = dock.visible("git");
-  const floatingSource = !dedicated && dock.floating("source");
-  const parent = dedicated ? $("gitPane") : floatingSource ? $("sourcePane") : $("workspaceShell");
+  const showGit = dock.visible("git");
+  const floatingSource = dock.floating("source");
+  const parent = floatingSource ? $("sourcePane") : $("workspaceShell");
   const sidebarEl = $("sidebar");
   if (sidebarEl.parentElement !== parent) {
     // Reparenting clears scroll offsets before the new panel is rendered.
     savePanelScroll();
     displayedPanel = null;
     parent.append(sidebarEl);
-    side = dedicated ? "git" : w?.side ?? "tree";
   }
-  if (dedicated) side = "git";
-  const showSidebar = !!w && !!side && (dedicated || dock.visible("source"));
+  const showSidebar = !!w && side === "tree" && (showGit || dock.visible("source"));
   const wasHidden = sidebarEl.hidden;
   sidebarEl.hidden = !showSidebar;
   if (wasHidden !== sidebarEl.hidden && parent === $("workspaceShell")) {
     dock.draw();
   }
   // Changing a neighbour must leave Git composition, selection and scroll alone.
-  if (!showSidebar || !displayedPanel || displayedPanel !== w.positions?.[side]) panel();
+  if (!showSidebar || !displayedPanel || displayedPanel !== w.positions?.tree) panel();
+  if (!showGit || !w || !displayedGit || displayedGit !== w.positions?.git) renderGitPanel();
   for (const kind of ["build","serial"])
     logs[kind].bind(kind === "serial" ? serial : active, dock.visible(kind), kind === "serial" ? [] : projectTasks());
   if (dock.visible("build")) buildPanel.bind(w);
@@ -4684,7 +4705,7 @@ function openGitPopup(x, g, button, placeholder, file = null, restoreFocus = nul
   const input = box.querySelector("input"), list = box.querySelector(".gitChoices");
   const hint = box.querySelector(".gitHint"), confirm = box.querySelector(".gitConfirm");
   const valid = () => !signal.aborted && button.isConnected && w === x &&
-    (file ? x.file === file : x.git === g && side === "git");
+    (file ? x.file === file : x.git === g && dock.visible("git"));
   gitPopup = {button, box, controller, restoreFocus};
   const dismiss = e => {
     if (!box.contains(e.target) && !button.contains(e.target)) closeGitPopup();
@@ -4720,7 +4741,7 @@ function openGitPopup(x, g, button, placeholder, file = null, restoreFocus = nul
 }
 
 function pickRepo(x, g) {
-  const pop = openGitPopup(x, g, $("list").querySelector('[data-action="repoPicker"]'), "查找仓库或分支");
+  const pop = openGitPopup(x, g, $("gitList").querySelector('[data-action="repoPicker"]'), "查找仓库或分支");
   if (!pop) return;
   const { list, input } = pop;
   function render() {
@@ -4737,7 +4758,7 @@ function pickRepo(x, g) {
 }
 
 async function pickBranch(x, g, r) {
-  if (!r || side !== "git") return;
+  if (!r || !dock.visible("git")) return;
   const repos = new Set(g.repos.map(repo => repo.path));
   const belongs = (path, folder = false) =>
     typeof path === "string" && matchAncestor(repos, path, folder) === r.path;
@@ -5031,7 +5052,7 @@ async function action(a, v = "", trigger = null) {
   if (a.startsWith("transfer")) return transfers.action(a,v);
   if (a === "scene") {
     if (!w && (v === "git" || v === "build")) return projects();
-    if (v === "git" && side !== "git") gitPanel.followFile(w);
+    if (v === "git" && !dock.visible("git")) gitPanel.followFile(w);
     dock.select(v);
     if (v === "git") gitPanel.checkActive();
     if (v === "serial" && !serial) refreshSerialPorts({ quiet: true });
@@ -5269,14 +5290,14 @@ async function action(a, v = "", trigger = null) {
     if (pendingRead?.gitKey) nextTabRequest();
     historySeq++;
     if (!dock.visible("source") && !dock.visible("git")) dock.show("source");
-    if (dock.visible("git")) dock.hide("git", true);
     side = side ? "" : "tree";
     panel();
     head();
     return;
   }
   if (a === "refresh") {
-    if (side === "git") {
+    const isGitRefresh = !!trigger?.closest(".dockStrip, .floatTitle, #gitPane") || (!trigger && dock.visible("git") && side !== "tree");
+    if (isGitRefresh) {
       if (w.git?.busy || w.gitWrite) return;
       if (pendingRead?.gitKey) nextTabRequest();
       return gitPanel.scan(w);
@@ -5413,8 +5434,8 @@ async function action(a, v = "", trigger = null) {
     if (pendingRead?.gitKey) nextTabRequest();
     historySeq++;
     g.history = null;
-    panel();
-    $("list").scrollTop = g.changesTop || 0;
+    renderGitPanel();
+    $("gitList").scrollTop = g.changesTop || 0;
     return;
   }
   const historyAction = ["history", "repoHistory", "refreshHistory", "moreHistory"].includes(a);
@@ -5426,7 +5447,7 @@ async function action(a, v = "", trigger = null) {
   if (pendingRead?.gitKey === key && pendingRead.scan === g) return;
   const token = ++historySeq;
   let seq = nextTabRequest();
-  const stale = () => token !== historySeq || seq !== tabSeq || w !== x || x.git !== g || side !== "git";
+  const stale = () => token !== historySeq || seq !== tabSeq || w !== x || x.git !== g || !dock.visible("git");
   function loading(label) {
     watchRead(seq, x, label, null, key);
     pendingRead.scan = g;
@@ -5452,17 +5473,17 @@ async function action(a, v = "", trigger = null) {
       if (stale() || h !== g.history) return;
       if (target.historyNotice && target.historyNotice === toastTimer) $("toast").textContent = "";
       target.historyNotice = null;
-      if (!h) g.changesTop = $("list").scrollTop;
+      if (!h) g.changesTop = $("gitList").scrollTop;
       const rows = append ? h.rows.concat(page.rows) : page.rows;
       target.historyCache = { rows, hasMore: page.hasMore };
       g.history = { repo, target, rows, hasMore: page.hasMore };
-      const moveFocus = $("list").contains($("list").ownerDocument.activeElement);
-      panel();
-      if (!append) $("list").scrollTop = 0;
+      const moveFocus = $("gitList").contains($("gitList").ownerDocument.activeElement);
+      renderGitPanel();
+      if (!append) $("gitList").scrollTop = 0;
       if (moveFocus) {
         const first = append ? h.rows.length : 0;
-        const button = $("list").querySelector(rowSelector("commit", String(first))) ||
-          $("list").querySelector('[data-action="changes"]');
+        const button = $("gitList").querySelector(rowSelector("commit", String(first))) ||
+          $("gitList").querySelector('[data-action="changes"]');
         button?.focus({preventScroll: true});
         button?.scrollIntoView({block: "nearest"});
       }
@@ -5651,7 +5672,7 @@ function setLogHeight(height, persist = true) {
   if (persist) put("gitLogHeight", size);
 }
 if (read("gitLogHeight", 0)) document.body.style.setProperty("--git-log-height", read("gitLogHeight", 0) + "px");
-$("list").addEventListener("pointerdown", event => {
+$("gitList").addEventListener("pointerdown", event => {
   const bar = event.target;
   if (bar.id !== "gitDivider" || event.button !== 0) return;
   bar.setPointerCapture(event.pointerId);
@@ -5664,7 +5685,7 @@ $("list").addEventListener("pointerdown", event => {
     if (pendingLogHeight) put("gitLogHeight", pendingLogHeight);
   };
 });
-$("list").addEventListener("keydown", event => {
+$("gitList").addEventListener("keydown", event => {
   if (event.target.id !== "gitDivider" || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
   event.preventDefault();
   setLogHeight($("gitRecent").clientHeight + (event.key === "ArrowUp" ? 20 : -20));
@@ -5867,6 +5888,7 @@ dock = createDock({
   icons: ICONS, button:btn, notify, attachWindow,
   beforeHide(pane) {
     const sb = $("sidebar");
+    if (pane.dataset.pane === "git") saveGitScroll();
     if (sb.parentElement === pane || (pane.dataset.pane === "source" && sb.parentElement === $("workspaceShell"))) {
       savePanelScroll();
     }
