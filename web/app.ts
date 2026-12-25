@@ -6423,9 +6423,33 @@ dock = createDock({
       if (sb && !sb.hidden && sb.parentElement === shell) {
         const r = sb.getBoundingClientRect();
         if (inside(r)) {
+          const panelEl = $("panel");
+          const pr = panelEl?.getBoundingClientRect();
+          if (pr && pr.width > 0 && pr.height > 0 &&
+              e.clientY >= pr.top && e.clientY <= pr.bottom + 4 &&
+              e.clientX >= pr.left && e.clientX <= pr.right) {
+            const heading = panelEl.querySelector(".fileHeading, .sidebarTabs");
+            const hr = heading ? heading.getBoundingClientRect() : pr;
+            const actionsLeft = panelEl.querySelector("button:not(.sidebarTab)")?.getBoundingClientRect().left ?? (pr.right - 6);
+            const slotX = Math.min(hr.right + 4, Math.max(pr.left + 4, actionsLeft - 52));
+            const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
+            if (e.clientX >= hr.left && e.clientX <= actionsLeft) {
+              return {
+                shell: true,
+                kind: "git-in-files",
+                preview: {
+                  x: slotX - sr.left,
+                  y: pr.top - sr.top + 3,
+                  width: slotW,
+                  height: Math.max(24, pr.height - 6),
+                },
+                label: "Git · 合并到「文件」栏标签",
+              };
+            }
+          }
           const rx = (e.clientX - r.left) / Math.max(1, r.width);
           const box = rel(r);
-          if (rx < 0.25) {
+          if (rx < 0.32) {
             return {
               shell: true,
               kind: left ? "git-before-files" : "git-workspace-right",
@@ -6433,7 +6457,7 @@ dock = createDock({
               label: "Git · 放到「文件」左侧",
             };
           }
-          if (rx > 0.75) {
+          if (rx > 0.68) {
             return {
               shell: true,
               kind: "git-after-files",
@@ -6441,28 +6465,7 @@ dock = createDock({
               label: "Git · 放到「文件」右侧",
             };
           }
-          const panelEl = $("panel");
-          const pr = panelEl?.getBoundingClientRect();
-          let tabPreview = { ...box, height: Math.min(30, box.height) };
-          if (pr && pr.width > 0 && pr.height > 0) {
-            const heading = panelEl.querySelector(".fileHeading, .sidebarTabs");
-            const hr = heading ? heading.getBoundingClientRect() : pr;
-            const actionsLeft = panelEl.querySelector("button:not(.sidebarTab)")?.getBoundingClientRect().left ?? (pr.right - 6);
-            const slotX = Math.min(hr.right + 4, Math.max(pr.left + 4, actionsLeft - 52));
-            const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
-            tabPreview = {
-              x: slotX - sr.left,
-              y: pr.top - sr.top + 3,
-              width: slotW,
-              height: Math.max(24, pr.height - 6),
-            };
-          }
-          return {
-            shell: true,
-            kind: "git-in-files",
-            preview: tabPreview,
-            label: "Git · 合并到「文件」栏标签",
-          };
+          return { cancel: true };
         }
       }
       if (gh && !gh.hidden && inside(gh.getBoundingClientRect())) return { cancel: true };
