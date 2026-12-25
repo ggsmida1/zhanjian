@@ -1390,6 +1390,32 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   background: #091319;
   box-shadow: 0 0 0 1px var(--accent);
 }
+#crumb .crumbGitNav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: var(--git-add-bg);
+  border: 1px solid color-mix(in srgb, var(--git-add-edge) 45%, transparent);
+}
+#crumb .crumbGitNav button {
+  min-height: 20px;
+  padding: 0 3px;
+  color: var(--git-add-fg);
+}
+#crumb .crumbGitNav button:hover {
+  background: color-mix(in srgb, var(--git-add-edge) 22%, transparent);
+  color: var(--ink);
+}
+#crumb .crumbGitCount {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--git-add-fg);
+  padding: 0 2px;
+  white-space: nowrap;
+}
 #crumb .crumbPos {
   min-height: 22px;
   padding: 0 6px;

@@ -374,6 +374,7 @@ function setupTheme() {
       "focusBorder": css.getPropertyValue("--accent").trim(),
       "editor.lineHighlightBackground": css.getPropertyValue("--editor-line-highlight").trim(),
       "editor.lineHighlightBorder": "#00000000",
+      "editorOverviewRuler.border": css.getPropertyValue("--line").trim(),
       "editor.selectionBackground": css.getPropertyValue("--selection").trim(),
       "editor.inactiveSelectionBackground": css.getPropertyValue("--selection").trim(),
     },
@@ -411,7 +412,8 @@ const ed = monaco.editor.create(editorHost, {
   fixedOverflowWidgets: true,
   links: false,
   unicodeHighlight: { ambiguousCharacters: false },
-  scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 },
+  overviewRulerLanes: 2,
+  scrollbar: { verticalScrollbarSize: 12, horizontalScrollbarSize: 10 },
 });
 function home() {
   const target = !w && startupProject();
@@ -549,6 +551,11 @@ function footer() {
   const crumbPos = $("crumbPos");
   const crumbPosText = p ? "行 " + p.lineNumber + ", 列 " + p.column : "";
   if (crumbPos && crumbPos.textContent !== crumbPosText) crumbPos.textContent = crumbPosText;
+  const crumbGitCount = $("crumbGitCount");
+  if (crumbGitCount) {
+    const gitText = gitHunkLabel(w?.file);
+    if (crumbGitCount.textContent !== gitText) crumbGitCount.textContent = gitText;
+  }
   if (key === lastFooterKey && posEl) {
     if (posEl.textContent !== cursorText) posEl.textContent = cursorText;
     return;
@@ -858,6 +865,15 @@ function renderCrumb(f) {
           fill +
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
             f.source.files ? "打开光标所在文件的工作区源码，或按文件名选择" : "在工作区打开 · " + f.source.path) : "") +
+          (f.gutterHunks?.length
+            ? '<span id="crumbGitNav" class="crumbGitNav">' +
+              btn("prevGitChange", "", "ChevronUp", "", "上一处修改 (Shift+Alt+F5)") +
+              '<span id="crumbGitCount" class="crumbGitCount" title="当前文件工作区修改块">' +
+              esc(gitHunkLabel(f)) +
+              "</span>" +
+              btn("nextGitChange", "", "ChevronDown", "", "下一处修改 (Alt+F5)") +
+              "</span>"
+            : "") +
           (f.m && !f.problem
             ? '<button type="button" id="crumbPos" class="crumbPos" data-action="gotoLine" title="跳转到行号 (Ctrl+G)">' +
               (ed.getPosition() ? "行 " + ed.getPosition().lineNumber + ", 列 " + ed.getPosition().column : "") +
@@ -1995,29 +2011,105 @@ function forgetFile(f) {
   back = back.filter((entry) => entry.file !== f);
   forward = forward.filter((entry) => entry.file !== f);
 }
+function gitOverviewColors() {
+  const css = getComputedStyle(document.body);
+  return {
+    added: css.getPropertyValue("--git-add-edge").trim() || "#52d889",
+    deleted: css.getPropertyValue("--git-del-edge").trim() || "#ff6d7a",
+  };
+}
+function gitHunkLabel(f) {
+  const hunks = f?.gutterHunks;
+  if (!hunks?.length) return "";
+  const line = ed.getPosition()?.lineNumber || 0;
+  const idx = hunks.findIndex(h => line >= h.line && line <= h.end);
+  return (idx >= 0 ? (idx + 1) + "/" : "") + hunks.length + " 处修改";
+}
 function setSourceGutter(f, diff) {
-  const marks = [], model = f.m;
+  const marks = [], hunks = [], model = f.m;
   const stickiness = monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges;
+  const colors = gitOverviewColors();
+  const lanes = monaco.editor.OverviewRulerLane;
+  const prevCount = f.gutterHunks?.length || 0;
   for (const {line, added, deleted} of sourceRanges(diff, model)) {
+    const clamped = Math.min(line, model.getLineCount());
+    const end = added ? line + added - 1 : clamped;
+    const prev = hunks.at(-1);
+    if (prev && clamped <= prev.end) {
+      prev.end = Math.max(prev.end, end);
+      prev.added += added;
+      prev.deleted += deleted;
+    } else {
+      hunks.push({ line: clamped, end, added, deleted });
+    }
     if (added) {
-      const end = line + added - 1;
       marks.push({
         range: new monaco.Range(line, 1, end, model.getLineMaxColumn(end)),
-        options: { stickiness, lineNumberClassName: "gitSourceNumber",
-          linesDecorationsClassName: "gitSourceAdded", linesDecorationsTooltip: "工作区新增 " + added + " 行" },
+        options: {
+          stickiness,
+          lineNumberClassName: "gitSourceNumber",
+          linesDecorationsClassName: "gitSourceAdded",
+          linesDecorationsTooltip: "工作区新增 " + added + " 行",
+          overviewRuler: {
+            color: colors.added,
+            position: deleted ? lanes.Left : lanes.Full,
+          },
+        },
       });
     }
     if (deleted) {
-      const at = Math.min(line, model.getLineCount()), tail = at < line;
-      const column = tail ? model.getLineMaxColumn(at) : 1;
+      const tail = clamped < line;
+      const column = tail ? model.getLineMaxColumn(clamped) : 1;
       marks.push({
-        range: new monaco.Range(at, column, at, column),
-        options: { stickiness, linesDecorationsClassName: tail ? "gitSourceDeletedEnd" : "gitSourceDeleted",
-          linesDecorationsTooltip: "此处删除 " + deleted + " 行", zIndex: 2 },
+        range: new monaco.Range(clamped, column, clamped, column),
+        options: {
+          stickiness,
+          linesDecorationsClassName: tail ? "gitSourceDeletedEnd" : "gitSourceDeleted",
+          linesDecorationsTooltip: "此处删除 " + deleted + " 行",
+          overviewRuler: {
+            color: colors.deleted,
+            position: added ? lanes.Right : lanes.Full,
+          },
+          zIndex: 2,
+        },
       });
     }
   }
   f.gutterIds = model.deltaDecorations(f.gutterIds || [], marks);
+  f.gutterDiff = marks.length ? diff : "";
+  f.gutterHunks = hunks;
+  if (w?.file === f && (prevCount !== hunks.length || hunks.length > 0)) renderCrumb(f);
+}
+function refreshSourceGutters() {
+  for (const x of workspaces.values()) {
+    for (const f of x.tabs) {
+      if (f.gutterDiff && f.m && !f.m.isDisposed()) setSourceGutter(f, f.gutterDiff);
+    }
+  }
+}
+function stepGitChange(step) {
+  const f = w?.file, hunks = f?.gutterHunks;
+  if (!f?.m || !hunks?.length) return;
+  const cur = ed.getPosition()?.lineNumber || 1;
+  let idx = hunks.findIndex(h => cur >= h.line && cur <= h.end);
+  if (idx >= 0) {
+    idx = (idx + step + hunks.length) % hunks.length;
+  } else if (step > 0) {
+    idx = hunks.findIndex(h => h.line > cur);
+    if (idx < 0) idx = 0;
+  } else {
+    for (idx = hunks.length - 1; idx >= 0; idx--) {
+      if (hunks[idx].line < cur) break;
+    }
+    if (idx < 0) idx = hunks.length - 1;
+  }
+  const target = hunks[idx];
+  rememberFile();
+  const pos = f.m.validatePosition({ lineNumber: target.line, column: 1 });
+  ed.setPosition(pos);
+  ed.revealPositionInCenter(pos);
+  ed.focus();
+  footer();
 }
 
 // Reuse the verified patch on a jump. Only re-read an opted-in file when
@@ -2398,6 +2490,7 @@ async function gitSource(f, picked = null) {
   const pos = model.validatePosition({ lineNumber: line, column: 1 });
   ed.setPosition(pos);
   ed.revealPositionInCenter(pos);
+  footer();
   if (expected === null) notify("该行已删除，已定位到工作区的相邻位置");
 }
 function preview(x, title, text, seq, g, repo, source = null, gitMark = null, unverified = false) {
@@ -4955,6 +5048,7 @@ async function action(a, v = "", trigger = null) {
     put("theme", ocean ? "ocean" : dark ? "contrast" : "fog");
     put("dark", dark);
     setupTheme();
+    refreshSourceGutters();
     for (let s of sessions) s.term.options.theme = ioTheme();
     if (serial?.term) serial.term.options.theme = ioTheme();
     head();
@@ -5347,6 +5441,8 @@ async function action(a, v = "", trigger = null) {
   if (a === "save") return save();
   if (a === "reload") return openFile(w.file.path, { force: true });
   if (a === "gitSource" && w.file?.source) return gitSource(w.file);
+  if (a === "prevGitChange") return stepGitChange(-1);
+  if (a === "nextGitChange") return stepGitChange(1);
   if (a === "clearShell" && shell) {
     shell.term?.clear();
     shell.term?.focus();
@@ -5611,6 +5707,14 @@ function dispatchKey(e) {
       e.preventDefault();
       e.stopPropagation();
       if (!e.repeat) stepBuildIssue(e.shiftKey ? -1 : 1).catch(notify);
+      return;
+    }
+    if (e.key === "F5" && e.altKey && !e.ctrlKey && !e.metaKey && e.keyCode !== 229 &&
+        w?.file?.gutterHunks?.length && !inputTarget.closest(
+          "#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) stepGitChange(e.shiftKey ? -1 : 1);
       return;
     }
     if (e.key === "Enter" && e.target.id === "line") {
