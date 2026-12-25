@@ -296,6 +296,15 @@ function installMock() {
         if (mock.gitBlame) return mock.gitBlame;
         return { commits: [["b".repeat(40), "Bob", "2026-12-20", "fix driver init"]], lines: [0, 0] };
       case "diff":
+        if (q.full) {
+          if (mock.gitFullDiff !== undefined) return mock.gitFullDiff;
+          return {
+            original: "int a = 1;\nint b = 2;\n",
+            modified: "int a = 1;\nint b = 99;\n",
+            originalLabel: q.stage ? "HEAD" : "HEAD",
+            modifiedLabel: q.stage ? "暂存区" : "工作区",
+          };
+        }
         if (mock.gitDiff !== undefined) return mock.gitDiff;
         return q.stage ? "staged delta" : "working delta";
       default:
@@ -9468,4 +9477,91 @@ test("Git source jump paints right overview ruler markers, updates on theme chan
   await get("unstageFiles").waitFor();
   assert.equal(await p.locator("#crumbGitNav").count(), 0);
   assert.deepEqual((await getOverview()).marks, []);
+});
+
+test("dark theme selection stays legible over Git diff lines and full-file diff toggles VS Code side-by-side view", async t => {
+  const {p, open, click, current} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {".": [{state: " M", name: "a.c"}]};
+    mock.longFile = "int keep1 = 1;\nint keep2 = 2;\nint changed = 42;\nint keep4 = 4;\n";
+    mock.gitDiff = [
+      "@@ -1,4 +1,4 @@",
+      " int keep1 = 1;",
+      " int keep2 = 2;",
+      "-int changed = 0;",
+      "+int changed = 42;",
+      " int keep4 = 4;",
+      ""
+    ].join("\n");
+    mock.gitFullDiff = {
+      original: "int keep1 = 1;\nint keep2 = 2;\nint changed = 0;\nint keep4 = 4;\n",
+      modified: "int keep1 = 1;\nint keep2 = 2;\nint changed = 42;\nint keep4 = 4;\n",
+      originalLabel: "HEAD",
+      modifiedLabel: "工作区",
+    };
+  });
+  // Ensure dark contrast mode (hc-black base) is active and open Git diff tab
+  if (!(await p.evaluate(() => document.body.classList.contains("dark")))) await click("theme");
+  await click("git");
+  await click("work");
+  // Select across normal, deleted and added diff lines and verify text is NOT forced to black & selection sits on top
+  await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    ed.setSelection(new monaco.Selection(2, 1, 5, 10));
+  });
+  await p.locator("#editor .selected-text").first().waitFor({ state: "attached" });
+  const selCheck = await p.evaluate(() => {
+    const selEl = document.querySelector("#editor .selected-text");
+    const inlineSelRule = [...document.styleSheets].flatMap(s => {
+      try { return [...s.cssRules]; } catch { return []; }
+    }).find(r => r.selectorText?.includes("inline-selected-text"));
+    return {
+      hasDark: document.body.classList.contains("dark"),
+      selZ: selEl ? Number(getComputedStyle(selEl).zIndex) : 0,
+      hasForcedSelectionFg: !!inlineSelRule,
+    };
+  });
+  assert.equal(selCheck.hasDark, true);
+  assert.ok(selCheck.selZ >= 2, `expected selected-text z-index >= 2, got ${selCheck.selZ}`);
+  assert.equal(selCheck.hasForcedSelectionFg, false);
+
+  // Toggle VS Code-style full-file side-by-side diff via button next to 转到源码
+  await p.locator('#crumb [data-action="toggleFullDiff"]').waitFor({ state: "visible" });
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  const diffState = await p.evaluate(() => {
+    const mod = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("42"));
+    const orig = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("= 0;"));
+    return {
+      hostHidden: document.querySelector("#diffEditorHost").hidden,
+      toggleOn: document.querySelector('#crumb [data-action="toggleFullDiff"]')?.classList.contains("on"),
+      navText: document.querySelector("#crumbGitNav")?.textContent?.trim() || "",
+      origVal: orig?.getValue() || "",
+      modVal: mod?.getValue() || "",
+      lang: mod?.getModel()?.getLanguageId() || "",
+      line: mod?.getPosition()?.lineNumber || 0,
+    };
+  });
+  assert.equal(diffState.hostHidden, false);
+  assert.equal(diffState.toggleOn, true);
+  assert.match(diffState.navText, /HEAD ↔ 工作区/);
+  assert.match(diffState.origVal, /int changed = 0;/);
+  assert.match(diffState.modVal, /int changed = 42;/);
+  assert.equal(diffState.lang, "cpp");
+  assert.equal(diffState.line, 3);
+
+  // Clicking 转到源码 from full-file diff opens editable source at the exact modified line with overview markers
+  await click("gitSource");
+  assert.equal(await current(), "a.c");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 3);
+  assert.equal(await p.evaluate(() => document.querySelector("#diffEditorHost").hidden), true);
+
+  // Returning to the diff tab restores full-file diff, and toggling off returns to unified patch mode
+  await p.keyboard.press("Alt+ArrowLeft");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  await click("toggleFullDiff");
+  assert.equal(await p.evaluate(() => document.querySelector("#diffEditorHost").hidden), true);
+  assert.equal(await p.evaluate(() => document.querySelector('#crumb [data-action="toggleFullDiff"]')?.classList.contains("on")), false);
 });

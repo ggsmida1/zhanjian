@@ -377,6 +377,15 @@ function setupTheme() {
       "editorOverviewRuler.border": css.getPropertyValue("--line").trim(),
       "editor.selectionBackground": css.getPropertyValue("--selection").trim(),
       "editor.inactiveSelectionBackground": css.getPropertyValue("--selection").trim(),
+      "editor.selectionForeground": "#00000000",
+      "editor.selectionHighlightBackground": css.getPropertyValue("--selection-highlight").trim(),
+      "diffEditor.insertedLineBackground": css.getPropertyValue("--git-diff-add-line").trim(),
+      "diffEditor.removedLineBackground": css.getPropertyValue("--git-diff-del-line").trim(),
+      "diffEditor.insertedTextBackground": css.getPropertyValue("--git-diff-add-bg").trim(),
+      "diffEditor.removedTextBackground": css.getPropertyValue("--git-diff-del-bg").trim(),
+      "diffEditor.insertedTextBorder": "#00000000",
+      "diffEditor.removedTextBorder": "#00000000",
+      "diffEditor.diagonalFill": css.getPropertyValue("--line").trim(),
     },
   });
   monaco.editor.setTheme("desk");
@@ -392,9 +401,103 @@ function loadEditorFont(doc) {
 loadEditorFont(document);
 const editorHost = document.createElement("div");
 editorHost.style.cssText = "position:absolute;inset:0";
-$("editor").append(editorHost);
+const diffHost = document.createElement("div");
+diffHost.id = "diffEditorHost";
+diffHost.style.cssText = "position:absolute;inset:0";
+diffHost.hidden = true;
+$("editor").append(editorHost, diffHost);
 let editorFontSize = Math.min(24, Math.max(11, Number(read("editorFontSize", 16)) || 16));
 let editorWordWrap = read("editorWordWrap", false) === true;
+let gitFullDiff = read("gitFullDiff", false) === true;
+let diffEd = null;
+function getDiffEditor() {
+  if (diffEd) return diffEd;
+  diffEd = monaco.editor.createDiffEditor(diffHost, {
+    theme: "desk",
+    automaticLayout: true,
+    readOnly: true,
+    originalEditable: false,
+    renderSideBySide: true,
+    useInlineViewWhenSpaceIsLimited: true,
+    renderSideBySideInlineBreakpoint: 640,
+    hideUnchangedRegions: { enabled: false },
+    enableSplitViewResizing: true,
+    renderOverviewRuler: true,
+    diffAlgorithm: "advanced",
+    ignoreTrimWhitespace: false,
+    fontSize: editorFontSize,
+    lineHeight: Math.round(editorFontSize * 1.625),
+    fontFamily: monoFont,
+    padding: { top: 10 },
+    minimap: { enabled: false },
+    scrollBeyondLastLine: false,
+    renderLineHighlight: "all",
+    lineNumbersMinChars: 4,
+    wordWrap: editorWordWrap ? "on" : "off",
+    fixedOverflowWidgets: true,
+    links: false,
+    unicodeHighlight: { ambiguousCharacters: false },
+    scrollbar: { verticalScrollbarSize: 12, horizontalScrollbarSize: 10 },
+  });
+  diffEd.getModifiedEditor().onDidChangeCursorPosition(() => {
+    if (w?.file?.fullDiffActive) footer();
+  });
+  diffEd.getOriginalEditor().onDidChangeCursorPosition(() => {
+    if (w?.file?.fullDiffActive) footer();
+  });
+  return diffEd;
+}
+function activeEditor() {
+  return w?.file?.fullDiffActive && diffEd ? diffEd.getModifiedEditor() : ed;
+}
+function disposeFullDiff(f) {
+  if (!f?.fullDiff) return;
+  const cur = diffEd?.getModel();
+  if (cur && (cur.original === f.fullDiff.original || cur.modified === f.fullDiff.modified)) {
+    diffEd.setModel(null);
+  }
+  f.fullDiff.original?.dispose();
+  f.fullDiff.modified?.dispose();
+  f.fullDiff = null;
+  f.fullDiffActive = false;
+}
+function langForPath(path) {
+  const filename = base(path).toLowerCase();
+  const extension = filename.includes(".") ? filename.split(".").pop() : "";
+  return (
+    {
+      c: "cpp",
+      cc: "cpp",
+      h: "cpp",
+      cpp: "cpp",
+      hpp: "cpp",
+      cxx: "cpp",
+      hxx: "cpp",
+      dts: "device-tree",
+      dtsi: "device-tree",
+      java: "java",
+      kt: "kotlin",
+      kts: "kotlin",
+      md: "markdown",
+      markdown: "markdown",
+      mdx: "markdown",
+      xml: "xml",
+      yaml: "yaml",
+      yml: "yaml",
+      ini: "ini",
+      properties: "ini",
+      js: "javascript",
+      mjs: "javascript",
+      cjs: "javascript",
+      py: "python",
+      sh: "shell",
+      bash: "shell",
+      zsh: "shell",
+      ts: "typescript",
+      mk: "makefile",
+    }[extension] || (/(?:^|\/)(?:makefile|gnumakefile|kbuild)$/.test(filename) ? "makefile" : "plaintext")
+  );
+}
 const ed = monaco.editor.create(editorHost, {
   model: null,
   theme: "desk",
@@ -539,7 +642,7 @@ function watchRead(seq, x, path, position = null, gitKey = null) {
 }
 let lastFooterKey = "";
 function footer() {
-  const p = ed.getPosition();
+  const p = activeEditor().getPosition();
   const cursorText = p ? "　行 " + p.lineNumber + "，列 " + p.column + "　 UTF-8　" : "";
   const key =
     (w ? identity(w) + ":" + (w.git?.status || "Git") : "") +
@@ -777,7 +880,7 @@ function showFile(f, line = 0, column = 1, result = null) {
   nextTabRequest();
   if (resultToast && toastTimer === resultToast) $("toast").textContent = "";
   resultToast = null;
-  if (w.file && ed.getModel() === w.file.m) {
+  if (w.file && !w.file.fullDiffActive && ed.getModel() === w.file.m) {
     w.file.view = ed.saveViewState();
     w.file.cursor = ed.getPosition();
   }
@@ -790,7 +893,18 @@ function showFile(f, line = 0, column = 1, result = null) {
   hide("editor", !f?.m);
   hide("fileProblem", !f?.problem);
   html("fileProblem", f?.problem ? fileProblem(f) : "");
-  ed.setModel(f?.m || null);
+  const showFull = !!(f?.fullDiffActive && f.fullDiff);
+  editorHost.hidden = showFull;
+  diffHost.hidden = !showFull;
+  if (showFull) {
+    ed.setModel(null);
+    const de = getDiffEditor();
+    de.setModel({ original: f.fullDiff.original, modified: f.fullDiff.modified });
+    de.layout();
+  } else {
+    if (diffEd?.getModel()) diffEd.setModel(null);
+    ed.setModel(f?.m || null);
+  }
   if (f?.gutter) syncSourceGutter(w, f);
   renderCrumb(f);
   renderBlame(f);
@@ -799,6 +913,10 @@ function showFile(f, line = 0, column = 1, result = null) {
     return;
   }
   if (f.problem) {
+    footer();
+    return;
+  }
+  if (showFull) {
     footer();
     return;
   }
@@ -863,9 +981,29 @@ function renderCrumb(f) {
           ) +
           "</span>" +
           fill +
+          (f.diffOpts
+            ? (f.fullDiffActive
+                ? '<span id="crumbGitNav" class="crumbGitNav">' +
+                  btn("prevGitDiff", "", "ChevronUp", "", "上一处差异 (Shift+Alt+F5)") +
+                  '<span class="crumbGitCount" title="当前对比范围">' +
+                  esc((f.fullDiff?.originalLabel || "旧版") + " ↔ " + (f.fullDiff?.modifiedLabel || "新版")) +
+                  "</span>" +
+                  btn("nextGitDiff", "", "ChevronDown", "", "下一处差异 (Alt+F5)") +
+                  "</span>"
+                : "") +
+              btn(
+                "toggleFullDiff",
+                "对比全文",
+                "FileDiff",
+                f.fullDiffActive ? "on" : "",
+                f.fullDiffActive
+                  ? "当前为完整文件对比视图，点击切回差异片段"
+                  : "切换为 VS Code 风格的完整文件对比视图",
+              )
+            : "") +
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
             f.source.files ? "打开光标所在文件的工作区源码，或按文件名选择" : "在工作区打开 · " + f.source.path) : "") +
-          (f.gutterHunks?.length
+          (!f.diffOpts && f.gutterHunks?.length
             ? '<span id="crumbGitNav" class="crumbGitNav">' +
               btn("prevGitChange", "", "ChevronUp", "", "上一处修改 (Shift+Alt+F5)") +
               '<span id="crumbGitCount" class="crumbGitCount" title="当前文件工作区修改块">' +
@@ -876,7 +1014,9 @@ function renderCrumb(f) {
             : "") +
           (f.m && !f.problem
             ? '<button type="button" id="crumbPos" class="crumbPos" data-action="gotoLine" title="跳转到行号 (Ctrl+G)">' +
-              (ed.getPosition() ? "行 " + ed.getPosition().lineNumber + ", 列 " + ed.getPosition().column : "") +
+              (activeEditor().getPosition()
+                ? "行 " + activeEditor().getPosition().lineNumber + ", 列 " + activeEditor().getPosition().column
+                : "") +
               "</button>"
             : "") +
           (f.path && !f.repo && !f.problem && !f.externalLink
@@ -942,7 +1082,10 @@ function reclaimIdleMemory() {
     if (x.git) gitPanel.stop(x, x.git);
     cancelExpansions(x);
     x.git = null;
-    for (const f of x.tabs) f.m?.dispose();
+    for (const f of x.tabs) {
+      disposeFullDiff(f);
+      f.m?.dispose();
+    }
     x.tabs.length = 0;
     x.dirs?.clear();
     x.ages?.clear();
@@ -1022,7 +1165,10 @@ function releaseIdleProjects() {
     if (x.git) gitPanel.stop(x, x.git);
     cancelExpansions(x);
     x.git = null;
-    for (const f of x.tabs) f.m?.dispose();
+    for (const f of x.tabs) {
+      disposeFullDiff(f);
+      f.m?.dispose();
+    }
     workspaces.delete(key);
   }
 }
@@ -1737,39 +1883,7 @@ async function openFile(path, {
       cr = txt.includes("\r\n"),
       mixed = cr && txt.replaceAll("\r\n", "").includes("\n");
     const extension = path.split(".").pop().toLowerCase();
-    const filename = base(path).toLowerCase();
-    const lang =
-      {
-        c: "cpp",
-        cc: "cpp",
-        h: "cpp",
-        cpp: "cpp",
-        hpp: "cpp",
-        cxx: "cpp",
-        hxx: "cpp",
-        dts: "device-tree",
-        dtsi: "device-tree",
-        java: "java",
-        kt: "kotlin",
-        kts: "kotlin",
-        md: "markdown",
-        markdown: "markdown",
-        mdx: "markdown",
-        xml: "xml",
-        yaml: "yaml",
-        yml: "yaml",
-        ini: "ini",
-        properties: "ini",
-        js: "javascript",
-        mjs: "javascript",
-        cjs: "javascript",
-        py: "python",
-        sh: "shell",
-        bash: "shell",
-        zsh: "shell",
-        ts: "typescript",
-        mk: "makefile",
-      }[extension] || (/(?:^|\/)(?:makefile|gnumakefile|kbuild)$/.test(filename) ? "makefile" : "plaintext");
+    const lang = langForPath(path);
     const m = data.problem ? undefined : monaco.editor.createModel(txt, data.truncated ? "plaintext" : lang);
     f = {
       path,
@@ -1905,6 +2019,7 @@ function adjustFontSize(delta) {
   editorFontSize = next;
   put("editorFontSize", editorFontSize);
   ed.updateOptions({ fontSize: editorFontSize, lineHeight: Math.round(editorFontSize * 1.625) });
+  diffEd?.updateOptions({ fontSize: editorFontSize, lineHeight: Math.round(editorFontSize * 1.625) });
   const termSize = Math.max(11, editorFontSize - 1);
   for (const s of sessions) {
     if (s.removed || !s.term) continue;
@@ -1925,13 +2040,16 @@ function toggleWordWrap() {
       wordWrap: editorWordWrap || w.file.wrapSearch || w.file.m.getLanguageId() === "markdown" ? "on" : "off",
     });
   }
+  diffEd?.updateOptions({ wordWrap: editorWordWrap ? "on" : "off" });
   notify(editorWordWrap ? "已开启自动换行 (Alt+Z)" : "已关闭自动换行 (Alt+Z)");
 }
 function gotoLineDialog() {
   const f = w?.file;
-  if (!f?.m || f.problem) return;
-  const maxLine = f.m.getLineCount();
-  const cur = ed.getPosition()?.lineNumber || 1;
+  const targetEd = activeEditor();
+  const targetModel = f?.fullDiffActive ? f.fullDiff?.modified : f?.m;
+  if (!targetModel || f.problem) return;
+  const maxLine = targetModel.getLineCount();
+  const cur = targetEd.getPosition()?.lineNumber || 1;
   form(
     "跳转到行",
     "<p>" + esc(f.path || f.title) + " · 共 " + maxLine + " 行（支持 <code>行号</code> 或 <code>行号:列号</code>）</p>" +
@@ -1946,11 +2064,11 @@ function gotoLineDialog() {
       const lineNumber = Math.min(maxLine, Math.max(1, Number(m[1])));
       const column = Math.max(1, Number(m[2] || 1));
       rememberFile();
-      const pos = f.m.validatePosition({ lineNumber, column });
-      ed.setPosition(pos);
-      ed.revealPositionInCenter(pos);
+      const pos = targetModel.validatePosition({ lineNumber, column });
+      targetEd.setPosition(pos);
+      targetEd.revealPositionInCenter(pos);
       footer();
-      dialog.addEventListener("close", () => queueMicrotask(() => ed.focus()), { once: true });
+      dialog.addEventListener("close", () => queueMicrotask(() => targetEd.focus()), { once: true });
     },
   );
   const inp = dialog.querySelector('input[name="pos"]');
@@ -2003,6 +2121,7 @@ function closeTab(i, discard = false) {
     if (next?.lazy) showFile(null);
     showFile(next);
   } else ed.focus();
+  disposeFullDiff(f);
   f.m?.dispose();
   tabs();
   head();
@@ -2447,7 +2566,8 @@ function uniqueSourceLine(model, expected) {
 }
 
 async function gitSource(f, picked = null) {
-  const cursor = ed.getPosition().lineNumber;
+  const inFullDiff = !!(f.fullDiffActive && diffEd);
+  const cursor = inFullDiff ? (diffEd.getModifiedEditor().getPosition()?.lineNumber || 1) : ed.getPosition().lineNumber;
   const { files, blocks, staged } = f.source;
   let block = picked;
   if (files && !block) {
@@ -2457,7 +2577,9 @@ async function gitSource(f, picked = null) {
     block ??= files[0];
   }
   const path = block?.path || f.source.path;
-  const target = patchTarget(f.m, cursor, block);
+  const target = inFullDiff
+    ? { line: cursor, expected: f.fullDiff?.modified ? f.fullDiff.modified.getLineContent(Math.min(cursor, f.fullDiff.modified.getLineCount())) : null }
+    : patchTarget(f.m, cursor, block);
   const existing = w.tabs.find(tab => tab.path === path);
   try {
     const opened = await openFile(path, { track: true });
@@ -2493,7 +2615,69 @@ async function gitSource(f, picked = null) {
   footer();
   if (expected === null) notify("该行已删除，已定位到工作区的相邻位置");
 }
-function preview(x, title, text, seq, g, repo, source = null, gitMark = null, unverified = false) {
+function stepGitDiff(step) {
+  if (!w?.file?.fullDiffActive || !diffEd) return;
+  diffEd.goToDiff(step < 0 ? "previous" : "next");
+  diffEd.getModifiedEditor().focus();
+  footer();
+}
+async function loadFullDiff(x, f, targetLine = 0) {
+  if (!x || !f?.diffOpts) return;
+  const opts = f.diffOpts;
+  if (!f.fullDiff) {
+    const seq = ++f.fullDiffSeq || (f.fullDiffSeq = 1);
+    const data = await api(x, "diff", opts.repo, {
+      stage: opts.stage,
+      name: opts.name,
+      old: opts.old,
+      state: opts.state,
+      full: true,
+    });
+    if (x !== w || !x.tabs.includes(f) || f.fullDiffSeq !== seq) return;
+    const lang = langForPath(opts.path);
+    f.fullDiff = {
+      original: monaco.editor.createModel(String(data?.original ?? ""), lang),
+      modified: monaco.editor.createModel(String(data?.modified ?? ""), lang),
+      originalLabel: data?.originalLabel || (opts.stage ? "HEAD" : "暂存区"),
+      modifiedLabel: data?.modifiedLabel || (opts.stage ? "暂存区" : "工作区"),
+    };
+  }
+  f.fullDiffActive = true;
+  if (w === x && w.file === f) {
+    showFile(f);
+    const mod = diffEd.getModifiedEditor();
+    const firstHunkLine = targetLine || patchTarget(f.m, 1)?.line || 1;
+    const pos = f.fullDiff.modified.validatePosition({ lineNumber: firstHunkLine, column: 1 });
+    mod.setPosition(pos);
+    mod.revealPositionInCenter(pos);
+    mod.focus();
+    footer();
+  }
+}
+async function toggleFullDiff() {
+  const f = w?.file;
+  if (!f?.diffOpts) return;
+  if (f.fullDiffActive) {
+    gitFullDiff = false;
+    put("gitFullDiff", false);
+    f.fullDiffActive = false;
+    showFile(f);
+    ed.focus();
+    return;
+  }
+  gitFullDiff = true;
+  put("gitFullDiff", true);
+  const targetLine = patchTarget(f.m, ed.getPosition()?.lineNumber || 1)?.line || 0;
+  try {
+    await loadFullDiff(w, f, targetLine);
+  } catch (err) {
+    gitFullDiff = false;
+    put("gitFullDiff", false);
+    f.fullDiffActive = false;
+    notify("无法打开全文对比：" + (err?.message || err));
+  }
+}
+function preview(x, title, text, seq, g, repo, source = null, gitMark = null, unverified = false, diffOpts = null) {
   if (x !== w || seq !== tabSeq || x.git !== g) return;
   if (w.file?.path) rememberFile();
   // Only the disposable read-only Git tab can share its model. setValue
@@ -2507,6 +2691,7 @@ function preview(x, title, text, seq, g, repo, source = null, gitMark = null, un
     repo,
     source,
     gitMark,
+    diffOpts,
     unverified,
     ro: true,
     preview: true,
@@ -2515,6 +2700,7 @@ function preview(x, title, text, seq, g, repo, source = null, gitMark = null, un
   // Git snapshots cannot be recreated by reading a source file.
   if (index >= 0) {
     const [previous] = x.tabs.splice(index, 1, f);
+    disposeFullDiff(previous);
     forgetFile(previous);
     head();
   } else x.tabs.push(f);
@@ -2523,6 +2709,11 @@ function preview(x, title, text, seq, g, repo, source = null, gitMark = null, un
   if (model) {
     ed.setPosition({ lineNumber: 1, column: 1 });
     ed.setScrollPosition({ scrollLeft: 0, scrollTop: 0 });
+  }
+  if (diffOpts && gitFullDiff && !unverified) {
+    loadFullDiff(x, f).catch(err => {
+      if (w === x && w.file === f) notify("全文对比加载失败，已保留差异片段：" + (err?.message || err));
+    });
   }
   return f;
 }
@@ -5441,6 +5632,9 @@ async function action(a, v = "", trigger = null) {
   if (a === "save") return save();
   if (a === "reload") return openFile(w.file.path, { force: true });
   if (a === "gitSource" && w.file?.source) return gitSource(w.file);
+  if (a === "toggleFullDiff") return toggleFullDiff();
+  if (a === "prevGitDiff") return stepGitDiff(-1);
+  if (a === "nextGitDiff") return stepGitDiff(1);
   if (a === "prevGitChange") return stepGitChange(-1);
   if (a === "nextGitChange") return stepGitChange(1);
   if (a === "clearShell" && shell) {
@@ -5615,10 +5809,11 @@ async function action(a, v = "", trigger = null) {
     const options = { stage, name: file.name, old: file.old, state: file.state };
     const title = (stage ? "已暂存 · " : "未暂存 · ") + path;
     const mark = {layer: stage ? "stage" : "work", name: file.name};
+    const diffOpts = { repo: r.path, stage, name: file.name, old: file.old, state: file.state, path };
     const { cached, fresh } = g.reads.diff(r.path, options, () => api(x, "diff", r.path, options));
     let snapshot;
     if (cached !== undefined) {
-      snapshot = preview(x, title, cached, seq, g, r.path, null, mark, true);
+      snapshot = preview(x, title, cached, seq, g, r.path, null, mark, true, diffOpts);
       // Showing a preview consumes the previous navigation token.
       seq = tabSeq;
       $("gitSnapshot")?.replaceChildren("缓存快照 · 核对中");
@@ -5634,8 +5829,14 @@ async function action(a, v = "", trigger = null) {
     if (snapshot && diff === cached && x.file === snapshot) {
       snapshot.unverified = false;
       snapshot.source = source;
+      snapshot.diffOpts = diffOpts;
       renderCrumb(snapshot);
-    } else preview(x, title, diff, seq, g, r.path, source, mark);
+      if (gitFullDiff && !snapshot.fullDiffActive) {
+        loadFullDiff(x, snapshot).catch(err => {
+          if (w === x && w.file === snapshot) notify("全文对比加载失败，已保留差异片段：" + (err?.message || err));
+        });
+      }
+    } else preview(x, title, diff, seq, g, r.path, source, mark, false, diffOpts);
   } catch (e) {
     if (stale()) return;
     if (historyTarget) {
@@ -5710,11 +5911,14 @@ function dispatchKey(e) {
       return;
     }
     if (e.key === "F5" && e.altKey && !e.ctrlKey && !e.metaKey && e.keyCode !== 229 &&
-        w?.file?.gutterHunks?.length && !inputTarget.closest(
+        (w?.file?.gutterHunks?.length || w?.file?.fullDiffActive) && !inputTarget.closest(
           "#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
       e.preventDefault();
       e.stopPropagation();
-      if (!e.repeat) stepGitChange(e.shiftKey ? -1 : 1);
+      if (!e.repeat) {
+        if (w.file.fullDiffActive) stepGitDiff(e.shiftKey ? -1 : 1);
+        else stepGitChange(e.shiftKey ? -1 : 1);
+      }
       return;
     }
     if (e.key === "Enter" && e.target.id === "line") {

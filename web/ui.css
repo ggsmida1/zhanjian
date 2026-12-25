@@ -50,7 +50,8 @@
   --line: #d7e0eb;
   --accent: #526eab;
   --pick: #e7ecf8;
-  --selection: #d7e1f2;
+  --selection: #b9d7f5;
+  --selection-highlight: #0a79bf29;
   --editor-line-highlight: #f0f4f9;
   --bad: #ad4650;
   --warn: #faeceb;
@@ -70,17 +71,21 @@
   --patch-hunk-bg: #edf1f7;
   --patch-stat: #78879b;
   --git-add-bg: #e6f3e9;
-  --git-add-line: #edf7ef;
+  --git-add-line: #2da44e26;
   --git-add-fg: #2d754a;
   --git-add-edge: #4b9e68;
+  --git-diff-add-line: #2da44e24;
+  --git-diff-add-bg: #2da44e47;
   --git-mod-bg: #fff1d9;
   --git-mod-line: #fff8eb;
   --git-mod-fg: #916016;
   --git-mod-edge: #c58b2d;
   --git-del-bg: #fae9e9;
-  --git-del-line: #fdf1f0;
+  --git-del-line: #cf222e24;
   --git-del-fg: #a64049;
   --git-del-edge: #cc6269;
+  --git-diff-del-line: #cf222e21;
+  --git-diff-del-bg: #cf222e42;
   --git-rename-bg: #e9edfa;
   --git-rename-fg: #5268a6;
   --git-rename-edge: #778bd0;
@@ -103,7 +108,8 @@ body.dark {
   --line: #34444c;
   --accent: #55d6f5;
   --pick: #083e51;
-  --selection: #155673;
+  --selection: #1f6f96;
+  --selection-highlight: #55d6f533;
   --editor-line-highlight: #101a20;
   --bad: #ff9a91;
   --warn: #390e16;
@@ -120,20 +126,24 @@ body.dark {
   --code-comment: #86c982;
   --patch-meta: #a0afba;
   --patch-hunk: #c8e5ff;
-  --patch-hunk-bg: #152634;
+  --patch-hunk-bg: #388bfd2e;
   --patch-stat: #c2d0da;
   --git-add-bg: #173224;
-  --git-add-line: #082c1b;
+  --git-add-line: #2ea04338;
   --git-add-fg: #98f5b3;
   --git-add-edge: #52d889;
+  --git-diff-add-line: #2ea0432e;
+  --git-diff-add-bg: #2ea0435c;
   --git-mod-bg: #3a2b16;
   --git-mod-line: #2c2419;
   --git-mod-fg: #e5bb71;
   --git-mod-edge: #c7973f;
   --git-del-bg: #3b2023;
-  --git-del-line: #390f19;
+  --git-del-line: #f8514938;
   --git-del-fg: #ffadb4;
   --git-del-edge: #ff6d7a;
+  --git-diff-del-line: #f851492e;
+  --git-diff-del-bg: #f851495c;
   --git-rename-bg: #242a42;
   --git-rename-fg: #9db6ff;
   --git-rename-edge: #6f8fe0;
@@ -1326,6 +1336,7 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.monaco-editor .view-overlays .selected-text { z-index: 2; }
 .monaco-editor .gitDiffHunkLine { background: var(--patch-hunk-bg); }
 .monaco-editor .gitDiffAddedLine { background: var(--git-add-line); }
 .monaco-editor .gitDiffDeletedLine { background: var(--git-del-line); }
@@ -1415,6 +1426,17 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   color: var(--git-add-fg);
   padding: 0 2px;
   white-space: nowrap;
+}
+#crumb [data-action="toggleFullDiff"] {
+  gap: 4px;
+  padding: 0 7px;
+  min-height: 22px;
+  font-size: 12px;
+}
+#crumb [data-action="toggleFullDiff"].on {
+  color: var(--accent);
+  background: var(--pick);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 #crumb .crumbPos {
   min-height: 22px;
