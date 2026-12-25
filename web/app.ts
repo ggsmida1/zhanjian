@@ -2681,8 +2681,14 @@ function panel(pageFocus = null, change = null) {
       put("workspaceSides", sides);
     }
   }
-  $("sidebar").hidden = !w || !side;
-  if (!w || !side) {
+  const sidebarEl = $("sidebar");
+  const showSidebar = !!w && !!side && (dock.visible("git") || dock.visible("source"));
+  const wasHidden = sidebarEl.hidden;
+  sidebarEl.hidden = !showSidebar;
+  if (wasHidden !== sidebarEl.hidden && sidebarEl.parentElement === $("workspaceShell")) {
+    dock.draw();
+  }
+  if (!showSidebar) {
     if (w) updateGitBadge(w);
     return;
   }
@@ -3642,17 +3648,25 @@ const ioTheme = () => ({
 });
 function displayTool(focusTerminal = false) {
   const dedicated = dock.visible("git");
-  const parent = dedicated ? $("gitPane") : $("sourcePane");
-  if ($("sidebar").parentElement !== parent) {
+  const floatingSource = !dedicated && dock.floating("source");
+  const parent = dedicated ? $("gitPane") : floatingSource ? $("sourcePane") : $("workspaceShell");
+  const sidebarEl = $("sidebar");
+  if (sidebarEl.parentElement !== parent) {
     // Reparenting clears scroll offsets before the new panel is rendered.
     savePanelScroll();
     displayedPanel = null;
-    parent.append($("sidebar"));
+    parent.append(sidebarEl);
     side = dedicated ? "git" : w?.side ?? "tree";
   }
   if (dedicated) side = "git";
+  const showSidebar = !!w && !!side && (dedicated || dock.visible("source"));
+  const wasHidden = sidebarEl.hidden;
+  sidebarEl.hidden = !showSidebar;
+  if (wasHidden !== sidebarEl.hidden && parent === $("workspaceShell")) {
+    dock.draw();
+  }
   // Changing a neighbour must leave Git composition, selection and scroll alone.
-  if (!w || !side || !displayedPanel || displayedPanel !== w.positions?.[side]) panel();
+  if (!showSidebar || !displayedPanel || displayedPanel !== w.positions?.[side]) panel();
   for (const kind of ["build","serial"])
     logs[kind].bind(kind === "serial" ? serial : active, dock.visible(kind), kind === "serial" ? [] : projectTasks());
   if (dock.visible("build")) buildPanel.bind(w);
@@ -5666,8 +5680,9 @@ sideGrip.onpointerdown = e => {
 };
 sideGrip.onpointermove = e => {
   if (!sideGrip.hasPointerCapture(e.pointerId)) return;
-  const rect = $("sourcePane").getBoundingClientRect();
-  const width = Math.min(rect.width*.52, Math.max(215,left ? e.clientX-rect.left : rect.right-e.clientX));
+  const host = $("sidebar").parentElement || $("workspaceShell");
+  const rect = host.getBoundingClientRect();
+  const width = Math.min(rect.width * 0.45, Math.max(215, left ? e.clientX - rect.left : rect.right - e.clientX));
   pendingSideWidth = width;
   document.body.style.setProperty("--side",width+"px");
   sideGrip.ownerDocument.body.style.setProperty("--side",width+"px");
@@ -5851,7 +5866,10 @@ function layoutDialog() {
 dock = createDock({
   icons: ICONS, button:btn, notify, attachWindow,
   beforeHide(pane) {
-    if ($("sidebar").parentElement === pane) savePanelScroll();
+    const sb = $("sidebar");
+    if (sb.parentElement === pane || (pane.dataset.pane === "source" && sb.parentElement === $("workspaceShell"))) {
+      savePanelScroll();
+    }
   },
   canChange: () => !switchingBranch && !dialog.open,
   changed() {
