@@ -9530,19 +9530,22 @@ test("dark theme selection stays legible over Git diff lines and full-file diff 
   assert.ok(selCheck.selZ >= 1, `expected selected-text z-index >= 1, got ${selCheck.selZ}`);
   assert.equal(selCheck.hasForcedSelectionFg, false);
 
-  // Toggle VS Code-style full-file side-by-side diff via button next to 转到源码
+  // Toggle single-column inline full-file diff via button next to 转到源码
   await p.locator('#crumb [data-action="toggleFullDiff"]').waitFor({ state: "visible" });
   await click("toggleFullDiff");
   await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
   const diffState = await p.evaluate(() => {
     const mod = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("42"));
     const orig = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("= 0;"));
+    const origBox = orig?.getDomNode()?.getBoundingClientRect();
     return {
       hostHidden: document.querySelector("#diffEditorHost").hidden,
       toggleOn: document.querySelector('#crumb [data-action="toggleFullDiff"]')?.classList.contains("on"),
       navText: document.querySelector("#crumbGitNav")?.textContent?.trim() || "",
       origVal: orig?.getValue() || "",
       modVal: mod?.getValue() || "",
+      origWidth: origBox ? origBox.width : 0,
+      modWidth: mod?.getDomNode()?.getBoundingClientRect()?.width || 0,
       lang: mod?.getModel()?.getLanguageId() || "",
       line: mod?.getPosition()?.lineNumber || 0,
     };
@@ -9552,6 +9555,8 @@ test("dark theme selection stays legible over Git diff lines and full-file diff 
   assert.match(diffState.navText, /HEAD ↔ 工作区/);
   assert.match(diffState.origVal, /int changed = 0;/);
   assert.match(diffState.modVal, /int changed = 42;/);
+  assert.ok(diffState.origWidth < 80 && diffState.modWidth > diffState.origWidth * 4,
+    `expected inline single-column diff, got orig=${diffState.origWidth} mod=${diffState.modWidth}`);
   assert.equal(diffState.lang, "cpp");
   assert.equal(diffState.line, 3);
 
@@ -9596,8 +9601,23 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   assert.ok(sideBox.x + sideBox.width <= gitSideBox.x + 8, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
   assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
 
-  // 3. Drag Git onto the center of the file sidebar -> merges into tabbed [文件 | Git] inside #sidebar
-  await dragPane(p, p.locator('#gitSideHead [data-drag="git"]'), p.locator("#sidebar"), 0.5, 0.5);
+  // 3. Drag Git onto the center of the file sidebar -> shows compact tab-slot drop hint without text and merges into [文件 | Git]
+  const gitHeadBox = await p.locator('#gitSideHead [data-drag="git"]').boundingBox();
+  const sbBox = await p.locator("#sidebar").boundingBox();
+  const panelBox = await p.locator("#panel").boundingBox();
+  await p.mouse.move(gitHeadBox.x + gitHeadBox.width / 2, gitHeadBox.y + gitHeadBox.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(sbBox.x + sbBox.width / 2, sbBox.y + sbBox.height / 2, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const hintInfo = await p.evaluate(() => {
+    const h = document.querySelector("#dropHint");
+    const r = h.getBoundingClientRect();
+    return { text: h.textContent, width: r.width, height: r.height, top: r.top, bottom: r.bottom };
+  });
+  assert.equal(hintInfo.text, "");
+  assert.ok(hintInfo.height <= panelBox.height + 2 && hintInfo.top >= panelBox.y - 2 && hintInfo.width <= 90,
+    `expected compact header tab-slot hint, got ${JSON.stringify(hintInfo)} vs panel ${JSON.stringify(panelBox)}`);
+  await p.mouse.up();
   await p.locator('#panel .sidebarTab[data-value="git"]').waitFor({ state: "visible" });
   assert.equal(await p.locator("#gitSideHost").isVisible(), false);
   assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
