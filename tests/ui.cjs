@@ -9593,8 +9593,13 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   wsBox = await p.locator("#workspace").boundingBox();
   assert.ok(wsBox.x + wsBox.width <= sideBox.x + 8, `expected sidebar right of workspace: side=${JSON.stringify(sideBox)} ws=${JSON.stringify(wsBox)}`);
 
-  // 2. Drag Git onto the right edge of the file sidebar -> [source | files | Git]
-  await dragPane(p, scene(p, "git"), p.locator("#sidebar"), 0.9, 0.5);
+  // 2. Drag Git from dockStrip all the way to the rightmost pixel of the window beside file sidebar -> [source | files | Git]
+  const gitStripBox = await p.locator('#dockChrome .dockStrip[data-drag="git"]').boundingBox();
+  sideBox = await p.locator("#sidebar").boundingBox();
+  await p.mouse.move(gitStripBox.x + gitStripBox.width / 2, gitStripBox.y + gitStripBox.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(1299, sideBox.y + sideBox.height / 2, { steps: 8 });
+  await p.mouse.up();
   await p.locator("#gitSideHost").waitFor({ state: "visible" });
   sideBox = await p.locator("#sidebar").boundingBox();
   const gitSideBox = await p.locator("#gitSideHost").boundingBox();

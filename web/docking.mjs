@@ -257,9 +257,11 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
   }
   function splitRatio(id, target, where) {
     if (id === "git" && (where === "left" || where === "right")) {
-      const targetW = regions.get(target)?.width || area.clientWidth || 1000;
+      const targetW = regions.size <= 2 && regions.has(id)
+        ? area.clientWidth
+        : regions.get(target)?.width || area.clientWidth || 1000;
       const gitW = parseFloat(getComputedStyle(document.body).getPropertyValue("--git-side")) || 300;
-      const frac = Math.min(0.36, Math.max(0.22, gitW / Math.max(1, targetW)));
+      const frac = Math.min(0.34, Math.max(0.16, gitW / Math.max(1, targetW)));
       return where === "left" ? frac : 1 - frac;
     }
     return 0.5;
@@ -377,7 +379,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       shellRect = shell.getBoundingClientRect();
     let x = e.clientX - rect.left,
       y = e.clientY - rect.top;
-    if (e.clientX < 0 || e.clientY < 0 || e.clientX >= innerWidth || e.clientY >= innerHeight)
+    if (e.clientX < -4 || e.clientY < -4 || e.clientX > innerWidth + 4 || e.clientY > innerHeight + 4)
       return dragId === "files" ? null : { out: true };
     const custom = shellZone?.(e, dragId);
     if (custom) return custom.cancel ? null : custom;
