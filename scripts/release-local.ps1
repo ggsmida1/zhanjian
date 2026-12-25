@@ -181,6 +181,12 @@ try {
             throw "SHA-256 校验失败: dist=$distHash vs release=$releaseHash"
         }
 
+        # 通知 Windows Shell 刷新快捷方式与任务栏图标缓存
+        try {
+            Add-Type -Namespace WbShell -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);' -ErrorAction SilentlyContinue
+            [WbShell.Native]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+        } catch {}
+
         Write-Host "根目录快捷方式: $($r1.LinkPath) -> $($r1.TargetPath)" -ForegroundColor Green
         Write-Host "任务栏快捷方式: $($r2.LinkPath) -> $($r2.TargetPath)" -ForegroundColor Green
         Write-Host "目标程序 SHA-256: $distHash" -ForegroundColor Green

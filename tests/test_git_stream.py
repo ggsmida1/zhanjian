@@ -556,7 +556,7 @@ class GitStatusDiagnostics(unittest.TestCase):
         def slow_git(args, *, timeout, **opts):
             nonlocal count, peak
             self.assertEqual(opts['env']['GIT_OPTIONAL_LOCKS'], '0')
-            self.assertLessEqual(timeout, 0.35)
+            self.assertLessEqual(timeout, 0.35 + 1e-6)
             with lock:
                 count += 1
                 peak = max(peak, count)

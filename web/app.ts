@@ -457,11 +457,21 @@ function updateTaskBadge() {
   const running = list.filter(t => !t.stored && !t.finished && !t.error).length;
   sceneBadge("build", running || (failed ? "!" : ""), failed);
 }
+const BRAND_LOGO =
+  '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+  '<defs><linearGradient id="wbz1" x1="0" y1="0" x2="1" y2="1">' +
+  '<stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#7dd3fc"/></linearGradient>' +
+  '<linearGradient id="wbz2" x1="0" y1="1" x2="1" y2="0">' +
+  '<stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs>' +
+  '<path fill="url(#wbz1)" d="M6.2 4.5h10.8c1 0 1.6.6 2 1.4l1.3 2.7c.2.4-.1.9-.6.9H4.2c-.5 0-.8-.5-.6-.9l1.8-3.3c.2-.5.5-.8.8-.8z"/>' +
+  '<path fill="url(#wbz2)" d="M19.8 9.5H13.4L4.2 14.5h6.4z"/>' +
+  '<path fill="url(#wbz1)" d="M4.2 14.5h15.5c.5 0 .8.5.6.9l-1.8 3.3c-.3.5-.8.8-1.4.8H6.9c-1 0-1.6-.6-2-1.4l-1.3-2.7c-.2-.4.1-.9.6-.9z"/>' +
+  '</svg>';
 function head() {
   closeProjectMenu();
   html(
     "top",
-    '<span class="brand" aria-label="Workbench">' + ICONS.Layers + '</span>' +
+    '<span class="brand" aria-label="Workbench">' + BRAND_LOGO + '</span>' +
       (back.length
         ? btn("back", "返回", "ArrowLeft", "", "返回上一处 Alt+←")
         : "") +
