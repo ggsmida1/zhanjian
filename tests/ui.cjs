@@ -9399,3 +9399,73 @@ test("Git and full-height file sidebar coexist side-by-side and toggle/refresh i
   assert.equal(await p.locator("#sidebar").isVisible(), true);
   assert.equal(await pane(p, "git").isVisible(), true);
 });
+
+test("Git source jump paints right overview ruler markers, updates on theme change, and steps between hunks", async t => {
+  const {p, open, click, get} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {".": [{state: " M", name: "a.c"}]};
+    mock.gitWrites = [{op: "stageFiles", items: [{state: "M ", name: "a.c"}]}];
+    mock.longFile = [
+      "l1", "l2_mod", "l3", "l4", "l5",
+      "l6_add", "l7", "l8", "l9", "l10"
+    ].join("\n");
+    mock.gitDiff = [
+      "@@ -1,3 +1,3 @@", " l1", "-l2_old", "+l2_mod", " l3",
+      "@@ -5,2 +5,3 @@", " l5", "+l6_add", " l7",
+      "@@ -9,3 +10,1 @@", " l10", "-l11_del", "-l12_del", ""
+    ].join("\n");
+  });
+  await click("git");
+  await click("work");
+  await click("gitSource");
+  const getOverview = () => p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    const css = getComputedStyle(document.body);
+    return {
+      addVar: css.getPropertyValue("--git-add-edge").trim(),
+      delVar: css.getPropertyValue("--git-del-edge").trim(),
+      canvas: !!document.querySelector("#editor canvas.decorationsOverviewRuler")?.width,
+      marks: ed.getModel().getAllDecorations()
+        .filter(d => d.options.linesDecorationsClassName?.startsWith("gitSource"))
+        .map(d => ({
+          line: d.range.startLineNumber,
+          cls: d.options.linesDecorationsClassName,
+          color: d.options.overviewRuler?.color || "",
+          pos: d.options.overviewRuler?.position || 0,
+        }))
+        .sort((a, b) => a.line - b.line || a.cls.localeCompare(b.cls)),
+    };
+  });
+  const first = await getOverview();
+  assert.equal(first.canvas, true);
+  assert.deepEqual(first.marks, [
+    { line: 2, cls: "gitSourceAdded", color: first.addVar, pos: 1 },
+    { line: 2, cls: "gitSourceDeleted", color: first.delVar, pos: 4 },
+    { line: 6, cls: "gitSourceAdded", color: first.addVar, pos: 7 },
+    { line: 10, cls: "gitSourceDeletedEnd", color: first.delVar, pos: 7 },
+  ]);
+  await p.locator("#crumbGitNav").waitFor({ state: "visible" });
+  assert.equal(await p.innerText("#crumbGitCount"), "1/3 处修改");
+  // Step forward across all 3 hunks and wrap back
+  await click("nextGitChange");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 6);
+  assert.equal(await p.innerText("#crumbGitCount"), "2/3 处修改");
+  await p.keyboard.press("Alt+F5");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 10);
+  assert.equal(await p.innerText("#crumbGitCount"), "3/3 处修改");
+  await p.keyboard.press("Shift+Alt+F5");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 6);
+  // Toggling light/dark theme refreshes overview ruler colors to the new CSS tokens
+  await click("theme");
+  const afterTheme = await getOverview();
+  assert.notEqual(afterTheme.addVar, first.addVar);
+  assert.equal(afterTheme.marks[0].color, afterTheme.addVar);
+  assert.equal(afterTheme.marks[1].color, afterTheme.delVar);
+  // Staging clears both overview ruler markers and hunk navigation pill
+  await click("stageFiles");
+  await get("unstageFiles").waitFor();
+  assert.equal(await p.locator("#crumbGitNav").count(), 0);
+  assert.deepEqual((await getOverview()).marks, []);
+});
