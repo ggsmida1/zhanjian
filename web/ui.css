@@ -347,8 +347,12 @@ aside {
   background: var(--soft);
   position: relative;
 }
-.left aside {
+.left #sourcePane aside {
   order: -1;
+  border-right: 1px solid var(--line);
+  border-left: none;
+}
+.left #workspaceShell > aside {
   border-right: 1px solid var(--line);
   border-left: none;
 }
@@ -1336,7 +1340,8 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.monaco-editor .view-overlays .selected-text { z-index: 2; }
+.monaco-editor .view-overlays { isolation: isolate; }
+.monaco-editor .view-overlays .selected-text { z-index: 1; }
 .monaco-editor .gitDiffHunkLine { background: var(--patch-hunk-bg); }
 .monaco-editor .gitDiffAddedLine { background: var(--git-add-line); }
 .monaco-editor .gitDiffDeletedLine { background: var(--git-del-line); }

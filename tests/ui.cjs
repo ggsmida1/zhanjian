@@ -9513,18 +9513,21 @@ test("dark theme selection stays legible over Git diff lines and full-file diff 
   });
   await p.locator("#editor .selected-text").first().waitFor({ state: "attached" });
   const selCheck = await p.evaluate(() => {
+    const overlays = document.querySelector("#editor .view-overlays");
     const selEl = document.querySelector("#editor .selected-text");
     const inlineSelRule = [...document.styleSheets].flatMap(s => {
       try { return [...s.cssRules]; } catch { return []; }
     }).find(r => r.selectorText?.includes("inline-selected-text"));
     return {
       hasDark: document.body.classList.contains("dark"),
+      overlaysIsolation: overlays ? getComputedStyle(overlays).isolation : "",
       selZ: selEl ? Number(getComputedStyle(selEl).zIndex) : 0,
       hasForcedSelectionFg: !!inlineSelRule,
     };
   });
   assert.equal(selCheck.hasDark, true);
-  assert.ok(selCheck.selZ >= 2, `expected selected-text z-index >= 2, got ${selCheck.selZ}`);
+  assert.equal(selCheck.overlaysIsolation, "isolate");
+  assert.ok(selCheck.selZ >= 1, `expected selected-text z-index >= 1, got ${selCheck.selZ}`);
   assert.equal(selCheck.hasForcedSelectionFg, false);
 
   // Toggle VS Code-style full-file side-by-side diff via button next to 转到源码
@@ -9564,4 +9567,53 @@ test("dark theme selection stays legible over Git diff lines and full-file diff 
   await click("toggleFullDiff");
   assert.equal(await p.evaluate(() => document.querySelector("#diffEditorHost").hidden), true);
   assert.equal(await p.evaluate(() => document.querySelector('#crumb [data-action="toggleFullDiff"]')?.classList.contains("on")), false);
+});
+
+test("file sidebar moves left/right freely and accepts Git on its right edge or merged inside as tabs", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("file", "a.c");
+  await scene(p, "git").click();
+  await p.locator("#gitList .gitSplit").waitFor({ state: "visible" });
+
+  // 1. Drag file sidebar header to the left half of the workspace shell -> moves sidebar to the left
+  await dragPane(p, p.locator('#panel [data-drag="files"]'), p.locator("#workspaceShell"), 0.12, 0.5);
+  let sideBox = await p.locator("#sidebar").boundingBox();
+  let wsBox = await p.locator("#workspace").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= wsBox.x + 8, `expected sidebar left of workspace: side=${JSON.stringify(sideBox)} ws=${JSON.stringify(wsBox)}`);
+
+  // Move file sidebar back to the right edge via drag
+  await dragPane(p, p.locator('#panel [data-drag="files"]'), p.locator("#workspaceShell"), 0.96, 0.5);
+  sideBox = await p.locator("#sidebar").boundingBox();
+  wsBox = await p.locator("#workspace").boundingBox();
+  assert.ok(wsBox.x + wsBox.width <= sideBox.x + 8, `expected sidebar right of workspace: side=${JSON.stringify(sideBox)} ws=${JSON.stringify(wsBox)}`);
+
+  // 2. Drag Git onto the right edge of the file sidebar -> [source | files | Git]
+  await dragPane(p, scene(p, "git"), p.locator("#sidebar"), 0.9, 0.5);
+  await p.locator("#gitSideHost").waitFor({ state: "visible" });
+  sideBox = await p.locator("#sidebar").boundingBox();
+  const gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= gitSideBox.x + 8, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
+  assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
+
+  // 3. Drag Git onto the center of the file sidebar -> merges into tabbed [文件 | Git] inside #sidebar
+  await dragPane(p, p.locator('#gitSideHead [data-drag="git"]'), p.locator("#sidebar"), 0.5, 0.5);
+  await p.locator('#panel .sidebarTab[data-value="git"]').waitFor({ state: "visible" });
+  assert.equal(await p.locator("#gitSideHost").isVisible(), false);
+  assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
+  assert.equal(await p.locator("#list").isVisible(), false);
+
+  // Switch between 文件 and Git tabs inside the sidebar
+  await p.locator('#panel .sidebarTab[data-value="tree"]').click();
+  assert.equal(await p.locator("#list").isVisible(), true);
+  assert.equal(await p.locator("#gitSidebar").isVisible(), false);
+  await p.locator('#panel .sidebarTab[data-value="git"]').click();
+  assert.equal(await p.locator("#gitSidebar").isVisible(), true);
+  assert.equal(await p.locator("#list").isVisible(), false);
+
+  // 4. Drag Git tab back out onto source right edge -> splits Git back into workspace beside source
+  await dragPane(p, p.locator('#panel .sidebarTab[data-value="git"]'), pane(p, "source"), 0.9, 0.5);
+  await p.locator('#panel .fileHeading').waitFor({ state: "visible" });
+  assert.equal(await pane(p, "git").isVisible(), true);
+  assert.equal(await p.locator("#list").isVisible(), true);
 });
