@@ -47,7 +47,7 @@ export function remove(t, id) {
     b = remove(t.b, id);
   return a && b ? split(t.axis, a, b, t.ratio) : a || b;
 }
-export function place(tree, id, target, zone) {
+export function place(tree, id, target, zone, ratio = 0.5) {
   if (!panes.includes(id) || !zones.includes(zone)) return tree;
   if (!tree) return leaf(id);
   const dest = group(tree, target);
@@ -63,7 +63,7 @@ export function place(tree, id, target, zone) {
     if (zone === "center") return { tabs: [...t.tabs, id], active: id };
     const first = zone === "left" || zone === "top";
     const axis = zone === "left" || zone === "right" ? "x" : "y";
-    return split(axis, first ? leaf(id) : t, first ? t : leaf(id));
+    return split(axis, first ? leaf(id) : t, first ? t : leaf(id), ratio);
   };
   return insert(root);
 }

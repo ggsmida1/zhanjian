@@ -255,10 +255,19 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     zoom = zoom === id ? "" : id;
     refresh();
   }
+  function splitRatio(id, target, where) {
+    if (id === "git" && (where === "left" || where === "right")) {
+      const targetW = regions.get(target)?.width || area.clientWidth || 1000;
+      const gitW = parseFloat(getComputedStyle(document.body).getPropertyValue("--git-side")) || 300;
+      const frac = Math.min(0.36, Math.max(0.22, gitW / Math.max(1, targetW)));
+      return where === "left" ? frac : 1 - frac;
+    }
+    return 0.5;
+  }
   function move(id, target, where) {
     if (floats.has(id)) dockBack(id, false);
     zoom = "";
-    const t = place(tree(), id, target, where);
+    const t = place(tree(), id, target, where, splitRatio(id, target, where));
     save(t);
     refresh();
   }
@@ -388,10 +397,15 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       if (dragId && target === dragId && group(tree(), target)?.tabs.length === 1) return null;
       const where = zoneAt(rx, ry),
         preview = { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height };
-      if (where === "left" || where === "right") preview.width /= 2;
-      else if (where !== "center") preview.height /= 2;
-      if (where === "right") preview.x += preview.width;
-      if (where === "bottom") preview.y += preview.height;
+      if (where === "left" || where === "right") {
+        const ratio = dragId ? splitRatio(dragId, target, where) : 0.5;
+        const frac = where === "left" ? ratio : 1 - ratio;
+        preview.width = Math.round(r.width * frac);
+        if (where === "right") preview.x += r.width - preview.width;
+      } else if (where !== "center") {
+        preview.height /= 2;
+        if (where === "bottom") preview.y += preview.height;
+      }
       return { where, target, preview };
     }
     return null;

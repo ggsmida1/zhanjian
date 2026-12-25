@@ -9601,15 +9601,17 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   assert.ok(sideBox.x + sideBox.width <= gitSideBox.x + 8, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
   assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
 
-  // 3. Hovering middle of file list body does NOT show tab-slot hint; hovering header tab-slot DOES and merges into [文件 | Git]
+  // 3. Hovering right half of file list body shows right-split hint (not header tab slot); hovering header tab slot shows compact tab-slot hint and merges into [文件 | Git]
   const gitHeadBox = await p.locator('#gitSideHead [data-drag="git"]').boundingBox();
   const sbBox = await p.locator("#sidebar").boundingBox();
   const panelBox = await p.locator("#panel").boundingBox();
   const headingBox = await p.locator("#panel .fileHeading").boundingBox();
   await p.mouse.move(gitHeadBox.x + gitHeadBox.width / 2, gitHeadBox.y + gitHeadBox.height / 2);
   await p.mouse.down();
-  await p.mouse.move(sbBox.x + sbBox.width / 2, sbBox.y + sbBox.height / 2, { steps: 6 });
-  assert.equal(await p.locator("#dropHint").isVisible(), false);
+  await p.mouse.move(sbBox.x + sbBox.width * 0.6, sbBox.y + sbBox.height * 0.4, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const bodyHint = await p.locator("#dropHint").boundingBox();
+  assert.ok(bodyHint.height > panelBox.height * 4, `expected full-height right-split hint on body, got ${JSON.stringify(bodyHint)}`);
   await p.mouse.move(headingBox.x + headingBox.width + 20, panelBox.y + panelBox.height / 2, { steps: 6 });
   await p.locator("#dropHint").waitFor({ state: "visible" });
   const hintInfo = await p.evaluate(() => {
@@ -9634,9 +9636,13 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   assert.equal(await p.locator("#gitSidebar").isVisible(), true);
   assert.equal(await p.locator("#list").isVisible(), false);
 
-  // 4. Drag Git tab back out onto source right edge -> splits Git back into workspace beside source
-  await dragPane(p, p.locator('#panel .sidebarTab[data-value="git"]'), pane(p, "source"), 0.9, 0.5);
+  // 4. Drag Git tab back out onto source left edge -> Git keeps compact ~300px sidebar width (not 50% of screen!)
+  await dragPane(p, p.locator('#panel .sidebarTab[data-value="git"]'), pane(p, "source"), 0.1, 0.5);
   await p.locator('#panel .fileHeading').waitFor({ state: "visible" });
   assert.equal(await pane(p, "git").isVisible(), true);
   assert.equal(await p.locator("#list").isVisible(), true);
+  const leftGitBox = await pane(p, "git").boundingBox();
+  const rightSrcBox = await pane(p, "source").boundingBox();
+  assert.ok(leftGitBox.width <= 380 && rightSrcBox.width > leftGitBox.width * 1.5,
+    `expected compact Git width on left of source, got git=${JSON.stringify(leftGitBox)} source=${JSON.stringify(rightSrcBox)}`);
 });

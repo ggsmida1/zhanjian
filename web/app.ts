@@ -6449,7 +6449,7 @@ dock = createDock({
           }
           const rx = (e.clientX - r.left) / Math.max(1, r.width);
           const box = rel(r);
-          if (rx < 0.32) {
+          if (rx < 0.5) {
             return {
               shell: true,
               kind: left ? "git-before-files" : "git-workspace-right",
@@ -6457,15 +6457,12 @@ dock = createDock({
               label: "Git · 放到「文件」左侧",
             };
           }
-          if (rx > 0.68) {
-            return {
-              shell: true,
-              kind: "git-after-files",
-              preview: { ...box, x: box.x + box.width / 2, width: box.width / 2 },
-              label: "Git · 放到「文件」右侧",
-            };
-          }
-          return { cancel: true };
+          return {
+            shell: true,
+            kind: "git-after-files",
+            preview: { ...box, x: box.x + box.width / 2, width: box.width / 2 },
+            label: "Git · 放到「文件」右侧",
+          };
         }
       }
       if (gh && !gh.hidden && inside(gh.getBoundingClientRect())) return { cancel: true };
