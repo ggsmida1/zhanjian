@@ -892,6 +892,14 @@ textarea {
   right: -3px;
   left: auto;
 }
+#gitSideHost[data-side="left"] > .sidegrip {
+  right: -3px;
+  left: auto;
+}
+#gitSideHost[data-side="right"] > .sidegrip {
+  left: -3px;
+  right: auto;
+}
 @media (max-width: 1050px) {
   .secondary {
     display: none;

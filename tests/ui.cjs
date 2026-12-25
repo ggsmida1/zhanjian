@@ -9581,28 +9581,39 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   await scene(p, "git").click();
   await p.locator("#gitList .gitSplit").waitFor({ state: "visible" });
 
-  // 1. Drag file sidebar header to the left half of the workspace shell -> moves sidebar to the left
-  await dragPane(p, p.locator('#panel [data-drag="files"]'), p.locator("#workspaceShell"), 0.12, 0.5);
+  // 1. Drag empty area of #panel header (not just the text "文件") to the left -> moves file sidebar to the left
+  await dragPane(p, p.locator("#panel"), p.locator("#workspaceShell"), 0.12, 0.5);
   let sideBox = await p.locator("#sidebar").boundingBox();
   let wsBox = await p.locator("#workspace").boundingBox();
   assert.ok(sideBox.x + sideBox.width <= wsBox.x + 8, `expected sidebar left of workspace: side=${JSON.stringify(sideBox)} ws=${JSON.stringify(wsBox)}`);
 
-  // Move file sidebar back to the right edge via drag
-  await dragPane(p, p.locator('#panel [data-drag="files"]'), p.locator("#workspaceShell"), 0.96, 0.5);
-  sideBox = await p.locator("#sidebar").boundingBox();
-  wsBox = await p.locator("#workspace").boundingBox();
-  assert.ok(wsBox.x + wsBox.width <= sideBox.x + 8, `expected sidebar right of workspace: side=${JSON.stringify(sideBox)} ws=${JSON.stringify(wsBox)}`);
-
-  // 2. Drag Git from dockStrip all the way to the rightmost pixel of the window beside file sidebar -> [source | files | Git]
-  const gitStripBox = await p.locator('#dockChrome .dockStrip[data-drag="git"]').boundingBox();
-  sideBox = await p.locator("#sidebar").boundingBox();
-  await p.mouse.move(gitStripBox.x + gitStripBox.width / 2, gitStripBox.y + gitStripBox.height / 2);
+  // Drag file sidebar between source and right-hand Git -> [source | files | Git]
+  const srcBefore = await pane(p, "source").boundingBox();
+  const gitBefore = await pane(p, "git").boundingBox();
+  const panelMid = await p.locator("#panel").boundingBox();
+  await p.mouse.move(panelMid.x + panelMid.width * 0.5, panelMid.y + panelMid.height / 2);
   await p.mouse.down();
-  await p.mouse.move(1299, sideBox.y + sideBox.height / 2, { steps: 8 });
+  await p.mouse.move((srcBefore.x + srcBefore.width + gitBefore.x) / 2, srcBefore.y + srcBefore.height / 2, { steps: 8 });
   await p.mouse.up();
   await p.locator("#gitSideHost").waitFor({ state: "visible" });
   sideBox = await p.locator("#sidebar").boundingBox();
-  const gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  let gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  let srcBoxNow = await pane(p, "source").boundingBox();
+  assert.ok(srcBoxNow.x + srcBoxNow.width <= sideBox.x + 8 && sideBox.x + sideBox.width <= gitSideBox.x + 8,
+    `expected [source | files | Git]: src=${JSON.stringify(srcBoxNow)} side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
+
+  // While Git is on the right of files ([source | files | Git]), dragging files to the left of source keeps Git on the RIGHT -> [files | source | Git]
+  await dragPane(p, p.locator("#panel"), p.locator("#workspaceShell"), 0.12, 0.5);
+  sideBox = await p.locator("#sidebar").boundingBox();
+  srcBoxNow = await pane(p, "source").boundingBox();
+  gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= srcBoxNow.x + 8 && srcBoxNow.x + srcBoxNow.width <= gitSideBox.x + 8,
+    `expected Git to stay right when files moves left: side=${JSON.stringify(sideBox)} src=${JSON.stringify(srcBoxNow)} git=${JSON.stringify(gitSideBox)}`);
+
+  // Move file sidebar back between source and Git -> [source | files | Git]
+  await dragPane(p, p.locator("#panel"), p.locator("#sourcePane"), 0.92, 0.5);
+  sideBox = await p.locator("#sidebar").boundingBox();
+  gitSideBox = await p.locator("#gitSideHost").boundingBox();
   assert.ok(sideBox.x + sideBox.width <= gitSideBox.x + 8, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
   assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
 
