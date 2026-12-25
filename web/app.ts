@@ -422,11 +422,9 @@ function getDiffEditor() {
     automaticLayout: true,
     readOnly: true,
     originalEditable: false,
-    renderSideBySide: true,
-    useInlineViewWhenSpaceIsLimited: true,
-    renderSideBySideInlineBreakpoint: 640,
+    renderSideBySide: false,
+    useInlineViewWhenSpaceIsLimited: false,
     hideUnchangedRegions: { enabled: false },
-    enableSplitViewResizing: true,
     renderOverviewRuler: true,
     diffAlgorithm: "advanced",
     ignoreTrimWhitespace: false,
@@ -1002,8 +1000,8 @@ function renderCrumb(f) {
                 "FileDiff",
                 f.fullDiffActive ? "on" : "",
                 f.fullDiffActive
-                  ? "当前为完整文件对比视图，点击切回差异片段"
-                  : "切换为 VS Code 风格的完整文件对比视图",
+                  ? "当前为单栏完整文件对比视图，点击切回差异片段"
+                  : "切换为单栏完整文件对比视图",
               )
             : "") +
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
@@ -6443,10 +6441,26 @@ dock = createDock({
               label: "Git · 放到「文件」右侧",
             };
           }
+          const panelEl = $("panel");
+          const pr = panelEl?.getBoundingClientRect();
+          let tabPreview = { ...box, height: Math.min(30, box.height) };
+          if (pr && pr.width > 0 && pr.height > 0) {
+            const heading = panelEl.querySelector(".fileHeading, .sidebarTabs");
+            const hr = heading ? heading.getBoundingClientRect() : pr;
+            const actionsLeft = panelEl.querySelector("button:not(.sidebarTab)")?.getBoundingClientRect().left ?? (pr.right - 6);
+            const slotX = Math.min(hr.right + 4, Math.max(pr.left + 4, actionsLeft - 52));
+            const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
+            tabPreview = {
+              x: slotX - sr.left,
+              y: pr.top - sr.top + 3,
+              width: slotW,
+              height: Math.max(24, pr.height - 6),
+            };
+          }
           return {
             shell: true,
             kind: "git-in-files",
-            preview: box,
+            preview: tabPreview,
             label: "Git · 合并到「文件」栏标签",
           };
         }

@@ -430,13 +430,15 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     hint.hidden = !dest;
     if (!dest) return;
     box(hint, dest.preview || { x: 0, y: 0, width: shell.clientWidth, height: 46 });
-    hint.textContent = dest.label
+    const label = dest.label
       ? dest.label
       : dest.out
         ? names[id] + " · 拖出为独立窗口"
         : dest.where === "center"
           ? names[id] + " · 与「" + names[dest.target] + "」合并为标签"
           : names[id] + " · 放到「" + names[dest.target] + "」" + zoneNames[dest.where];
+    hint.textContent = "";
+    hint.setAttribute("aria-label", label);
   }
   function persistSize(el) {
     if (transient && el.split === transient && transient.axis === "y") {
