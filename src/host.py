@@ -79,7 +79,7 @@ def run_git_show(command, timeout, **options):
             proc.wait()
 
 
-def git(folder, *args, missing_ok=False, report_warnings=False, deadline=None, message=None):
+def git(folder, *args, missing_ok=False, report_warnings=False, deadline=None, message=None, raw=False):
     # A listed project can disappear during a sync. Never let Git walk up
     # to its parent and report those changes under the missing project.
     # Git status honors GIT_OPTIONAL_LOCKS starting with Git 2.15. Diff can
@@ -117,6 +117,18 @@ def git(folder, *args, missing_ok=False, report_warnings=False, deadline=None, m
         if any(op in args[:2] for op in ('commit', 'reset', 'add', 'rm', 'checkout')):
             raise ValueError('Git 写入超过 45 秒，结果未确认，请先核对当前仓库') from exc
         raise ValueError('Git 查询超过 45 秒，请稍后重试') from exc
+    if raw:
+        if p.returncode:
+            detail = p.stderr.decode('utf8', 'replace')[:500].strip()
+            if missing_ok:
+                low = detail.lower()
+                if p.returncode in (1, 128) and any(k in low for k in (
+                    'does not exist', 'exists on disk, but not in', 'invalid object name',
+                    'bad revision', 'unknown revision', 'not in the index', 'ambiguous argument',
+                )):
+                    return None
+            raise ValueError(detail or f'Git 命令失败（退出码 {p.returncode}）')
+        return p.stdout
     if missing_ok and p.returncode == 1:
         return None
     if p.returncode:
@@ -1843,6 +1855,69 @@ def slice_page(root, items, current, anchor, offset, limit, verify_at=None, fall
     return page
 
 
+def read_git_blob(folder, rev, name):
+    validate_file_name(name)
+    data = git(folder, 'show', f'{rev}:{name}', raw=True, missing_ok=True)
+    if data is None:
+        return None
+    if len(data) > LIMIT:
+        raise ValueError('文件大于 4 MiB，无法完整对比，请使用差异片段视图')
+    if b'\x00' in data:
+        raise ValueError('二进制文件不支持全文对比')
+    try:
+        return data.decode('utf8')
+    except UnicodeDecodeError:
+        return data.decode('utf8', 'replace')
+
+
+def read_worktree_blob(folder, name):
+    validate_file_name(name)
+    try:
+        reply = exact_read(folder, name, '', view='editor', search_filters=False)
+    except (OSError, ValueError):
+        if not (folder / name).exists():
+            return ''
+        raise
+    if 'problem' in reply:
+        problem = reply['problem']
+        if problem == 'binary':
+            raise ValueError('二进制文件不支持全文对比')
+        if problem == 'large':
+            raise ValueError('文件大于 4 MiB，无法完整对比，请使用差异片段视图')
+        if problem == 'encoding':
+            raise ValueError('文件编码非 UTF-8，无法全文对比')
+        raise ValueError('非常规文件不支持全文对比')
+    return reply.get('text', '')
+
+
+def full_diff(folder, q):
+    name = q['name']
+    validate_file_name(name)
+    old = q.get('old') or ''
+    if old:
+        validate_file_name(old)
+    stage = bool(q.get('stage', False))
+    state = (q.get('state') or '').ljust(2)
+    if stage:
+        layer = state[0]
+        left_name = old if old and layer in ('R', 'C') else name
+        original = '' if layer == 'A' else (read_git_blob(folder, 'HEAD', left_name) or '')
+        modified = '' if layer == 'D' else (read_git_blob(folder, '', name) or '')
+        return dict(original=original, modified=modified, originalLabel='HEAD', modifiedLabel='暂存区')
+    if state == '??':
+        return dict(original='', modified=read_worktree_blob(folder, name),
+                    originalLabel='空文件', modifiedLabel='工作区')
+    layer = state[1]
+    left_name = old if old and layer in ('R', 'C') else name
+    original = read_git_blob(folder, '', left_name)
+    if original is None:
+        original = read_git_blob(folder, 'HEAD', left_name) or ''
+    modified = '' if layer == 'D' else read_worktree_blob(folder, name)
+    return dict(original=original, modified=modified,
+                originalLabel='暂存区' if state[0] not in (' ', '?') else 'HEAD',
+                modifiedLabel='工作区')
+
+
 def blame_file(folder, name):
     validate_file_name(name)
     try:
@@ -2015,6 +2090,8 @@ def handle(q, cache=None, cancelled=None):
         return git(p, 'show', '--stat=100,80', '-p', '--no-color', '--no-ext-diff', '--no-textconv',
                    '--encoding=UTF-8', '--src-prefix=a/', '--dst-prefix=b/', q['commit'], '--')
     if op == 'diff':
+        if q.get('full') is True:
+            return full_diff(p, q)
         stage = q.get('stage', False)
         if not stage and q.get('state') == '??':
             name = q['name']

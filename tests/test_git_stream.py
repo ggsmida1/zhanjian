@@ -524,6 +524,36 @@ class GitStream(unittest.TestCase):
         self.assertIn('--date=short', git.call_args.args)
         self.assertIn('--format=%H%x09%ad%x09%an%x09%s', git.call_args.args)
 
+    def test_full_diff_returns_complete_original_and_modified_blobs(self):
+        self.git(self.root, 'init', '-q')
+        (self.root / 'driver.c').write_text('int a = 1;\nint b = 2;\nint c = 3;\n', encoding='utf8', newline='\n')
+        self.git(self.root, 'add', 'driver.c')
+        self.git(self.root, 'commit', '-qm', 'base')
+        # Stage a change and then add another unstaged change in the working tree
+        (self.root / 'driver.c').write_text('int a = 1;\nint b = 20;\nint c = 3;\n', encoding='utf8', newline='\n')
+        self.git(self.root, 'add', 'driver.c')
+        (self.root / 'driver.c').write_text('int a = 1;\nint b = 20;\nint c = 30;\n', encoding='utf8', newline='\n')
+        work = self.call('diff', name='driver.c', stage=False, state='MM', full=True)
+        self.assertEqual(work['original'], 'int a = 1;\nint b = 20;\nint c = 3;\n')
+        self.assertEqual(work['modified'], 'int a = 1;\nint b = 20;\nint c = 30;\n')
+        self.assertEqual(work['originalLabel'], '暂存区')
+        self.assertEqual(work['modifiedLabel'], '工作区')
+        staged = self.call('diff', name='driver.c', stage=True, state='MM', full=True)
+        self.assertEqual(staged['original'], 'int a = 1;\nint b = 2;\nint c = 3;\n')
+        self.assertEqual(staged['modified'], 'int a = 1;\nint b = 20;\nint c = 3;\n')
+        self.assertEqual(staged['originalLabel'], 'HEAD')
+        self.assertEqual(staged['modifiedLabel'], '暂存区')
+        # Untracked new file returns empty original and full worktree text
+        (self.root / 'fresh.c').write_text('void init(void) {}\n', encoding='utf8', newline='\n')
+        untracked = self.call('diff', name='fresh.c', stage=False, state='??', full=True)
+        self.assertEqual(untracked['original'], '')
+        self.assertEqual(untracked['modified'], 'void init(void) {}\n')
+        # Deleted worktree file returns index text vs empty modified
+        (self.root / 'driver.c').unlink()
+        deleted = self.call('diff', name='driver.c', stage=False, state=' D', full=True)
+        self.assertEqual(deleted['original'], 'int a = 1;\nint b = 20;\nint c = 3;\n')
+        self.assertEqual(deleted['modified'], '')
+
 
 class GitStatusDiagnostics(unittest.TestCase):
     def test_old_git_cannot_silently_ignore_read_only_status(self):
