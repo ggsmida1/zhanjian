@@ -9601,13 +9601,16 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   assert.ok(sideBox.x + sideBox.width <= gitSideBox.x + 8, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
   assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
 
-  // 3. Drag Git onto the center of the file sidebar -> shows compact tab-slot drop hint without text and merges into [文件 | Git]
+  // 3. Hovering middle of file list body does NOT show tab-slot hint; hovering header tab-slot DOES and merges into [文件 | Git]
   const gitHeadBox = await p.locator('#gitSideHead [data-drag="git"]').boundingBox();
   const sbBox = await p.locator("#sidebar").boundingBox();
   const panelBox = await p.locator("#panel").boundingBox();
+  const headingBox = await p.locator("#panel .fileHeading").boundingBox();
   await p.mouse.move(gitHeadBox.x + gitHeadBox.width / 2, gitHeadBox.y + gitHeadBox.height / 2);
   await p.mouse.down();
   await p.mouse.move(sbBox.x + sbBox.width / 2, sbBox.y + sbBox.height / 2, { steps: 6 });
+  assert.equal(await p.locator("#dropHint").isVisible(), false);
+  await p.mouse.move(headingBox.x + headingBox.width + 20, panelBox.y + panelBox.height / 2, { steps: 6 });
   await p.locator("#dropHint").waitFor({ state: "visible" });
   const hintInfo = await p.evaluate(() => {
     const h = document.querySelector("#dropHint");
