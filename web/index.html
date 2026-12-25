@@ -10,35 +10,37 @@
   <body>
     <header id="top"></header>
     <nav id="tools" aria-label="工作场景"></nav>
-    <div id="workspace">
-      <main id="sourcePane" data-pane="source">
-        <section id="upper">
-          <div id="tabs"></div>
-          <div id="crumb"></div>
-          <div id="blameBar" hidden></div>
-          <div id="surface">
-            <div id="welcome"></div>
-            <div id="fileProblem" role="status" hidden></div>
-            <div id="editor" hidden></div>
-          </div>
+    <div id="workspaceShell">
+      <div id="workspace">
+        <main id="sourcePane" data-pane="source">
+          <section id="upper">
+            <div id="tabs"></div>
+            <div id="crumb"></div>
+            <div id="blameBar" hidden></div>
+            <div id="surface">
+              <div id="welcome"></div>
+              <div id="fileProblem" role="status" hidden></div>
+              <div id="editor" hidden></div>
+            </div>
+          </section>
+        </main>
+        <section id="gitPane" data-pane="git" hidden></section>
+        <section id="bottom" data-pane="shell" hidden>
+          <div id="bar"></div>
+          <div id="terms"></div>
         </section>
-        <aside id="sidebar">
-          <div id="panel"></div>
-          <div id="list"></div>
-        </aside>
-      </main>
-      <section id="gitPane" data-pane="git" hidden></section>
-      <section id="bottom" data-pane="shell" hidden>
-        <div id="bar"></div>
-        <div id="terms"></div>
-      </section>
-      <section id="buildPane" data-pane="build" hidden></section>
-      <section id="transferPane" data-pane="transfer" hidden></section>
-      <section id="serialPane" data-pane="serial" hidden>
-        <div id="send" hidden></div>
-      </section>
-      <div id="dockChrome"></div>
-      <div id="dropHint" hidden></div>
+        <section id="buildPane" data-pane="build" hidden></section>
+        <section id="transferPane" data-pane="transfer" hidden></section>
+        <section id="serialPane" data-pane="serial" hidden>
+          <div id="send" hidden></div>
+        </section>
+        <div id="dockChrome"></div>
+        <div id="dropHint" hidden></div>
+      </div>
+      <aside id="sidebar">
+        <div id="panel"></div>
+        <div id="list"></div>
+      </aside>
     </div>
     <footer id="status" inert></footer>
     <dialog id="dialog"></dialog>

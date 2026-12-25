@@ -1,6 +1,9 @@
 /* Positions are maintained independently of the lifetime of editors and sessions. */
-#workspace { position:relative; margin:0 6px 6px; isolation:isolate; }
-body:not(.dark) #sourcePane.solo :is(#upper, aside) { border:1px solid var(--line); border-radius:7px; }
+#workspaceShell { display:flex; flex:1; min-height:0; min-width:0; gap:5px; margin:0 6px 6px; }
+#workspace { position:relative; flex:1; min-width:0; min-height:0; margin:0; isolation:isolate; }
+#workspaceShell > aside { max-width:45%; }
+body:not(.dark) #sourcePane.solo :is(#upper, aside),
+body:not(.dark) #workspaceShell > aside { border:1px solid var(--line); border-radius:7px; }
 .brand { display:inline-flex; gap:8px; align-items:center; font-size:15px; font-weight:650; letter-spacing:1px; padding:0 14px 0 4px; border-right:1px solid var(--line); margin-right:4px; }
 .brand svg { width:20px; height:20px; color:var(--accent); }
 #top .dim { font:12px var(--mono-font); }
@@ -201,6 +204,11 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
   .logEmpty h2 { font-size:14px; }
   .firstIssue { padding:1px; }
   .logBar { max-height:55px; }
+}
+@media (max-width:860px) {
+  #workspaceShell > aside { width:min(var(--side), 36%); }
+  #workspaceShell > aside #panel { overflow:auto; scrollbar-width:none; }
+  #workspaceShell > aside #panel button { padding:4px; }
 }
 @container source (max-width:740px) {
   #welcome { padding:16px; }

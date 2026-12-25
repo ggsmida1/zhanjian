@@ -9354,3 +9354,25 @@ test("tab middle-click closes tabs and shells, Ctrl+Tab cycles tabs and serial T
     document.querySelector("#serialPane .logOutput")?.textContent?.includes("[TX] setenv bootdelay 0")
   );
 });
+
+test("docking terminal below source keeps full-height file sidebar uncovered beside code area", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("file", "a.c");
+  // Dragging solo source onto itself does not show a misleading drop hint
+  await dragPane(p, scene(p, "shell"), pane(p, "source"), 0.5, 0.9);
+  const srcBox = await pane(p, "source").boundingBox();
+  const shellBox = await pane(p, "shell").boundingBox();
+  const sideBox = await p.locator("#sidebar").boundingBox();
+  assert.ok(sideBox && sideBox.width >= 200 && sideBox.height > srcBox.height + 100);
+  // Terminal stays strictly under code area and never covers the right-hand file sidebar
+  assert.ok(shellBox.x + shellBox.width <= sideBox.x + 2, `shell=${JSON.stringify(shellBox)} side=${JSON.stringify(sideBox)}`);
+  assert.ok(Math.abs(srcBox.width - shellBox.width) <= 2);
+  // File sidebar spans full height down to the bottom of the terminal
+  assert.ok(Math.abs((sideBox.y + sideBox.height) - (shellBox.y + shellBox.height)) <= 3);
+  // Switching to solo build scene hides the file sidebar, returning to source restores it full-height
+  await scene(p, "build").click();
+  assert.equal(await p.locator("#sidebar").isVisible(), false);
+  await scene(p, "source").click();
+  assert.equal(await p.locator("#sidebar").isVisible(), true);
+});

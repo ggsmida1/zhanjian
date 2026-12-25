@@ -362,16 +362,23 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     opening.clear();
     for (const id of [...floats.keys()]) dockBack(id, false);
   }
-  function zone(e) {
-    const rect = area.getBoundingClientRect(),
-      x = e.clientX - rect.left,
+  function zone(e, dragId = gesture?.id) {
+    const rect = area.getBoundingClientRect();
+    let x = e.clientX - rect.left,
       y = e.clientY - rect.top;
     if (e.clientX < 0 || e.clientY < 0 || e.clientX >= innerWidth || e.clientY >= innerHeight)
       return { out: true };
+    // When the cursor slides slightly onto the outer file sidebar beside the
+    // docking area, snap cleanly to the adjacent workspace edge instead of
+    // dropping the preview or covering the folder panel.
+    if (y >= 0 && y <= rect.height && (x < 0 || x > rect.width) && rect.width > 0) {
+      x = Math.max(1, Math.min(rect.width - 1, x));
+    }
     for (const [target, r] of regions) {
       const rx = (x - r.x) / r.width,
         ry = (y - r.y) / r.height;
       if (rx < 0 || rx > 1 || ry < 0 || ry > 1) continue;
+      if (dragId && target === dragId && group(tree(), target)?.tabs.length === 1) return null;
       const where = zoneAt(rx, ry),
         preview = { ...r };
       if (where === "left" || where === "right") preview.width /= 2;
@@ -412,11 +419,15 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       gesture.moving = true;
       document.body.classList.add("draggingPane");
     }
-    const dest = zone(e);
+    const dest = zone(e, id);
     hint.hidden = !dest;
     if (!dest) return;
     box(hint, dest.preview || { x: 0, y: 0, width: area.clientWidth, height: 46 });
-    hint.textContent = names[id] + " · " + (dest.out ? "独立窗口" : zoneNames[dest.where]);
+    hint.textContent = dest.out
+      ? names[id] + " · 拖出为独立窗口"
+      : dest.where === "center"
+        ? names[id] + " · 与「" + names[dest.target] + "」合并为标签"
+        : names[id] + " · 放到「" + names[dest.target] + "」" + zoneNames[dest.where];
   }
   function persistSize(el) {
     if (transient && el.split === transient && transient.axis === "y") {
@@ -440,7 +451,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     if (!moving) return;
     skipClick = e.pointerId;
     setTimeout(() => (skipClick = null), 0);
-    const dest = zone(e);
+    const dest = zone(e, id);
     if (dest?.out) pop(id, e.screenX, e.screenY);
     else if (dest) move(id, dest.target, dest.where);
   }
@@ -533,6 +544,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     move,
     pop,
     visible,
+    floating: (id) => floats.has(id),
     projectChanged,
     draw,
     get scene() {
