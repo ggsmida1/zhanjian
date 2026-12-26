@@ -1,0 +1,1552 @@
+const {
+  assert,
+  path,
+  test,
+  ensureBrowserHooks,
+  installMock,
+  app,
+  chooseSshProject,
+  confirmProjectPath,
+  chooseProjectPath,
+  pathApp,
+  rootGitScan,
+  gitBatchApp,
+  queuedTree,
+  draft,
+  largePicker,
+  largeTree,
+  startSerial,
+  buildWorkspace,
+  pendingTask,
+  remoteFileTree,
+  enterRemote,
+  slowPreviews,
+  searchFor,
+  slowStartup,
+  remotePages,
+  jumpPage,
+  previewFile,
+  dragTreeFile,
+  modelCount,
+  browseProjects,
+  previewHistory,
+  pendingProject,
+  failHistoryRead,
+  remoteHistory,
+  historyFiles,
+  pane,
+  scene,
+  strip,
+  dragPane,
+  startSplitTerminal,
+  dockThree,
+} = require("./harness.cjs");
+ensureBrowserHooks();
+
+test("Git history wheel scrolls a bounded list without moving the changes or editor", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.commits = Array.from({length:43}, (_,i) => (100+i).toString(16).padStart(40,"0") + "\t2026-12-22\tLin\tPatch " + i);
+  });
+  await click("file","a.c");
+  await click("git");
+  const log = p.locator("#gitLogRows");
+  const metrics = await log.evaluate(el => [el.clientHeight, el.scrollHeight, el.closest("#gitRecent").clientHeight]);
+  assert.ok(metrics[0] < metrics[2] && metrics[0] < metrics[1], "history viewport, content, pane " + metrics);
+  await p.locator(".gitLogRow").nth(1).hover();
+  await p.mouse.wheel(0,520);
+  await p.waitForFunction(() => document.querySelector("#gitLogRows").scrollTop > 0);
+  assert.deepEqual(await p.evaluate(() => [document.querySelector(".gitUpper").scrollTop,
+    document.querySelector("#gitList").scrollTop, monaco.editor.getEditors()[0].getScrollTop()]), [0,0,0]);
+});
+
+test("Git history source is available for a commit with a text patch", async t => {
+  const {p,open,click,get,current} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitShow = "commit abc\n\ndiff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -2 +2 @@\n-old\n+int line2;\n";
+  });
+  await click("git");
+  await click("recentCommit","0");
+  assert.equal(await get("gitSource").count(),1);
+  assert.doesNotMatch(await p.innerText("#crumb"), /只读快照/);
+  assert.ok(await p.evaluate(() => monaco.editor.getEditors()[0].getRawOptions().readOnly));
+  await click("gitSource");
+  assert.equal(await current(),"kernel/a.c");
+  assert.match(await p.innerText("#status"), /行 2，列 1/);
+});
+
+test("Git history wheel loads the next page once, preserves the tip and leaves the current selection alone", async t => {
+  const {p, open, click, hold, waiting, release} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.commits = Array.from({length:55}, (_,i) => (100+i).toString(16).padStart(40,"0") + "\t2026-12-22\tLin\tPatch " + i);
+  });
+  await click("git");
+  await click("recentCommit","1");
+  await hold("older",{op:"history",skip:40});
+  await p.evaluate(()=>mock.commits.unshift("a".repeat(40)+"\t2026-12-23\tLin\tNewer"));
+  const log = p.locator("#gitLogRows");
+  await log.hover();
+  await p.mouse.wheel(0,2900);
+  await waiting("older");
+  const top = await log.evaluate(el => el.scrollTop);
+  await p.mouse.wheel(0,150);
+  await release("older");
+  assert.equal(await log.locator(".gitLogRow").count(),55);
+  assert.equal(await log.evaluate(el => el.scrollTop),top);
+  assert.equal(await log.locator(".chosen").getAttribute("data-value"),"1");
+  assert.match(await log.locator(".gitLogRow").last().innerText(),/Patch 54/);
+  assert.deepEqual(await p.evaluate(()=>mock.calls.filter(q=>q.skip).map(q=>q.tip)),["64".padStart(40,"0")]);
+  await p.mouse.wheel(0,1200);
+  await p.waitForFunction(() => {
+    const log = document.querySelector("#gitLogRows");
+    return log.scrollTop + log.clientHeight >= log.scrollHeight - 1;
+  });
+  await click("recentCommit","54");
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==="show").at(-1).commit),"9a".padStart(40,"0"));
+});
+
+test("Git history source follows file sections and shortened stat rows and returns to the cursor", async t => {
+  const {p,click,move,current}=await historyFiles(t);
+  for (const [row,path,n] of [[30,"device/b/config 1.xml",3],[7,"vendor/build/target/product/Board.mk",2],
+                             [9,"device/b/config 1.xml",3],[17,"vendor/build/target/product/Board.mk",2],
+                             [29,"device/b/config 1.xml",2]]) {
+    await move(row);
+    await click("gitSource");
+    assert.equal(await current(),"kernel/"+path);
+    assert.match(await p.innerText("#status"), new RegExp("行 "+n+"，列 1"));
+    await p.keyboard.press("Alt+ArrowLeft");
+    assert.match(await p.innerText("#status"), new RegExp("行 "+row+"，列 2"));
+  }
+  await move(8);
+  await click("gitSource");
+  assert.match(await p.innerText("#toast"), /没有可跳转|无法跳转|不支持/);
+  assert.equal(await p.evaluate(()=>mock.calls.some(q=>q.path?.includes("obsolete"))),false);
+});
+
+test("Git history source offers file search in the commit header and keeps drafts on return", async t => {
+  const {p,click,move,current}=await historyFiles(t);
+  await click("gitSource");
+  assert.equal(await p.locator("#gitPopup .gitChoices button").count(),2);
+  await p.fill("#gitPopup input","config");
+  await p.keyboard.press("Enter");
+  assert.equal(await current(),"kernel/device/b/config 1.xml");
+  await p.keyboard.type("draft");
+  await p.keyboard.press("Alt+ArrowLeft");
+  await move(31);
+  await click("gitSource");
+  assert.match(await p.innerText("#toast"),/草稿/);
+  assert.match(await p.innerText("#status"),/行 3，列 6/);
+  assert.equal(await p.evaluate(()=>mock.calls.filter(q=>q.op==="read").length),1);
+});
+
+test("Git history source matches a shifted line only once and reports a missing working file", async t => {
+  const {p,open,click,current} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs=["."];
+    mock.gitShow="diff --git a/app.c b/app.c\n--- a/app.c\n+++ b/app.c\n@@ -1 +1 @@\n-old\n+init(x[0]);\n";
+    mock.longFile="// added later\n// comment\ninit(x[0]);\n";
+    mock.deleted="app.c";
+  });
+  await click("git");
+  await click("repoHistory");
+  await click("commit","0");
+  const title=await current();
+  await click("gitSource");
+  assert.equal(await current(),title);
+  assert.match(await p.innerText("#toast"), /工作区无法打开 app\.c/);
+  await p.evaluate(()=>{mock.deleted=null;});
+  await click("gitSource");
+  assert.equal(await current(),"app.c");
+  assert.match(await p.innerText("#status"),/行 3，列 1/);
+  await p.keyboard.press("Alt+ArrowLeft");
+  assert.equal(await current(),title);
+});
+
+test("Git history source refuses links, gitlinks, deleted and invalid paths and patch content imitating a header", async t => {
+  const {p,open,click,get} = await app(t);
+  await open();
+  await p.evaluate(()=>{
+    mock.gitShow=["../escape.c",".git/config","/abs","a/../../b","link","sub","deleted"].map(name=>{
+      const mode = name==="link" ? "120000" : name==="sub" ? "160000" : "100644";
+      return ["diff --git a/file b/file","index abc..def "+mode,"--- a/file",
+        name==="deleted"?"+++ /dev/null":"+++ b/"+name,"@@ -1 +1 @@","--- a/file","+++ b/fake.c"].join("\n");
+    }).join("\n");
+  });
+  await click("git");
+  await click("recentCommit","0");
+  assert.equal(await get("gitSource").count(),0);
+  assert.equal(await p.evaluate(()=>mock.calls.some(q=>q.op==="read")),false);
+});
+
+test("Git history wheel ignores delayed pages from the previous repository", async t => {
+  const {p,open,click,hold,waiting,release}=await app(t);
+  await open();
+  await p.evaluate(()=>{
+    mock.commits=Array.from({length:80},(_,i)=>(i+1).toString(16).padStart(40,"0")+"\t2026-12-22\tLin\tPatch "+i);
+  });
+  await click("git");
+  await hold("page",{op:"history",skip:40});
+  await p.locator("#gitLogRows").hover();
+  await p.mouse.wheel(0,3500);
+  await waiting("page");
+  await click("repoPicker");
+  await click("chooseRepo","1");
+  await release("page");
+  assert.equal(await p.locator("#gitLogRows .gitLogRow").count(),40);
+  assert.equal(await p.locator("#gitLogRows").evaluate(el=>el.scrollTop),0);
+});
+
+test("Git history wheel restores the scroll position separately for cached repositories", async t => {
+  const {p,open,click}=await app(t);
+  await open();
+  await p.evaluate(()=>{
+    mock.commits=Array.from({length:31},(_,i)=>(i+1).toString(16).padStart(40,"0")+"\t2026-12-22\tLin\tPatch "+i);
+  });
+  await click("git");
+  const log=p.locator("#gitLogRows"), top=()=>log.evaluate(el=>el.scrollTop);
+  await log.hover();
+  await p.mouse.wheel(0,380);
+  await p.waitForFunction(()=>document.querySelector("#gitLogRows").scrollTop>0);
+  const kernel=await top();
+  await p.fill("#gitMessage","切换前的草稿");
+  await scene(p,"source").click();
+  await scene(p,"git").click();
+  assert.equal(await top(),kernel);
+  assert.equal(await p.inputValue("#gitMessage"),"切换前的草稿");
+  await click("repoPicker");
+  await click("chooseRepo","1");
+  assert.equal(await top(),0);
+  await log.hover();
+  await p.mouse.wheel(0,690);
+  await p.waitForFunction(()=>document.querySelector("#gitLogRows").scrollTop>0);
+  const vendor=await top();
+  await click("repoPicker");
+  await click("chooseRepo","0");
+  assert.equal(await top(),kernel);
+  await click("repoPicker");
+  await click("chooseRepo","1");
+  assert.equal(await top(),vendor);
+});
+
+test("Git uses one scene entry and one dock header with working refresh", async t => {
+  const {p, open, click, get} = await app(t);
+  await open();
+  assert.equal(await p.locator("#panel").innerText(), "文件");
+  assert.equal(await p.locator("#panel [data-action=git]").count(), 0);
+  await scene(p,"git").click();
+  await get("repoHistory","0").waitFor();
+  const header = strip(p,"git");
+  assert.equal(await header.locator("[data-dock=tab]").count(), 1);
+  assert.equal(await p.locator("#gitPane #panel").count(), 0);
+  assert.equal(await p.locator("#gitPane [data-action=refresh]").count(), 0);
+  const scans = () => p.evaluate(() => mock.calls.filter(q => q.op === "repos").length);
+  await p.locator("#tools [data-drag=git][aria-busy=false]").waitFor();
+  const previous = await scans();
+  await header.locator("[data-action=refresh]").click();
+  await p.waitForFunction(n => mock.calls.filter(q => q.op === "repos").length > n, previous);
+  await click("zoom","git");
+  assert.ok(await header.locator("[data-action=refresh]").isVisible());
+  await scene(p,"source").click();
+  await get("file","a.c").waitFor();
+  assert.equal(await p.locator("#panel").innerText(), "文件");
+});
+
+test("dock nested splits, adjust size, merge and zoom with actual pointer events", async t => {
+  const {p, open, click} = await app(t);
+  await open(); await click("file","a.c"); await p.keyboard.type("draft");
+  await dockThree(p);
+  const left = await pane(p,"source").boundingBox();
+  const top = await pane(p,"serial").boundingBox();
+  const bottom = await pane(p,"shell").boundingBox();
+  assert.ok(top.x>left.x && top.y===left.y && Math.abs(left.width-top.width)<2);
+  assert.ok(bottom.x===top.x && bottom.y>top.y && bottom.width===top.width);
+  const h=p.locator('.dockDivider[data-axis=x]');
+  const box=await h.boundingBox();
+  await p.mouse.move(box.x+3,box.y+15); await p.mouse.down();
+  await p.mouse.move(box.x+88,box.y+15,{steps:6}); await p.mouse.up();
+  assert.ok((await pane(p,"source").boundingBox()).width>left.width+80);
+  await dragPane(p, strip(p,"shell").locator(".on"),pane(p,"serial"),.55,.5);
+  assert.ok(!await pane(p,"serial").isVisible());
+  await strip(p,"shell").locator('[data-drag="serial"]').click();
+  assert.ok(await pane(p,"serial").isVisible());
+  assert.ok(!await pane(p,"shell").isVisible());
+  await strip(p,"serial").dblclick();
+  assert.ok(!await pane(p,"source").isVisible());
+  await strip(p,"serial").dblclick();
+  assert.ok(await pane(p,"source").isVisible());
+  await click("save");
+  assert.match(await p.evaluate(()=>mock.calls.find(q=>q.op==="save").text),/^draft/);
+  assert.deepEqual(await p.evaluate(()=>[mock.connections||[],mock.calls.filter(q=>q.op==="start")]),[[],[]]);
+  await click("hide","serial"); await click("hide","shell");
+  assert.equal(await p.locator(".dockDivider").count(),0);
+});
+
+test("dock project layout survives scenes, other roots and reload without starting services",async t=>{
+  const {p,open,click}=await app(t);
+  await open("/A"); await dockThree(p);
+  await scene(p,"serial").click();
+  assert.equal(await p.locator("[data-pane]:visible").count(),1);
+  await scene(p,"source").click();
+  assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  await open("/B"); assert.equal(await p.locator("[data-pane]:visible").count(),1);
+  await open("/A"); assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  await click("file","b.c"); await p.evaluate(()=>window.requestExit());
+  await p.reload(); await p.locator(".view-lines").waitFor();
+  assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  assert.deepEqual(await p.evaluate(()=>[mock.connections||[],mock.operations||[],mock.calls.filter(q=>q.op==="start")]),[[],[],[]]);
+  await p.evaluate(()=>localStorage.setItem('dock.v1.["","/A"]','{"source":{"tabs":["missing"],"active":"missing"}}'));
+  await p.reload(); await p.locator('[data-action=file][data-value="a.c"]').waitFor();
+  assert.equal(await p.locator("[data-pane]:visible").count(),1);
+});
+
+test("dock two independent logs keep serial text, filters, pause state and the original send target",async t=>{
+  const ui=await app(t), {p,open,click,release,waiting}=ui;
+  await open(); await dockThree(p);
+  await click("ports"); await p.locator("dialog [type=submit]").click();
+  await waiting("connect"); await release("connect");
+  await click("serialBar");
+  await p.fill("#line","设备状态"); await p.selectOption("#eol","LF");
+  await p.evaluate(()=>mock.channels[0].onmessage(btoa("uart before\n")));
+  await pendingTask(ui);
+  await p.fill("#serialFilter","uart");
+  await p.fill("#buildFilter","ok");
+  await p.locator("#serialPane [data-action=pause]").click();
+  await p.evaluate(()=>mock.channels[0].onmessage(btoa("uart after\n")));
+  await release("poll");
+  assert.match(await p.innerText("#buildPane .logOutput"),/ok/);
+  assert.doesNotMatch(await p.innerText("#serialPane .logOutput"),/after/);
+  await p.locator("#serialPane [data-action=pause]").click();
+  await p.waitForFunction(()=>document.querySelector("#serialPane .logOutput").textContent.includes("uart after"));
+  assert.doesNotMatch(await p.innerText("#buildPane .logOutput"),/uart/);
+  await click("hide","serial");
+  await dragPane(p,scene(p,"serial"),pane(p,"shell"),.5,.1);
+  assert.equal(await p.inputValue("#line"),"设备状态");
+  assert.equal(await p.inputValue("#serialFilter"),"uart");
+  assert.equal(await p.inputValue("#buildFilter"),"ok");
+  await click("send");
+  assert.deepEqual(await p.evaluate(()=>mock.keys),[[await p.evaluate(()=>mock.connections[0].id),"设备状态\n"]]);
+  assert.deepEqual(await p.evaluate(()=>[mock.connections.length,mock.calls.filter(q=>q.op==="start").length]),[1,1]);
+});
+
+test("dock cancelled gesture is inert and stale file or port responses cannot take over",async t=>{
+  const {p,open,hold,waiting,click,release}=await app(t);
+  await open(); await click("file","a.c");
+  const nav=scene(p,"serial");
+  await nav.hover();await p.mouse.down();await p.mouse.move(1230,340,{steps:8});
+  assert.ok(await p.isVisible("#dropHint"));
+  await p.keyboard.press("Escape");await p.mouse.up();
+  assert.ok(!await pane(p,"serial").isVisible());
+  await hold("late",{op:"read",path:"b.c"});await click("file","b.c");await waiting("late");
+  await dragPane(p,nav,pane(p,"source"),.9,.5);
+  await release("late");
+  assert.match(await p.innerText("#crumb"),/a.c/);
+  await p.evaluate(()=>mock.holdPorts=true);await click("ports");await waiting("ports");
+  await click("hide","serial");await release("ports");
+  assert.ok(!await p.isVisible("dialog"));
+});
+
+test("dock terminal reconnect is explicit and a live session survives a move and a scene switch",async t=>{
+  const {p,open,click,release}=await app(t); await open();await click("file","a.c");
+  await dragPane(p,scene(p,"shell"),pane(p,"source"),.5,.92);
+  assert.deepEqual(await p.evaluate(()=>mock.connections||[]),[]);
+  await click("newShell");await release("connect");await p.keyboard.type("x");
+  await dragPane(p,strip(p,"shell").locator(".on"),pane(p,"source"),.92,.5);
+  const r=await pane(p,"shell").boundingBox(), source=await pane(p,"source").boundingBox();
+  assert.ok(r.x>source.x && Math.abs(r.y-source.y)<1);
+  await scene(p,"serial").click();await scene(p,"source").click();
+  await p.locator(".xterm-helper-textarea").focus();await p.keyboard.type("y");
+  const id=await p.evaluate(()=>mock.connections[0].id);
+  assert.deepEqual(await p.evaluate(()=>mock.keys),[[id,"x"],[id,"y"]]);
+  assert.equal(await p.evaluate(()=>mock.connections.length),1);
+});
+
+test("dock restored Git beside source keeps code visible, draft stable and previews reachable",async t=>{
+  const {p,open,click}=await app(t);
+  await open(); await p.evaluate(()=>mock.gitDirs=["."]);
+  await click("file","a.c");
+  await dragPane(p,scene(p,"git"),pane(p,"source"),.91,.45);
+  await p.locator("#gitMessage").waitFor();
+  await p.fill("#gitMessage","驱动修改");
+  await p.evaluate(()=>mock.msg=document.querySelector("#gitMessage"));
+  await dragPane(p,scene(p,"serial"),pane(p,"source"),.5,.9);
+  assert.ok(await p.evaluate(()=>mock.msg===document.querySelector("#gitMessage") && mock.msg.value==="驱动修改"));
+  await click("zoom","git");await click("work");
+  await p.waitForFunction(()=>document.querySelector(".view-lines")?.textContent.replace(/\s/g,"").includes("workingdelta"));
+  assert.ok(await pane(p,"source").isVisible());
+  await click("tab","0");
+  await p.evaluate(()=>window.requestExit());await p.reload();
+  await p.locator(".view-lines").waitFor();
+  assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  assert.ok(await pane(p,"git").isVisible());
+});
+
+test("dock theme, keyboard layout controls and narrow window preserve input visibility",async t=>{
+  const ui=await app(t),{p,click,release}=ui;
+  await p.setViewportSize({width:860,height:560});
+  await startSerial(ui); await release("connect");
+  await dragPane(p, scene(p,"serial"), pane(p,"source"), .94, .5);
+  await click("palette");
+  assert.ok(await p.evaluate(()=>document.body.classList.contains("ocean")));
+  await click("serialBar");
+  await p.fill("#line","串口草稿");
+  const divider=p.locator(".dockDivider");
+  await divider.focus(); await p.keyboard.press("ArrowRight");
+  assert.equal(await divider.getAttribute("aria-valuenow"),"54");
+  for (const selector of ["#line","#eol","#send button","#serialFilter","#tools [data-drag=shell]"]) {
+    assert.ok(await p.locator(selector).evaluate(e=>{
+      const r=e.getBoundingClientRect(), box=e.closest("[data-pane],nav").getBoundingClientRect();
+      return r.width>0 && r.left>=box.left && r.right<=box.right && r.bottom<=box.bottom;
+    }),selector);
+  }
+  await click("theme");
+  assert.equal(await p.inputValue("#line"),"串口草稿");
+});
+
+test("dock outside window, return live serial by closing popup and preserve draft without a new connection",async t=>{
+  const ui=await app(t),{p,click,release}=ui;
+  await startSerial(ui);await release("connect");
+  await click("serialBar");
+  await p.fill("#line","before");
+  const ready=p.waitForEvent("popup");
+  await strip(p,"serial").locator(".on").hover();
+  await p.mouse.down(); await p.mouse.move(1400,460,{steps:10}); await p.mouse.up();
+  const pop=await ready;
+  pop.setDefaultTimeout(3000);
+  await pop.locator("#line").waitFor();
+  assert.equal(await pop.inputValue("#line"),"before");
+  await pop.fill("#line","after");
+  await p.evaluate(()=>mock.channels[0].onmessage(btoa("window uart\n")));
+  await pop.waitForFunction(()=>document.querySelector(".serialTerm .xterm-rows")?.textContent.includes("window uart"));
+  await click("palette");
+  assert.ok(await pop.evaluate(()=>document.body.classList.contains("ocean")));
+  await pop.close();
+  await p.locator("#line").waitFor();
+  assert.equal(await p.inputValue("#line"),"after");
+  assert.deepEqual(await p.evaluate(()=>[mock.connections.length,mock.keys||[]]),[1,[]]);
+});
+
+test("serial defaults to interactive xterm console with direct typing, control keys and filter-on-demand", async t => {
+  const ui = await app(t), { p, click, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  assert.equal(await p.isVisible("#serialPane .serialTerm"), true);
+  assert.equal(await p.isVisible("#send"), false);
+  assert.equal(await p.isVisible("#serialPane .logAside"), true);
+  assert.equal(await p.locator("#serialPane .portDetail").count(), 0);
+  assert.equal(await p.locator('#serialPane [data-action="serialMode"]').count(), 0);
+  await p.keyboard.type("ls");
+  await p.keyboard.press("Tab");
+  await p.keyboard.press("Enter");
+  await p.keyboard.press("Control+c");
+  const id = await p.evaluate(() => mock.connections[0].id);
+  const sent = await p.evaluate(() => (mock.keys || []).map(([, text]) => text).join(""));
+  assert.equal(sent, "ls\t\r\x03");
+  assert.ok(await p.evaluate((connId) => mock.keys.every(([k]) => k === connId), id));
+  await p.evaluate(() => mock.channels[0].onmessage(btoa("\x1b[32mconsole:/ #\x1b[0m ok\nkernel panic: camera error\n")));
+  await p.waitForFunction(() => document.querySelector("#serialPane .serialTerm .xterm-rows")?.textContent.includes("console:/ #"));
+  await p.fill("#serialFilter", "panic");
+  assert.equal(await p.isVisible("#serialPane .logOutput"), true);
+  assert.equal(await p.isVisible("#serialPane .serialTerm"), false);
+  await p.waitForFunction(() => document.querySelector("#serialPane .logOutput .logError")?.textContent.includes("kernel panic"));
+  await click("clearSerialFilter");
+  assert.equal(await p.inputValue("#serialFilter"), "");
+  assert.equal(await p.isVisible("#serialPane .serialTerm"), true);
+  await click("serialClear");
+  await p.waitForFunction(() => !document.querySelector("#serialPane .serialTerm .xterm-rows")?.textContent.includes("console:/ #"));
+  await p.fill("#serialFilter", "panic");
+  assert.match(await p.innerText("#serialPane .logOutput"), /kernel panic/);
+  await p.focus("#serialFilter");
+  await p.keyboard.press("Escape");
+  assert.equal(await p.isVisible("#serialPane .serialTerm"), true);
+});
+
+test("serial read-only lock, cross-project terminal confirm, one-click reconnect and custom quick commands", async t => {
+  const ui = await app(t), { p, click, open, release } = ui;
+  await startSerial(ui);
+  await release("connect");
+  await click("serialLock");
+  assert.match(await p.innerText("#serialPane .logState"), /只读/);
+  await p.locator("#serialPane .serialTerm .xterm-helper-textarea").focus();
+  await p.keyboard.type("x");
+  assert.deepEqual(await p.evaluate(() => mock.keys || []), []);
+  await click("serialLock");
+  await p.keyboard.type("a");
+  assert.equal(await p.evaluate(() => mock.keys.map(([, text]) => text).join("")), "a");
+  await open("/boardB");
+  await click("serial");
+  await p.locator("#serialPane .serialTerm .xterm-helper-textarea").focus();
+  await p.keyboard.type("b");
+  assert.match(await p.innerText("dialog"), /boardA.*TEST-1/);
+  await p.keyboard.press("Escape");
+  assert.equal(await p.evaluate(() => mock.keys.map(([, text]) => text).join("")), "a");
+  await p.locator("#serialPane .serialTerm .xterm-helper-textarea").focus();
+  await p.keyboard.type("b");
+  await p.locator("dialog button[type=submit]").click();
+  await p.keyboard.type("c");
+  assert.equal(await p.evaluate(() => mock.keys.map(([, text]) => text).join("")), "abc");
+  assert.equal(await p.isVisible("#serialPane .logAside"), true);
+  await p.locator('#serialPane [data-action="runSerial"]').first().click();
+  assert.equal(await p.evaluate(() => mock.keys.map(([, text]) => text).join("")), "abcdmesg | grep -i camera\r");
+  await click("addSerialCmd");
+  await p.fill('dialog [name="cmd"]', "logcat -d");
+  await p.locator("dialog button[type=submit]").click();
+  await p.locator('#serialPane [data-action="runSerial"][data-value="logcat -d"]').click();
+  assert.match(await p.evaluate(() => mock.keys.map(([, text]) => text).join("")), /logcat -d\r$/);
+  await p.evaluate(() => mock.channels[0].onmessage(""));
+  assert.equal(await p.isVisible('#serialPane [data-action="serialReconnect"]'), true);
+  await click("serialReconnect");
+  await release("connect");
+  assert.equal(await p.isVisible('#serialPane [data-action="serialReconnect"]'), false);
+  await p.keyboard.type("z");
+  const lastId = await p.evaluate(() => mock.connections.at(-1).id);
+  assert.deepEqual(await p.evaluate(() => mock.keys.at(-1)), [lastId, "z"]);
+});
+
+test("serial inline quick-connect and triple-click drag from xterm into temporary scratchpad", async t => {
+  const ui = await app(t), { p, click, release } = ui;
+  await p.evaluate(() => { mock.extraPort = true; });
+  await scene(p, "serial").click();
+  await p.waitForFunction(() => document.querySelector("#serialPort")?.value === "TEST-1");
+  assert.equal(await p.locator("dialog[open]").count(), 0);
+  assert.equal(await p.isVisible("#serialScratch"), true);
+  await p.selectOption("#serialPort", "TEST-2");
+  await p.fill("#serialBaud", "921600");
+  await click("serialQuickConnect");
+  await release("connect2");
+  assert.equal(await p.locator("dialog[open]").count(), 0);
+  assert.equal(await p.isVisible("#serialPane .serialTerm"), true);
+  assert.match(await p.innerText("#serialPane .logState"), /TEST-2.*921600/);
+  await p.evaluate(() =>
+    mock.channels[0].onmessage(
+      btoa("12-24 16:59:52.336 LocSvc_HIDL_Gnss: first clue\n12-24 16:59:52.400 LocSvc_IzatApiV02: second clue\n"),
+    ),
+  );
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPane .serialTerm .xterm-rows")?.textContent.includes("second clue"),
+  );
+  const screen = await p.locator("#serialPane .serialTerm .xterm-screen").boundingBox();
+  const pad = await p.locator("#serialScratch").boundingBox();
+  // Triple-click first line in xterm, then drag that selected line into the bottom-right notepad
+  const line1X = screen.x + 80, line1Y = screen.y + 10;
+  await p.mouse.click(line1X, line1Y, { clickCount: 3 });
+  await p.mouse.move(line1X, line1Y);
+  await p.mouse.down();
+  await p.mouse.move(pad.x + pad.width / 2, pad.y + pad.height / 2, { steps: 8 });
+  await p.mouse.up();
+  assert.match(await p.inputValue("#serialScratch"), /LocSvc_HIDL_Gnss: first clue/);
+  // Triple-click second line and drag into notepad -> appends on a new line
+  const line2Y = screen.y + 30;
+  await p.mouse.click(line1X, line2Y, { clickCount: 3 });
+  await p.mouse.move(line1X, line2Y);
+  await p.mouse.down();
+  await p.mouse.move(pad.x + pad.width / 2, pad.y + pad.height / 2, { steps: 8 });
+  await p.mouse.up();
+  const lines = (await p.inputValue("#serialScratch")).split("\n");
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /first clue/);
+  assert.match(lines[1], /second clue/);
+  // Notepad is freely editable and clearable
+  await p.locator("#serialScratch").focus();
+  await p.keyboard.type("\nmy note");
+  assert.match(await p.inputValue("#serialScratch"), /my note/);
+  await click("clearSerialScratch");
+  assert.equal(await p.inputValue("#serialScratch"), "");
+});
+
+test("dock floating source retains its model, edit position and undo history",async t=>{
+  const {p,open,click}=await app(t);await open();await click("file","a.c");
+  await dragPane(p,scene(p,"shell"),pane(p,"source"),.9,.5);
+  const ready=p.waitForEvent("popup");
+  await strip(p,"source").locator("[data-dock=out]").click();
+  const pop=await ready;
+  pop.setDefaultTimeout(3200);
+  await pop.locator(".view-lines").click();await pop.keyboard.press("Control+Home");
+  await pop.keyboard.type("draft");
+  await pop.waitForFunction(()=>document.querySelector("#tabs .dirtyMark"));
+  await pop.locator("[data-action=dockBack]").click({noWaitAfter:true});
+  await p.locator(".view-lines").waitFor();
+  await p.bringToFront();
+  await p.waitForFunction(()=>document.querySelector(".view-lines").textContent.startsWith("draft//"));
+  await p.locator(".view-lines").click();
+  await p.keyboard.press("Control+z");
+  await p.locator("#tabs .dirtyMark").waitFor({state:"detached"});
+  await p.waitForFunction(() => document.querySelector(".view-lines")?.textContent?.startsWith("//"));
+  assert.ok((await p.locator(".view-lines").textContent()).startsWith("//"));
+});
+
+test("dock changing the host while keeping the same root uses a different layout", async t=>{
+  const {p,open}=await app(t);
+  await open("/same"); await dockThree(p);
+  await p.evaluate(()=>localStorage.setItem("lastProject",JSON.stringify({host:"lab-a",root:"/same",name:"board"})));
+  await p.reload();
+  await p.locator('[data-action=file][data-value="a.c"]').waitFor();
+  assert.match(await p.innerText("#top"),/lab-a/);
+  assert.equal(await p.locator("[data-pane]:visible").count(),1);
+  await open("/same");
+  assert.equal(await p.locator("[data-pane]:visible").count(),3);
+});
+
+test("dock does not restore obsolete build tabs or re-run a finished task", async t=>{
+  const ui=await app(t),{p,open,release}=ui;
+  await open(); await pendingTask(ui); await release("poll");
+  await p.waitForFunction(()=>document.querySelector("#buildPane .logOutput").textContent.includes("ok"));
+  await p.evaluate(()=>localStorage.setItem('dock.v1.["","/boardA"]',JSON.stringify({
+    source:{axis:"x",ratio:.5,a:{tabs:["source"],active:"source"},b:{tabs:["build"],active:"build"}}
+  })));
+  await p.reload();
+  await p.locator('[data-action=file]').first().waitFor();
+  assert.equal(await p.locator("[data-pane]:visible").count(),1);
+  assert.ok(await pane(p,"source").isVisible());
+  assert.equal(await p.evaluate(()=>mock.calls.some(q=>["start","poll"].includes(q.op))),false);
+  assert.equal(await p.evaluate(()=>JSON.parse(localStorage.tasks)[0].code),0);
+});
+
+test("dock floating Git previews in the main editor and returns its draft on close", async t=>{
+  const {p,open,click}=await app(t);
+  await open();await p.evaluate(()=>mock.gitDirs=["."]);
+  await click("file","a.c");await scene(p,"git").click();
+  await p.fill("#gitMessage","保存草稿");
+  const ready=p.waitForEvent("popup");
+  await strip(p,"git").locator("[data-dock=out]").click();
+  const pop=await ready;pop.setDefaultTimeout(3000);
+  await pop.locator(".floatTitle [data-action=refresh]").waitFor();
+  assert.equal(await pop.locator("#panel:visible").count(), 0);
+  await pop.locator("[data-action=branchPicker]").first().click();
+  await pop.locator("#gitPopup input").waitFor();
+  await pop.keyboard.press("Escape");
+  await pop.locator("#gitMessage").focus();
+  await pop.locator("[data-action=work]").first().click();
+  await p.waitForFunction(()=>document.querySelector(".view-lines").textContent.replace(/\s/g,"").includes("workingdelta"));
+  await pop.close();
+  await p.locator("#gitMessage").waitFor();
+  assert.equal(await p.inputValue("#gitMessage"),"保存草稿");
+});
+
+test("dock quick reopen reuses a saved serial split after hiding the serial scene", async t=>{
+  const ui=await app(t), {p,click,open,release}=ui;
+  await open();
+  await dragPane(p,scene(p,"serial"),pane(p,"source"),.94,.5);
+  await click("ports");await p.locator("dialog [type=submit]").click();
+  await release("connect");await scene(p,"serial").click();
+  await click("hide","serial");await click("serial");
+  assert.equal(await p.locator(".dockStrip[data-drag=serial]").count(),1);
+  assert.equal(await p.locator(".dockDivider").count(),1);
+  assert.equal(await p.locator(".dockDivider").getAttribute("data-axis"),"x");
+  assert.equal(await p.evaluate(()=>mock.connections.length),1);
+});
+
+test("Git latency marks pending clicks, shares A-B-A, refreshes mutable diffs and clears on scan", async t => {
+  const { p, open, click, get, hold, waiting, release, current } = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.commits = ["a","b"].map(id => id.repeat(40) + "\t2026-12-24\tDev\t" + id);
+  });
+  await click("git");
+  const calls = op => p.evaluate(op => mock.calls.filter(q => q.op === op).length, op);
+  await hold("first", {op:"show"});
+  await click("recentCommit","0");
+  await waiting("first");
+  assert.equal(await get("recentCommit","0").getAttribute("aria-busy"), "true");
+  await click("recentCommit","1");
+  assert.match(await current(), /bbbbbbbb/);
+  assert.equal(await get("recentCommit","0").getAttribute("aria-busy"), null);
+  await click("recentCommit","0");
+  assert.equal(await calls("show"), 2);
+  await release("first");
+  assert.match(await current(), /aaaaaaaa/);
+  await click("recentCommit","1");
+  assert.equal(await calls("show"), 2);
+  await click("work");
+  const patch = await p.evaluate(() => {
+    mock.gitDiff = "+added\n-deleted";
+    return monaco.editor.getEditors()[0].getModel().id;
+  });
+  await click("work");
+  assert.equal(await calls("diff"), 2);
+  assert.deepEqual(await p.evaluate(() => {
+    const m = monaco.editor.getEditors()[0].getModel();
+    return [m.id, m.getValue(), m.getAllDecorations().filter(d => d.options.className?.startsWith("gitDiff")).length];
+  }), [patch, "+added\n-deleted", 2]);
+  await click("recentCommit","1");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getModel().getAllDecorations()
+    .some(d => d.options.className?.startsWith("gitDiff"))), false);
+  await click("refresh");
+  await click("recentCommit","1");
+  assert.equal(await calls("show"), 3);
+});
+
+test("Git large commit reopens without a second show and highlights only near the viewport", async t => {
+  const {p,open,click,get} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.commits = ["a","b"].map(id => id.repeat(40) + "\t2026-12-24\tDev\t" + id);
+    mock.gitShow = "diff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1,44000 +1,44000 @@\n" +
+      ("-" + "a".repeat(42) + "\n+" + "b".repeat(42) + "\n").repeat(43999) + "-old\n+unique_last_line\n";
+  });
+  await click("git");
+  await click("recentCommit","0");
+  await get("gitSource").waitFor();
+  await p.evaluate(() => { mock.gitShow = "small"; });
+  await click("recentCommit","1");
+  await click("recentCommit","0");
+  assert.equal(await p.evaluate(() => mock.calls.filter(q=>q.op==="show").length), 2);
+  const state = () => p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0], m = ed.getModel();
+    const marks = m.getAllDecorations().filter(d => d.options.className?.startsWith("gitDiff"));
+    return [m.getLineCount(), marks.length, marks[0]?.range.startLineNumber, marks.at(-1)?.range.endLineNumber];
+  });
+  const [lines, count, start] = await state();
+  assert.equal(lines, 88005);
+  assert.ok(count > 0 && count < 1000);
+  assert.equal(start, 4);
+  await p.keyboard.press("Control+f");
+  await p.locator(".find-widget :focus").fill("unique_last_line");
+  await p.waitForFunction(() => monaco.editor.getEditors()[0].getPosition().lineNumber === 88004);
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => monaco.editor.getEditors()[0].getModel().getLineDecorations(88004)
+    .some(d=>d.options.className==="gitDiffAddedLine"));
+  const [,lastCount, first, end] = await state();
+  assert.ok(first > 87000 && lastCount < 1000);
+  assert.equal(end, 88004);
+  await click("recentCommit","1");
+  assert.equal((await state())[1], 0);
+});
+
+test("Git latency keeps branch snapshots short lived and scoped to a repository", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("git");
+  await p.clock.setFixedTime(new Date("2026-01-01T00:00:00Z"));
+  const list = async () => {
+    await click("branchPicker");
+    await p.locator("#gitPopup [data-branch]").first().waitFor();
+    await p.press("#gitPopup input", "Escape");
+    return p.evaluate(() => mock.calls.filter(q => q.op === "branches").map(q => q.path));
+  };
+  await list();
+  assert.deepEqual(await list(), ["kernel"]);
+  await p.clock.setFixedTime(new Date("2026-01-01T00:00:06Z"));
+  assert.deepEqual(await list(), ["kernel","kernel"]);
+  await click("repoPicker");
+  await click("chooseRepo", "1");
+  assert.deepEqual(await list(), ["kernel","kernel","vendor"]);
+});
+
+test("Git latency bounds a thousand-repository overview and searches outside the current page", async t => {
+  const {p,click,get} = await gitBatchApp(t, 1000);
+  await p.evaluate(() => {
+    mock.gitStatus = Object.fromEntries(mock.gitDirs.map(name => [name, []]));
+    mock.gitStatus.repo999 = [{state:" M",name:"uart.c",old:""}];
+  });
+  await click("git");
+  await p.locator("#tools [data-drag=git][aria-busy=false]").waitFor();
+  await click("gitOverview");
+  const rows = p.locator("#gitRepos .gitRepo");
+  assert.equal(await rows.count(), 32);
+  await click("gitPage","1");
+  assert.equal(await rows.first().getAttribute("id"), "repo-32");
+  await click("gitPage","-1");
+  assert.equal(await rows.first().getAttribute("id"), "repo-0");
+  await p.fill("#gitRepoFilter", "REPO999");
+  assert.equal(await rows.count(), 1);
+  assert.match(await rows.innerText(), /uart\.c/);
+  await p.fill("#gitRepoFilter", "");
+  await click("gitFilter");
+  assert.equal(await rows.count(), 1);
+  await rows.locator("[data-action=chooseRepo]").click();
+  assert.match(await get("repoPicker").innerText(), /repo999/);
+});
+
+test("Git external edits appear on returning to an open SSH panel without losing the draft", async t => {
+  const ui = await app(t), { p, click, get } = ui;
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {".": [{name:".gitignore", state:" M"}]};
+  });
+  await enterRemote(ui);
+  await click("git");
+  await get("work", "0,0").waitFor();
+  await p.fill("#gitMessage", "网络调整");
+  await p.clock.setFixedTime(new Date(Date.now() + 5000));
+  const start = await p.evaluate(() => {
+    mock.gitStatus["."] = [...mock.gitStatus["."], {name:"frameworks/base/ConnectivityService.java", state:" M"}];
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("focus"));
+    return mock.calls.filter(q => q.op === "repos" || q.op === "history").length;
+  });
+  await p.locator(".gitChanges").getByText("ConnectivityService.java", {exact:false}).first().waitFor({timeout:2000});
+  assert.equal(await p.inputValue("#gitMessage"), "网络调整");
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "repos" || q.op === "history").length), start);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op === "status" && q.trackedOnly === false).length), 2);
+});
+
+test("Git external edits refresh only the selected foreground checkout and recheck on panel entry", async t => {
+  const { p, open, click, get } = await app(t);
+  await p.clock.install();
+  await p.reload();
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["kernel","vendor"];
+    mock.gitStatus = {kernel:[], vendor:[]};
+  });
+  await click("git");
+  await p.locator(".gitClean").waitFor();
+  await p.evaluate(() => { mock.gitStatus.kernel = [{name:"outside.c", state:"??"}]; });
+  await p.clock.fastForward(20000);
+  await p.locator(".gitChanges").getByText("outside.c").waitFor();
+  const paths = () => p.evaluate(() => mock.calls.filter(q => q.op === "status").map(q => q.path));
+  assert.deepEqual(await paths(), ["kernel","vendor","kernel"]);
+  await click("tree");
+  await p.evaluate(() => { mock.gitStatus.kernel = [{name:"hidden.c", state:" M"}]; });
+  await p.clock.fastForward(30000);
+  assert.equal((await paths()).length, 3);
+  await click("git");
+  await get("work").waitFor();
+  assert.match(await p.innerText(".gitChanges"), /hidden\.c/);
+  assert.deepEqual(await paths(), ["kernel","vendor","kernel","kernel"]);
+});
+
+test("Git external edits cannot replace a newer stage result or block staging", async t => {
+  const {p, open, click, get, hold, waiting, release} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {".":[{state:" M",name:"a.c"}]};
+    mock.gitWrites = [{op:"stageFiles",items:[{state:"M ",name:"a.c"}]}];
+  });
+  await click("git");
+  await get("stageFiles").waitFor();
+  await hold("background",{op:"status",interactive:false});
+  await p.clock.setFixedTime(new Date(Date.now() + 5000));
+  await p.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await waiting("background");
+  assert.ok(await get("stageFiles").isEnabled());
+  await click("stageFiles");
+  await p.locator("[data-action=unstageFiles]:enabled").first().waitFor();
+  await p.evaluate(() => { mock.gitStatus["."] = []; });
+  await release("background");
+  assert.ok(await get("unstageFiles").isEnabled());
+  assert.equal(await get("stage").count(), 1);
+});
+
+test("Git external edits keep the old list read-only when an automatic check fails", async t => {
+  const {p, open, click, get} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {".":[{state:" M",name:"old.c"}]};
+  });
+  await click("git");
+  await get("stageFiles").waitFor();
+  await p.clock.setFixedTime(new Date(Date.now() + 5000));
+  await p.evaluate(() => {
+    mock.gitError = {op:"status",message:"disconnected"};
+    window.dispatchEvent(new Event("focus"));
+  });
+  await get("retry").waitFor();
+  assert.match(await p.innerText(".gitChanges"), /自动核对工作区失败.*disconnected/);
+  assert.match(await p.innerText(".gitChanges"), /old\.c/);
+  assert.ok(await get("stageFiles").isDisabled());
+  await p.evaluate(() => {
+    mock.gitError = null;
+    mock.gitStatus["."] = [{state:" M",name:"new.c"}];
+  });
+  await click("retry");
+  await p.locator(".gitChanges").getByText("new.c").waitFor();
+  assert.ok(await get("stageFiles").isEnabled());
+});
+
+test("Git feedback shows unsaved, saving and provisional changes before a full local status", async t => {
+  const {p, open, click, get, hold, waiting, release} = await app(t);
+  await open();
+  await p.evaluate(() => { mock.gitDirs=["."]; mock.gitStatus={".":[]}; });
+  await click("file","a.c");
+  await click("git");
+  await p.locator("#gitMessage").waitFor();
+  await p.locator("#tabs .tab.on [data-action=tab]").click();
+  await p.keyboard.type("modified");
+  assert.match(await p.innerText("#gitDraftHint"), /未保存.*a\.c/);
+  assert.equal(await get("stageFiles").count(), 0);
+  await hold("save",{op:"save"});
+  await hold("all",{op:"status",trackedOnly:false});
+  await p.keyboard.press("Control+s");
+  await waiting("save");
+  assert.match(await p.innerText("#gitDraftHint"), /正在保存.*a\.c/);
+  await p.evaluate(() => { mock.gitStatus["."]=[{name:"a.c",state:" M"}]; });
+  await release("save");
+  await waiting("all");
+  assert.equal(await p.innerText("#gitDraftHint"), "");
+  assert.match(await p.innerText(".gitChanges"), /已保存.*a\.c/);
+  assert.ok(await get("stageFiles").isDisabled());
+  await release("all");
+  assert.ok(await get("stageFiles").isEnabled());
+});
+
+test("Git feedback immediately shows a labelled snapshot and rechecks work and stage independently", async t => {
+  const {p, open, click, hold, waiting, release, get} = await app(t);
+  await open();
+  await click("git");
+  const text = () => p.evaluate(() => monaco.editor.getEditors()[0].getValue());
+  await click("work");
+  await click("stage");
+  assert.equal(await text(), "staged delta");
+  await hold("work",{op:"diff",stage:false});
+  await click("work");
+  await waiting("work");
+  assert.equal(await text(), "working delta");
+  assert.match(await p.innerText("#gitSnapshot"), /核对中/);
+  assert.equal(await get("gitSource").count(),0);
+  await p.evaluate(() => { mock.gitDiff="external change"; });
+  await release("work");
+  assert.equal(await text(), "external change");
+  assert.equal(await p.locator("#gitSnapshot").count(),0);
+  await hold("stage",{op:"diff",stage:true});
+  await click("stage");
+  await waiting("stage");
+  assert.equal(await text(), "staged delta");
+  await p.evaluate(() => { mock.gitError={op:"diff",message:"disconnected"}; });
+  await release("stage");
+  assert.match(await p.innerText("#gitSnapshot"), /未核实/);
+  assert.match(await p.innerText("#toast"), /disconnected/);
+});
+
+test("Git feedback updates staged row after acknowledgement before slow whole-tree verification", async t => {
+  const {p, open, click, hold, waiting, release, get} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs=["."];
+    mock.gitStatus={".":[{state:" M",name:"a.c"}]};
+    mock.gitWrites=[{op:"stageFiles",items:[{state:"M ",name:"a.c"}]}];
+  });
+  await click("git");
+  await hold("adding",{op:"stageFiles"});
+  await hold("full",{op:"status",trackedOnly:false});
+  await click("stageFiles");
+  await waiting("adding");
+  assert.match(await p.innerText(".gitChanges"), /正在暂存.*a\.c/);
+  assert.equal(await get("stage").count(),0);
+  await release("adding");
+  await waiting("full");
+  assert.ok(await get("stage").isVisible());
+  assert.ok(await get("unstageFiles").isDisabled());
+  await release("full");
+  assert.ok(await get("unstageFiles").isEnabled());
+});
+
+test("Git feedback shares an in-flight hover with a click without navigating on hover", async t => {
+  const {p, open, click, hold, waiting, release, get, current} = await app(t);
+  await open();
+  await click("file","a.c");
+  await click("git");
+  await hold("hover",{op:"diff",prefetch:true});
+  await get("work").hover();
+  await waiting("hover");
+  assert.equal(await current(), "a.c");
+  await click("work");
+  await release("hover");
+  assert.match(await current(), /未暂存/);
+  assert.equal(await p.evaluate(() => mock.calls.filter(q => q.op==="diff").length),1);
+});
+
+test("Git feedback a second save during verification invalidates the previous full status", async t => {
+  const {p,open,click,hold,waiting,release,get} = await app(t);
+  await open();
+  await p.evaluate(() => { mock.gitDirs=["."]; mock.gitStatus={".":[]}; });
+  await click("file","a.c");
+  await click("git");
+  await p.locator(".gitClean").waitFor();
+  await p.locator("#tabs .tab.on [data-action=tab]").click();
+  await p.keyboard.type("first");
+  await p.evaluate(() => { mock.gitStatus["."]=[{name:"a.c",state:" M"}]; });
+  await hold("first",{op:"status",trackedOnly:false});
+  await p.keyboard.press("Control+s");
+  await waiting("first");
+  await p.keyboard.type("second");
+  await hold("second",{op:"status",trackedOnly:false});
+  await p.keyboard.press("Control+s");
+  await p.waitForFunction(()=>mock.calls.filter(q=>q.op==="save").length===2);
+  await release("first");
+  await waiting("second");
+  assert.ok(await get("stageFiles").isDisabled());
+  await p.evaluate(()=>{mock.gitStatus["."]=[];});
+  await release("second");
+  await p.locator(".gitClean").waitFor();
+  assert.equal(await get("stageFiles").count(),0);
+});
+
+test("Git file history popup lists scoped commits and opens commit preview", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.commits = [
+      "1".repeat(40) + "\t2026-12-24\tBob\tfix camera probe",
+      "2".repeat(40) + "\t2026-12-20\tAlice\tadd sensor driver",
+    ];
+    mock.gitShow = "commit " + "1".repeat(40) + "\ndiff --git a/a.c b/a.c\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+  });
+  await click("file", "a.c");
+  await p.locator('#crumb [data-action="fileHistory"]').click();
+  await p.locator('#gitPopup [data-action="fileHistoryCommit"]').first().waitFor();
+  assert.match(await p.innerText("#gitPopup"), /fix camera probe/);
+  await p.locator('#gitPopup [data-action="fileHistoryCommit"]').first().click();
+  await p.waitForFunction(() => document.querySelector("#crumb")?.textContent?.includes("11111111"));
+  assert.equal(await p.evaluate(() => mock.calls.find(q => q.op === "history" && q.file === "a.c")?.file), "a.c");
+});
+
+test("Git inline Blame displays current line author and opens commit detail on click", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitBlame = {
+      commits: [["c".repeat(40), "Carol", "2026-12-22", "tune mipi clock"]],
+      lines: [0, 0],
+    };
+    mock.gitShow = "commit " + "c".repeat(40) + "\ndiff --git a/a.c b/a.c\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+  });
+  await click("file", "a.c");
+  await p.locator('#crumb [data-action="fileBlame"]').click();
+  await p.locator('#blameBar .blameHash').waitFor({ state: 'visible' });
+  assert.match(await p.innerText("#blameBar"), /cccccccc[\s\S]*Carol[\s\S]*tune mipi clock/);
+  await p.locator('#blameBar .blameHash').click();
+  await p.waitForFunction(() => document.querySelector("#crumb")?.textContent?.includes("cccccccc"));
+});
+
+test("transfer displays verified SHA-256 digest and copy button for single-file artifacts", async t => {
+  const {p, click} = await buildWorkspace(t);
+  await p.evaluate(() => {
+    mock.outputs = [["boot.img", false, 8388608]];
+    mock.transferHash = "a1b2c3d4e5f6".padEnd(64, "0");
+    mock.browseDir = "D:\\downloads";
+  });
+  await click("bspFiles", "artifacts");
+  await p.locator('.buildFiles [data-action="bspEntry"]').first().click();
+  await p.locator('dialog [type=submit]').click();
+  await scene(p, "transfer").click();
+  await p.locator('.txJob [data-action="transferCopyHash"]').waitFor({ state: 'visible' });
+  assert.match(await p.innerText(".txJob .txStat"), /SHA-256 a1b2c3d4e5f6 ✓/);
+});
+
+test("source outline lists C functions/structs and jumps to selected line", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = "struct cam_dev {\n  int id;\n};\n\nstatic int cam_probe(void) {\n  return 0;\n}\n";
+  });
+  await click("file", "a.c");
+  await p.locator('#crumb [data-action="outline"]').click();
+  await p.locator('#gitPopup [data-action="outlineJump"]').first().waitFor();
+  assert.match(await p.innerText("#gitPopup"), /cam_dev[\s\S]*cam_probe/);
+  await p.locator('#gitPopup [data-action="outlineJump"]').nth(1).click();
+  await p.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("行 5"));
+});
+
+test("serial timestamp toggle and custom keyword highlight rules format incoming log lines", async t => {
+  const ui = await app(t), {p, release} = ui;
+  await startSerial(ui);
+  await release("connect");
+  await p.locator('[data-action="serialTimestamp"]').click();
+  await p.locator('[data-action="serialHighlights"]').click();
+  await p.locator('[data-action="serialHighlightPreset"]').click();
+  await p.locator('dialog [type=submit]').click();
+  await p.evaluate(() => mock.channels[0].onmessage(btoa("camera avc: denied timeout\n")));
+  await p.fill("#serialFilter", "camera");
+  await p.locator("#serialPane .logOutput mark.hl-red").waitFor({ state: "visible" });
+  const text = await p.innerText("#serialPane .logOutput");
+  assert.match(text, /^\[\d{1,2}:\d{2}:\d{2}\] camera avc: denied timeout/);
+  assert.equal(await p.locator('[data-action="serialTimestamp"]').getAttribute("aria-pressed"), "true");
+  assert.equal(await p.innerText("#serialPane .logOutput mark.hl-red"), "avc: denied");
+  assert.equal(await p.innerText("#serialPane .logOutput mark.hl-amber"), "timeout");
+});
+
+test("diagnostics panel reports active workspaces, models, caches and reclaims idle workspaces", async t => {
+  const {p, open, click} = await app(t);
+  await open("/boardA");
+  await click("file", "a.c");
+  await open("/boardB");
+  await click("file", "a.c");
+  await p.locator('#top [data-action="diagnostics"]').click();
+  await p.locator("dialog .diagGrid").waitFor({ state: "visible" });
+  const before = await p.innerText("dialog");
+  assert.match(before, /2 工程/);
+  assert.match(before, /Git 共享缓存/);
+  assert.match(before, /操作耗时 · 目录：最近 \d+ ms · 中位 \d+ ms/);
+  assert.match(before, /操作耗时 · 读文件：最近 \d+ ms/);
+  await p.locator('dialog [type=submit]').click();
+  assert.match(await p.innerText("#toast"), /已清理：释放 1 个闲置工程/);
+});
+
+test("build collects all diagnostics list, remembers custom command history and cleans finished logs", async t => {
+  const ui = await app(t), {p, open, release, current} = ui;
+  await open();
+  await p.evaluate(() => {
+    mock.buildResult = {
+      offset: 100,
+      chunk: btoa("b.c:3:1: warning: unused\na.c:1:1: error: first\nb.c:2:1: error: second\n"),
+      code: 1,
+    };
+  });
+  await pendingTask(ui, "poll");
+  await release("poll");
+  await p.locator('[data-action="toggleIssues"]').waitFor({ state: "visible" });
+  assert.match(await p.innerText('[data-action="toggleIssues"]'), /2 错 \/ 1 警/);
+  await p.locator('[data-action="toggleIssues"]').click();
+  assert.equal(await p.locator(".issueRow").count(), 3);
+  await p.locator('[data-action="filterIssues"]').click();
+  assert.equal(await p.locator(".issueRow").count(), 2);
+  await p.locator(".issueRow").nth(1).click();
+  assert.equal(await current(), "b.c");
+  // Reopen custom build dialog and verify remembered command chip
+  await scene(p, "build").click();
+  await p.locator('#buildPane .logBar [data-action="build"]').click();
+  await p.locator('[data-action="pickBuildCmd"]').first().waitFor({ state: "visible" });
+  await p.locator('[data-action="pickBuildCmd"]').first().click();
+  assert.equal(await p.inputValue('dialog [name="command"]'), "fixture");
+  await p.keyboard.press("Escape");
+  // Clean finished logs
+  await p.locator('[data-action="cleanBuilds"]').click();
+  await p.locator('dialog [type=submit]').click();
+  await p.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("已清理 1 条"));
+  assert.equal(await p.locator(".taskRow").count(), 0);
+});
+
+test("serial shows friendly port labels, streams disk recording and auto-reconnects after drop", async t => {
+  const ui = await app(t), {p, release} = ui;
+  await p.evaluate(() => {
+    mock.portLabels = { "TEST-1": "CP210x UART Bridge" };
+    mock.saveLogPath = "D:\\logs\\board-boot.log";
+  });
+  await scene(p, "serial").click();
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPort option")?.textContent?.includes("CP210x UART Bridge")
+  );
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  // Start live recording
+  await p.locator('[data-action="serialRecord"]').click();
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPane .logState")?.textContent?.includes("录制中")
+  );
+  // Enable auto-reconnect and simulate unexpected drop
+  await p.locator('[data-action="serialAutoReconnect"]').click();
+  assert.equal(await p.locator('[data-action="serialAutoReconnect"]').getAttribute("aria-pressed"), "true");
+  await p.evaluate(() => mock.channels[0].onmessage(""));
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPane .logState")?.textContent?.includes("等待自动重连")
+  );
+  // Wait for auto-reconnect to fire connect and release it
+  await p.waitForFunction(() => !!mock.waiting.connect, null, { timeout: 4000 });
+  await release("connect");
+  await p.waitForFunction(() => {
+    const s = document.querySelector("#serialPane .logState")?.textContent || "";
+    return s.includes("录制中") && !s.includes("已断开") && !s.includes("等待自动重连");
+  });
+  // Verify recording resumed automatically after reconnect and can be stopped cleanly
+  const starts = await p.evaluate(() => mock.recordings.filter(r => r.op === "start").length);
+  assert.equal(starts, 2);
+  await p.locator('[data-action="serialRecord"]').click();
+  await p.waitForFunction(() => !document.querySelector("#serialPane .logState")?.textContent?.includes("录制中"));
+  const stops = await p.evaluate(() => mock.recordings.filter(r => r.op === "stop").length);
+  assert.equal(stops, 1);
+});
+
+test("editor supports Ctrl+G go-to-line, Alt+Z word wrap, font zoom, Ctrl+W close tab and F8 build diagnostic stepping", async t => {
+  const ui = await app(t), {p, open, click, release, current} = ui;
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = Array.from({ length: 30 }, (_, i) => "int line_" + (i + 1) + ";").join("\n") + "\n";
+  });
+  await click("file", "a.c");
+  // Click #crumbPos or press Ctrl+G to jump to line 18:5
+  await p.locator("#crumbPos").waitFor({ state: "visible" });
+  await p.locator("#crumbPos").click();
+  await p.fill('dialog [name="pos"]', "18:5");
+  await p.locator('dialog [type=submit]').click();
+  await p.waitForFunction(() => document.querySelector("#crumbPos")?.textContent?.includes("行 18, 列 5"));
+  // Alt+Z toggles word wrap
+  await p.keyboard.press("Alt+z");
+  assert.match(await p.innerText("#toast"), /已开启自动换行/);
+  assert.equal(await p.evaluate(() => localStorage.getItem("editorWordWrap")), "true");
+  // Ctrl+= and Ctrl+0 adjust font size
+  await p.keyboard.press("Control+=");
+  assert.match(await p.innerText("#toast"), /字体大小：17px/);
+  await p.keyboard.press("Control+0");
+  assert.match(await p.innerText("#toast"), /字体大小：16px/);
+  // Ctrl+W closes active tab cleanly
+  await p.keyboard.press("Control+w");
+  assert.equal(await p.locator("#tabs .tab").count(), 0);
+  // F8 steps through build diagnostics (including DTC and Soong errors)
+  await p.evaluate(() => {
+    mock.buildResult = {
+      offset: 120,
+      chunk: btoa("Error: a.c:4.2-8 syntax error\nerror: b.c:2:1: boom\n"),
+      code: 1,
+    };
+  });
+  await pendingTask(ui, "poll");
+  await release("poll");
+  await scene(p, "source").click();
+  await p.keyboard.press("F8");
+  await p.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("编译诊断 1 / 2"));
+  assert.equal(await current(), "a.c");
+  await p.keyboard.press("F8");
+  await p.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("编译诊断 2 / 2"));
+  assert.equal(await current(), "b.c");
+});
+
+test("terminal clear button and serial RX byte counter work cleanly", async t => {
+  const ui = await app(t), {p, open, release} = ui;
+  await open();
+  await scene(p, "shell").click();
+  await release("connect");
+  await p.locator('#bar [data-action="clearShell"]').waitFor({ state: "visible" });
+  await p.locator('#bar [data-action="clearShell"]').click();
+  // Serial RX byte counter appears after incoming bytes and resets on clear
+  await scene(p, "serial").click();
+  await p.waitForFunction(() => !!document.querySelector("#serialPort")?.value);
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  await p.evaluate(() => mock.channels[1].onmessage(btoa("hello board boot log\n")));
+  await p.waitForFunction(() => document.querySelector("#serialPane .logState")?.textContent?.includes("RX "));
+  await p.locator('[data-action="serialClear"]').click();
+  await p.waitForFunction(() => !document.querySelector("#serialPane .logState")?.textContent?.includes("RX "));
+});
+
+test("tab middle-click closes tabs and shells, Ctrl+Tab cycles tabs and serial TX echo records sent lines", async t => {
+  const ui = await app(t), {p, open, click, release, current} = ui;
+  await open();
+  await click("file", "a.c");
+  await click("file", "b.c");
+  assert.equal(await current(), "b.c");
+  // Ctrl+Tab cycles open source tabs
+  await p.keyboard.press("Control+Tab");
+  assert.equal(await current(), "a.c");
+  // Middle-click closes source tab
+  await p.locator("#tabs .tab").nth(1).click({ button: "middle" });
+  assert.equal(await p.locator("#tabs .tab").count(), 1);
+  // Middle-click closes terminal session tab
+  await scene(p, "shell").click();
+  await release("connect");
+  assert.equal(await p.locator("#bar .sessionTab").count(), 1);
+  await p.locator("#bar .sessionTab").first().click({ button: "middle" });
+  await p.waitForFunction(() => document.querySelectorAll("#bar .sessionTab").length === 0);
+  // Serial TX local echo logs sent lines into buffer when enabled
+  await scene(p, "serial").click();
+  await p.waitForFunction(() => !!document.querySelector("#serialPort")?.value);
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  await p.locator('[data-action="serialBar"]').click();
+  await p.check("#serialEcho");
+  await p.fill("#line", "setenv bootdelay 0");
+  await p.locator('[data-action="send"]').click();
+  await p.fill("#serialFilter", "[TX]");
+  await p.waitForFunction(() =>
+    document.querySelector("#serialPane .logOutput")?.textContent?.includes("[TX] setenv bootdelay 0")
+  );
+});
+
+test("docking terminal below source keeps full-height file sidebar uncovered beside code area", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("file", "a.c");
+  // Dragging solo source onto itself does not show a misleading drop hint
+  await dragPane(p, scene(p, "shell"), pane(p, "source"), 0.5, 0.9);
+  const srcBox = await pane(p, "source").boundingBox();
+  const shellBox = await pane(p, "shell").boundingBox();
+  const sideBox = await p.locator("#sidebar").boundingBox();
+  assert.ok(sideBox && sideBox.width >= 200 && sideBox.height > srcBox.height + 100);
+  // Terminal stays strictly under code area and never covers the right-hand file sidebar
+  assert.ok(shellBox.x + shellBox.width <= sideBox.x + 2, `shell=${JSON.stringify(shellBox)} side=${JSON.stringify(sideBox)}`);
+  assert.ok(Math.abs(srcBox.width - shellBox.width) <= 2);
+  // File sidebar spans full height down to the bottom of the terminal
+  assert.ok(Math.abs((sideBox.y + sideBox.height) - (shellBox.y + shellBox.height)) <= 3);
+  // Switching to solo build scene hides the file sidebar, returning to source restores it full-height
+  await scene(p, "build").click();
+  assert.equal(await p.locator("#sidebar").isVisible(), false);
+  await scene(p, "source").click();
+  assert.equal(await p.locator("#sidebar").isVisible(), true);
+});
+
+test("Git and full-height file sidebar coexist side-by-side and toggle/refresh independently", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("file", "a.c");
+  // Switch to Git scene: source + Git panel + full-height file sidebar all visible together!
+  await scene(p, "git").click();
+  await p.locator("#gitList .gitSplit").waitFor({ state: "visible" });
+  assert.equal(await pane(p, "source").isVisible(), true);
+  assert.equal(await pane(p, "git").isVisible(), true);
+  assert.equal(await p.locator("#sidebar").isVisible(), true);
+  assert.equal(await p.locator('#list [data-action="file"][data-value="a.c"]').isVisible(), true);
+  const gitBox = await pane(p, "git").boundingBox();
+  const sideBox = await p.locator("#sidebar").boundingBox();
+  assert.ok(gitBox.x + gitBox.width <= sideBox.x + 2, `git=${JSON.stringify(gitBox)} side=${JSON.stringify(sideBox)}`);
+  // Ctrl+B toggles only the file sidebar while keeping Git panel open!
+  await p.keyboard.press("Control+b");
+  assert.equal(await p.locator("#sidebar").isVisible(), false);
+  assert.equal(await pane(p, "git").isVisible(), true);
+  await p.keyboard.press("Control+b");
+  assert.equal(await p.locator("#sidebar").isVisible(), true);
+  assert.equal(await pane(p, "git").isVisible(), true);
+});
+
+test("Git source jump paints right overview ruler markers, updates on theme change, and steps between hunks", async t => {
+  const {p, open, click, get} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {".": [{state: " M", name: "a.c"}]};
+    mock.gitWrites = [{op: "stageFiles", items: [{state: "M ", name: "a.c"}]}];
+    mock.longFile = [
+      "l1", "l2_mod", "l3", "l4", "l5",
+      "l6_add", "l7", "l8", "l9", "l10"
+    ].join("\n");
+    mock.gitDiff = [
+      "@@ -1,3 +1,3 @@", " l1", "-l2_old", "+l2_mod", " l3",
+      "@@ -5,2 +5,3 @@", " l5", "+l6_add", " l7",
+      "@@ -9,3 +10,1 @@", " l10", "-l11_del", "-l12_del", ""
+    ].join("\n");
+  });
+  await click("git");
+  await click("work");
+  await click("gitSource");
+  const getOverview = () => p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    const css = getComputedStyle(document.body);
+    return {
+      addVar: css.getPropertyValue("--git-add-edge").trim(),
+      delVar: css.getPropertyValue("--git-del-edge").trim(),
+      canvas: !!document.querySelector("#editor canvas.decorationsOverviewRuler")?.width,
+      marks: ed.getModel().getAllDecorations()
+        .filter(d => d.options.linesDecorationsClassName?.startsWith("gitSource"))
+        .map(d => ({
+          line: d.range.startLineNumber,
+          cls: d.options.linesDecorationsClassName,
+          color: d.options.overviewRuler?.color || "",
+          pos: d.options.overviewRuler?.position || 0,
+        }))
+        .sort((a, b) => a.line - b.line || a.cls.localeCompare(b.cls)),
+    };
+  });
+  const first = await getOverview();
+  assert.equal(first.canvas, true);
+  assert.deepEqual(first.marks, [
+    { line: 2, cls: "gitSourceAdded", color: first.addVar, pos: 1 },
+    { line: 2, cls: "gitSourceDeleted", color: first.delVar, pos: 4 },
+    { line: 6, cls: "gitSourceAdded", color: first.addVar, pos: 7 },
+    { line: 10, cls: "gitSourceDeletedEnd", color: first.delVar, pos: 7 },
+  ]);
+  await p.locator("#crumbGitNav").waitFor({ state: "visible" });
+  assert.equal(await p.innerText("#crumbGitCount"), "1/3 处修改");
+  // Step forward across all 3 hunks and wrap back
+  await click("nextGitChange");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 6);
+  assert.equal(await p.innerText("#crumbGitCount"), "2/3 处修改");
+  await p.keyboard.press("Alt+F5");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 10);
+  assert.equal(await p.innerText("#crumbGitCount"), "3/3 处修改");
+  await p.keyboard.press("Shift+Alt+F5");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 6);
+  // Toggling light/dark theme refreshes overview ruler colors to the new CSS tokens
+  await click("theme");
+  const afterTheme = await getOverview();
+  assert.notEqual(afterTheme.addVar, first.addVar);
+  assert.equal(afterTheme.marks[0].color, afterTheme.addVar);
+  assert.equal(afterTheme.marks[1].color, afterTheme.delVar);
+  // Staging clears both overview ruler markers and hunk navigation pill
+  await click("stageFiles");
+  await get("unstageFiles").waitFor();
+  assert.equal(await p.locator("#crumbGitNav").count(), 0);
+  assert.deepEqual((await getOverview()).marks, []);
+});
+
+test("dark theme selection stays legible over Git diff lines and full-file diff toggles VS Code side-by-side view", async t => {
+  const {p, open, click, current} = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {".": [{state: " M", name: "a.c"}]};
+    mock.longFile = "int keep1 = 1;\nint keep2 = 2;\nint changed = 42;\nint keep4 = 4;\n";
+    mock.gitDiff = [
+      "@@ -1,4 +1,4 @@",
+      " int keep1 = 1;",
+      " int keep2 = 2;",
+      "-int changed = 0;",
+      "+int changed = 42;",
+      " int keep4 = 4;",
+      ""
+    ].join("\n");
+    mock.gitFullDiff = {
+      original: "int keep1 = 1;\nint keep2 = 2;\nint changed = 0;\nint keep4 = 4;\n",
+      modified: "int keep1 = 1;\nint keep2 = 2;\nint changed = 42;\nint keep4 = 4;\n",
+      originalLabel: "HEAD",
+      modifiedLabel: "工作区",
+    };
+  });
+  // Ensure dark contrast mode (hc-black base) is active and open Git diff tab
+  if (!(await p.evaluate(() => document.body.classList.contains("dark")))) await click("theme");
+  await click("git");
+  await click("work");
+  // Select across normal, deleted and added diff lines and verify text is NOT forced to black & selection sits on top
+  await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    ed.setSelection(new monaco.Selection(2, 1, 5, 10));
+  });
+  await p.locator("#editor .selected-text").first().waitFor({ state: "attached" });
+  const selCheck = await p.evaluate(() => {
+    const overlays = document.querySelector("#editor .view-overlays");
+    const selEl = document.querySelector("#editor .selected-text");
+    const inlineSelRule = [...document.styleSheets].flatMap(s => {
+      try { return [...s.cssRules]; } catch { return []; }
+    }).find(r => r.selectorText?.includes("inline-selected-text"));
+    return {
+      hasDark: document.body.classList.contains("dark"),
+      overlaysIsolation: overlays ? getComputedStyle(overlays).isolation : "",
+      selZ: selEl ? Number(getComputedStyle(selEl).zIndex) : 0,
+      hasForcedSelectionFg: !!inlineSelRule,
+    };
+  });
+  assert.equal(selCheck.hasDark, true);
+  assert.equal(selCheck.overlaysIsolation, "isolate");
+  assert.ok(selCheck.selZ >= 1, `expected selected-text z-index >= 1, got ${selCheck.selZ}`);
+  assert.equal(selCheck.hasForcedSelectionFg, false);
+
+  // Toggle single-column inline full-file diff via button next to 转到源码
+  await p.locator('#crumb [data-action="toggleFullDiff"]').waitFor({ state: "visible" });
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  const diffState = await p.evaluate(() => {
+    const mod = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("42"));
+    const orig = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("= 0;"));
+    const origBox = orig?.getDomNode()?.getBoundingClientRect();
+    return {
+      hostHidden: document.querySelector("#diffEditorHost").hidden,
+      toggleOn: document.querySelector('#crumb [data-action="toggleFullDiff"]')?.classList.contains("on"),
+      navText: document.querySelector("#crumbGitNav")?.textContent?.trim() || "",
+      origVal: orig?.getValue() || "",
+      modVal: mod?.getValue() || "",
+      origWidth: origBox ? origBox.width : 0,
+      modWidth: mod?.getDomNode()?.getBoundingClientRect()?.width || 0,
+      lang: mod?.getModel()?.getLanguageId() || "",
+      line: mod?.getPosition()?.lineNumber || 0,
+    };
+  });
+  assert.equal(diffState.hostHidden, false);
+  assert.equal(diffState.toggleOn, true);
+  assert.match(diffState.navText, /HEAD ↔ 工作区/);
+  assert.match(diffState.origVal, /int changed = 0;/);
+  assert.match(diffState.modVal, /int changed = 42;/);
+  assert.ok(diffState.origWidth < 80 && diffState.modWidth > diffState.origWidth * 4,
+    `expected inline single-column diff, got orig=${diffState.origWidth} mod=${diffState.modWidth}`);
+  assert.equal(diffState.lang, "cpp");
+  assert.equal(diffState.line, 3);
+
+  // Clicking 转到源码 from full-file diff opens editable source at the exact modified line with overview markers
+  await click("gitSource");
+  assert.equal(await current(), "a.c");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition().lineNumber), 3);
+  assert.equal(await p.evaluate(() => document.querySelector("#diffEditorHost").hidden), true);
+
+  // Returning to the diff tab restores full-file diff, and toggling off returns to unified patch mode
+  await p.keyboard.press("Alt+ArrowLeft");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  await click("toggleFullDiff");
+  assert.equal(await p.evaluate(() => document.querySelector("#diffEditorHost").hidden), true);
+  assert.equal(await p.evaluate(() => document.querySelector('#crumb [data-action="toggleFullDiff"]')?.classList.contains("on")), false);
+});
+
+test("file sidebar moves left/right freely and accepts Git on its right edge or merged inside as tabs", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("file", "a.c");
+  await scene(p, "git").click();
+  await p.locator("#gitList .gitSplit").waitFor({ state: "visible" });
+
+  // 1. Drag empty area of #panel header (not just the text "文件") to the left -> moves file sidebar to the left
+  await dragPane(p, p.locator("#panel"), p.locator("#workspaceShell"), 0.12, 0.5);
+  let sideBox = await p.locator("#sidebar").boundingBox();
+  let wsBox = await p.locator("#workspace").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= wsBox.x + 8, `expected sidebar left of workspace: side=${JSON.stringify(sideBox)} ws=${JSON.stringify(wsBox)}`);
+
+  // Drag file sidebar between source and right-hand Git -> [source | files | Git]
+  const srcBefore = await pane(p, "source").boundingBox();
+  const gitBefore = await pane(p, "git").boundingBox();
+  const panelMid = await p.locator("#panel").boundingBox();
+  await p.mouse.move(panelMid.x + panelMid.width * 0.5, panelMid.y + panelMid.height / 2);
+  await p.mouse.down();
+  await p.mouse.move((srcBefore.x + srcBefore.width + gitBefore.x) / 2, srcBefore.y + srcBefore.height / 2, { steps: 8 });
+  await p.mouse.up();
+  await p.locator("#gitSideHost").waitFor({ state: "visible" });
+  sideBox = await p.locator("#sidebar").boundingBox();
+  let gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  let srcBoxNow = await pane(p, "source").boundingBox();
+  assert.ok(srcBoxNow.x + srcBoxNow.width <= sideBox.x + 8 && sideBox.x + sideBox.width <= gitSideBox.x + 8,
+    `expected [source | files | Git]: src=${JSON.stringify(srcBoxNow)} side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
+
+  // While Git is on the right of files ([source | files | Git]), dragging files to the left of source keeps Git on the RIGHT -> [files | source | Git]
+  await dragPane(p, p.locator("#panel"), p.locator("#workspaceShell"), 0.12, 0.5);
+  sideBox = await p.locator("#sidebar").boundingBox();
+  srcBoxNow = await pane(p, "source").boundingBox();
+  gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= srcBoxNow.x + 8 && srcBoxNow.x + srcBoxNow.width <= gitSideBox.x + 8,
+    `expected Git to stay right when files moves left: side=${JSON.stringify(sideBox)} src=${JSON.stringify(srcBoxNow)} git=${JSON.stringify(gitSideBox)}`);
+
+  // Move file sidebar back between source and Git -> [source | files | Git]
+  await dragPane(p, p.locator("#panel"), p.locator("#sourcePane"), 0.92, 0.5);
+  sideBox = await p.locator("#sidebar").boundingBox();
+  gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= gitSideBox.x + 8, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
+  assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
+
+  // 3. Hovering right half of file list body shows right-split hint (not header tab slot); hovering header tab slot shows compact tab-slot hint and merges into [文件 | Git]
+  const gitHeadBox = await p.locator('#gitSideHead [data-drag="git"]').boundingBox();
+  const sbBox = await p.locator("#sidebar").boundingBox();
+  const panelBox = await p.locator("#panel").boundingBox();
+  const headingBox = await p.locator("#panel .fileHeading").boundingBox();
+  await p.mouse.move(gitHeadBox.x + gitHeadBox.width / 2, gitHeadBox.y + gitHeadBox.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(sbBox.x + sbBox.width * 0.6, sbBox.y + sbBox.height * 0.4, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const bodyHint = await p.locator("#dropHint").boundingBox();
+  assert.ok(bodyHint.height > panelBox.height * 4, `expected full-height right-split hint on body, got ${JSON.stringify(bodyHint)}`);
+  await p.mouse.move(headingBox.x + headingBox.width + 20, panelBox.y + panelBox.height / 2, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const hintInfo = await p.evaluate(() => {
+    const h = document.querySelector("#dropHint");
+    const r = h.getBoundingClientRect();
+    return { text: h.textContent, width: r.width, height: r.height, top: r.top, bottom: r.bottom };
+  });
+  assert.equal(hintInfo.text, "");
+  assert.ok(hintInfo.height <= panelBox.height + 2 && hintInfo.top >= panelBox.y - 2 && hintInfo.width <= 90,
+    `expected compact header tab-slot hint, got ${JSON.stringify(hintInfo)} vs panel ${JSON.stringify(panelBox)}`);
+  await p.mouse.up();
+  await p.locator('#panel .sidebarTab[data-value="git"]').waitFor({ state: "visible" });
+  assert.equal(await p.locator("#gitSideHost").isVisible(), false);
+  assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
+  assert.equal(await p.locator("#list").isVisible(), false);
+
+  // Switch between 文件 and Git tabs inside the sidebar
+  await p.locator('#panel .sidebarTab[data-value="tree"]').click();
+  assert.equal(await p.locator("#list").isVisible(), true);
+  assert.equal(await p.locator("#gitSidebar").isVisible(), false);
+  await p.locator('#panel .sidebarTab[data-value="git"]').click();
+  assert.equal(await p.locator("#gitSidebar").isVisible(), true);
+  assert.equal(await p.locator("#list").isVisible(), false);
+
+  // 4. Drag Git tab back out onto source left edge -> Git keeps compact ~300px sidebar width (not 50% of screen!)
+  await dragPane(p, p.locator('#panel .sidebarTab[data-value="git"]'), pane(p, "source"), 0.1, 0.5);
+  await p.locator('#panel .fileHeading').waitFor({ state: "visible" });
+  assert.equal(await pane(p, "git").isVisible(), true);
+  assert.equal(await p.locator("#list").isVisible(), true);
+  const leftGitBox = await pane(p, "git").boundingBox();
+  const rightSrcBox = await pane(p, "source").boundingBox();
+  assert.ok(leftGitBox.width <= 380 && rightSrcBox.width > leftGitBox.width * 1.5,
+    `expected compact Git width on left of source, got git=${JSON.stringify(leftGitBox)} source=${JSON.stringify(rightSrcBox)}`);
+});

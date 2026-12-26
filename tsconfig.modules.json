@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "types": []
+  },
+  "include": [
+    "web/env.d.ts",
+    "web/protocol.ts",
+    "web/dom.ts",
+    "web/ipc.ts",
+    "web/editor-theme.ts",
+    "web/project-menu.ts",
+    "web/diagnostics-modal.ts",
+    "web/search-panel.ts",
+    "web/build-manager.ts",
+    "web/terminal-manager.ts",
+    "web/serial-manager.ts",
+    "web/git-popups.ts"
+  ]
+}

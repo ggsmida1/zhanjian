@@ -81,6 +81,10 @@ try {
     }
 
     if (-not $SkipTests) {
+        Invoke-Step "校验 Python 宿主脚本打包同步" {
+            python scripts/bundle-host.py --check
+        }
+
         Invoke-Step "运行 Python 单元测试" {
             python -m unittest discover tests -v
         }
@@ -103,8 +107,8 @@ try {
         if (-not $SkipPlaywright) {
             Invoke-Step "运行全量 Playwright UI 回归测试" {
                 $globalRoot = (npm root -g).Trim()
-                $env:NODE_PATH = $globalRoot
-                node --test tests/ui.cjs
+                if (-not $env:NODE_PATH) { $env:NODE_PATH = $globalRoot }
+                node --test tests/ui/*.test.cjs
             }
         }
     }
