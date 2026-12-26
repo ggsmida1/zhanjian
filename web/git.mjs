@@ -378,9 +378,9 @@ export function createGitPanel({
       (g.parentRoot ? btn("parentGit", "打开上级仓库", "FolderOpen", "row", g.parentRoot) : "") +
       (!g.repos.length && g.discovered && !g.parentRoot
         ? cap("请打开包含 .git 或 .repo 的目录，或先打开目标源码，再刷新 Git。") : "") +
-      (g.repos.length > 1 ? btn("gitFilter", g.filtered ? "显示全部仓库" : "只看改动和失败", "ListFilter", "row") : "") +
+      (g.repos.length > 1 ? btn("gitFilter", g.filtered ? "显示全部仓库" : "只看改动和失败", "ListFilter", "row" + (g.filtered ? " on" : "")).replace("<button ", '<button aria-pressed="' + Boolean(g.filtered) + '" ') : "") +
       (g.repos.length > 1 && (g.staged > 0 || g.stagedOnly)
-        ? btn("gitStaged", g.stagedOnly ? "退出已暂存筛选" : "只看已暂存的仓库（" + g.stagedRepos + "）", "Check", "row") : "") +
+        ? btn("gitStaged", g.stagedOnly ? "退出已暂存筛选" : "只看已暂存的仓库（" + g.stagedRepos + "）", "Check", "row" + (g.stagedOnly ? " on" : "")).replace("<button ", '<button aria-pressed="' + Boolean(g.stagedOnly) + '" ') : "") +
       (hasFilter && !anyVisible
         ? cap(g.done < g.repos.length ? "目前没有匹配项，仍有仓库未查完。" : "已查仓库中没有匹配项。") : "");
   }

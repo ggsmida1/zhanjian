@@ -308,7 +308,7 @@ function head() {
       fill +
       btn("search", "找文件　Ctrl P", "Search", "topSearch", "搜索 Ctrl+P · 上次结果 Ctrl+Shift+F · 下一条 F4 · 上一条 Shift+F4") +
       btn("diagnostics", "", "ScrollText", "", "工作台资源与会话状态诊断") +
-      btn("palette", "", "Palette", ocean ? "on" : "", ocean ? "切换到高对比度黑色" : "切换到深海蓝") +
+      btn("palette", "", "Palette", ocean ? "on" : "", ocean ? "切换到高对比度黑色" : "切换到深海蓝").replace("<button ", '<button aria-pressed="' + Boolean(ocean) + '" ') +
       btn("theme", "", dark ? "Sun" : "Moon", "", dark ? "切换到清冽雾灰主题" : "切换到高对比度黑色主题") +
       btn(
         "toggle",
@@ -316,7 +316,7 @@ function head() {
         left ? "PanelLeft" : "PanelRight",
         side && w && (dock.visible("source") || dock.visible("git")) ? "on" : "",
         "侧栏 Ctrl+B",
-      ),
+      ).replace("<button ", '<button aria-pressed="' + Boolean(side && w && (dock.visible("source") || dock.visible("git"))) + '" '),
   );
   const projectButton = $("top").querySelector('[data-action="projects"]');
   projectButton?.setAttribute("aria-haspopup", "dialog");
@@ -1270,7 +1270,7 @@ function closeTab(i, discard = false) {
   if (f.busy) return notify("正在保存，请稍后关闭文件");
   if (f.dirty && !discard) {
     // Escape and Cancel should return typing to the editor, not the close button.
-    ed.focus();
+    activeEditor().focus();
     return form(
       "放弃未保存的修改？",
       "<p>" + esc(f.path) + "</p>",

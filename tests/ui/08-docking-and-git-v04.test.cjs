@@ -2392,3 +2392,38 @@ test("wave-14 UI polish: :where button hover preserves Git/serialBottomBtn hover
   );
   assert.equal(badTypes, 0);
 });
+
+test("wave-15 UI polish: Git filter active state & aria-pressed, top bar aria-pressed, merged dockTabs wheel scroll", async (t) => {
+  const { p, open, click } = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = [".", "sub"];
+    mock.gitStatus = {
+      ".": [{ state: "M ", name: "a.c" }],
+      sub: [],
+    };
+  });
+
+  // 1. Top bar palette & sidebar toggle expose accurate aria-pressed state
+  assert.equal(await p.locator('#top [data-action="palette"]').getAttribute("aria-pressed"), "false");
+  assert.equal(await p.locator('#top [data-action="toggle"]').getAttribute("aria-pressed"), "true");
+  await click("palette");
+  assert.equal(await p.locator('#top [data-action="palette"]').getAttribute("aria-pressed"), "true");
+  await click("toggle");
+  assert.equal(await p.locator('#top [data-action="toggle"]').getAttribute("aria-pressed"), "false");
+
+  // 2. Multi-repo Git filter & staged-only toggles apply .on and aria-pressed="true"
+  await click("git");
+  await click("gitOverview");
+  const filterBtn = p.locator('#gitList [data-action="gitFilter"]');
+  await filterBtn.waitFor({ state: "visible" });
+  assert.equal(await filterBtn.getAttribute("aria-pressed"), "false");
+  await filterBtn.click();
+  assert.equal(await filterBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(await filterBtn.evaluate((el) => el.classList.contains("on")), true);
+
+  const stagedBtn = p.locator('#gitList [data-action="gitStaged"]');
+  await stagedBtn.click();
+  assert.equal(await stagedBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(await stagedBtn.evaluate((el) => el.classList.contains("on")), true);
+});

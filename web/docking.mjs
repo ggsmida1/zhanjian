@@ -550,6 +550,18 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     if (!title || e.target.closest(".dockControl") || !canChange()) return;
     maximize(title.dataset.drag);
   };
+  chrome.addEventListener(
+    "wheel",
+    (e) => {
+      const stripTabs = e.target.closest(".dockTabs");
+      if (!stripTabs || stripTabs.scrollWidth <= stripTabs.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        stripTabs.scrollLeft += e.deltaY;
+      }
+    },
+    { passive: false },
+  );
   chrome.onkeydown = (e) => {
     const el = e.target;
     if (!el.split || !canChange()) return;
