@@ -1903,3 +1903,51 @@ test("wave-5 UI polish: sidebarTab dark tab style, git log keeps date unclipped,
   });
   assert.ok(closeOpacity > 0.5, `expected active shell close button opacity > 0.5, got ${closeOpacity}`);
 });
+
+test("wave-6 UI polish: Ctrl+Tab closes stale outline popup, middle-click guarded & prevents autoscroll, find widget themed in Ocean", async (t) => {
+  const { p, open, click } = await app(t);
+  await p.evaluate(() => {
+    localStorage.setItem("theme", JSON.stringify("ocean"));
+  });
+  await p.reload();
+  await open();
+  await click("file", "a.c");
+  await click("file", "b.c");
+
+  // 1. Ctrl+Tab closes any stale Outline #gitPopup opened on the previous file
+  await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    ed.setValue("int foo(void) { return 1; }\n");
+  });
+  await click("outline");
+  await p.locator("#gitPopup").waitFor({ state: "visible" });
+  await p.keyboard.press("Control+Tab");
+  await p.locator("#gitPopup").waitFor({ state: "hidden" });
+
+  // 2. Middle mousedown on a tab calls preventDefault (prevents Windows autoscroll icon flash)
+  const prevented = await p.evaluate(() => {
+    const tab = document.querySelector("#tabs .tab");
+    const ev = new MouseEvent("mousedown", { button: 1, bubbles: true, cancelable: true });
+    tab.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  assert.equal(prevented, true);
+
+  // 3. Middle auxclick is ignored while a modal <dialog> is open
+  const tabsBefore = await p.locator("#tabs .tab").count();
+  await click("diagnostics");
+  await p.locator("#dialog[open]").waitFor({ state: "visible" });
+  await p.evaluate(() => {
+    const tab = document.querySelector("#tabs .tab");
+    tab.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }));
+  });
+  assert.equal(await p.locator("#tabs .tab").count(), tabsBefore);
+  await p.keyboard.press("Escape");
+
+  // 4. Monaco Find Widget in Ocean theme uses Ocean surface background (#111d28 = rgb(17, 29, 40)), not generic #252526
+  await p.locator("#editor .view-lines").click();
+  await p.keyboard.press("Control+f");
+  await p.locator("#editor .find-widget.visible").waitFor({ state: "visible" });
+  const findBg = await p.evaluate(() => getComputedStyle(document.querySelector("#editor .find-widget")).backgroundColor);
+  assert.equal(findBg, "rgb(17, 29, 40)");
+});

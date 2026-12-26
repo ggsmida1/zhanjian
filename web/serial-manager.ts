@@ -438,8 +438,9 @@ export function createSerialManager(deps: SerialManagerDeps) {
       theme: ioTheme(),
     });
     const fit = new FitAddon();
-    const el = document.createElement("div");
-    const bottomBtn = document.createElement("button");
+    const doc: Document = host.ownerDocument;
+    const el = doc.createElement("div");
+    const bottomBtn = doc.createElement("button");
     bottomBtn.type = "button";
     bottomBtn.className = "serialBottomBtn";
     bottomBtn.textContent = "↓ 回到底部";
@@ -568,8 +569,9 @@ export function createSerialManager(deps: SerialManagerDeps) {
             ghost.textContent = preview.length > 48 ? preview.slice(0, 48) + "…" : preview;
             doc.body.append(ghost);
           }
-          ghost!.style.left = ev.clientX + 12 + "px";
-          ghost!.style.top = ev.clientY + 12 + "px";
+          if (!ghost) return;
+          ghost.style.left = Math.max(6, Math.min(ev.clientX + 12, win.innerWidth - ghost.offsetWidth - 8)) + "px";
+          ghost.style.top = Math.max(6, Math.min(ev.clientY + 12, win.innerHeight - ghost.offsetHeight - 8)) + "px";
           const hit = doc.elementFromPoint(ev.clientX, ev.clientY);
           getSerialLog().scratch?.classList.toggle(
             "dropActive",

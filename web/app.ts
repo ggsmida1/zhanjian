@@ -607,6 +607,7 @@ function fileProblem(f) {
 function showFile(f, line = 0, column = 1, result = null) {
   if (f?.lazy) return openFile(f.path).catch(notify);
   nextTabRequest();
+  closeGitPopup();
   if (resultToast && toastTimer === resultToast) $("toast").textContent = "";
   resultToast = null;
   if (w.file && ed.getModel() === w.file.m && !w.file.fullDiffActive) {
@@ -2622,7 +2623,7 @@ function dispatchClick(e) {
   if (b) action(b.dataset.action, b.dataset.value, b).catch(notify);
 }
 function dispatchAuxClick(e) {
-  if (e.button !== 1 || (dialog.open && e.target.ownerDocument !== document)) return;
+  if (e.button !== 1 || dialog.open || switchingBranch) return;
   const tab = e.target.closest("#tabs .tab");
   if (tab && w) {
     const btnEl = tab.querySelector('[data-action="tab"]');
@@ -2633,7 +2634,7 @@ function dispatchAuxClick(e) {
     return;
   }
   const sess = e.target.closest("#bar .sessionTab");
-  if (sess && !switchingBranch) {
+  if (sess) {
     const btnEl = sess.querySelector('[data-action="session"]');
     if (btnEl) {
       e.preventDefault();
@@ -2641,6 +2642,10 @@ function dispatchAuxClick(e) {
     }
   }
 }
+function preventMiddleAutoscroll(e) {
+  if (e.button === 1 && e.target.closest?.("#tabs .tab, #bar .sessionTab")) e.preventDefault();
+}
+document.addEventListener("mousedown", preventMiddleAutoscroll);
 document.addEventListener("click", dispatchClick);
 document.addEventListener("auxclick", dispatchAuxClick);
 document.addEventListener("keydown", dispatchKey, true);
@@ -2697,7 +2702,7 @@ function dispatchKey(e) {
     }
     if (e.target.closest(".xterm") || e.metaKey || e.keyCode === 229) return;
     if (e.ctrlKey && !e.altKey && e.key === "Tab" && w?.tabs?.length > 1 &&
-        !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
+        !inputTarget.closest("input:not(#gitPopup input), select, textarea:not(.inputarea)")) {
       e.preventDefault();
       e.stopPropagation();
       const idx = w.tabs.indexOf(w.file);
@@ -2967,6 +2972,7 @@ function attachWindow(win, id) {
   doc.body.inert = dialog.open;
   invoke("set_window_theme", { dark, ocean }).catch(() => {});
   doc.body.style.cssText = document.body.style.cssText;
+  doc.addEventListener("mousedown", preventMiddleAutoscroll);
   doc.addEventListener("click", dispatchClick);
   doc.addEventListener("auxclick", dispatchAuxClick);
   doc.addEventListener("keydown", dispatchKey, true);
@@ -2974,6 +2980,7 @@ function attachWindow(win, id) {
   const reg = id === "source" ? registerWindow(Object.assign(win,{vscodeWindowId:++windowNumber})) : null;
   const restoreEditor = id === "source" ? floatEditor(doc) : null;
   return () => {
+    doc.removeEventListener("mousedown", preventMiddleAutoscroll);
     doc.removeEventListener("click", dispatchClick);
     doc.removeEventListener("auxclick", dispatchAuxClick);
     doc.removeEventListener("keydown", dispatchKey, true);

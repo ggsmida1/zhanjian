@@ -189,6 +189,20 @@ export function applyWorkbenchTheme(
       focusBorder: css.getPropertyValue("--accent").trim(),
       "editor.lineHighlightBackground": css.getPropertyValue("--editor-line-highlight").trim(),
       "editor.lineHighlightBorder": "#00000000",
+      "editorWidget.background": ocean
+        ? css.getPropertyValue("--soft").trim()
+        : dark
+          ? "#09141a"
+          : css.getPropertyValue("--soft").trim(),
+      "editorWidget.foreground": css.getPropertyValue("--ink").trim(),
+      "editorWidget.border": dark && !ocean
+        ? css.getPropertyValue("--accent").trim()
+        : css.getPropertyValue("--line").trim(),
+      "input.background": css.getPropertyValue("--bg").trim(),
+      "input.foreground": css.getPropertyValue("--ink").trim(),
+      "input.border": css.getPropertyValue("--line").trim(),
+      "editor.findMatchBackground": dark ? "#55d6f555" : "#526eab44",
+      "editor.findMatchHighlightBackground": css.getPropertyValue("--selection-highlight").trim(),
       "editorOverviewRuler.background": css.getPropertyValue("--bg").trim(),
       "editorOverviewRuler.border": css.getPropertyValue("--line").trim(),
       "scrollbarSlider.background": dark ? "#7c95a630" : "#526eab26",
