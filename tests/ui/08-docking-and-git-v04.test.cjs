@@ -2427,3 +2427,49 @@ test("wave-15 UI polish: Git filter active state & aria-pressed, top bar aria-pr
   assert.equal(await stagedBtn.getAttribute("aria-pressed"), "true");
   assert.equal(await stagedBtn.evaluate((el) => el.classList.contains("on")), true);
 });
+
+test("wave-16 accessibility & WCAG AA: Fog Light --sub meets >= 4.5:1 contrast on --frame, all serial/build inputs carry accessible labels", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await p.evaluate(() => {
+    localStorage.setItem("theme", JSON.stringify("fog"));
+    localStorage.setItem("dark", JSON.stringify(false));
+  });
+  await p.reload();
+  await open();
+
+  // 1. Fog Light --sub vs --frame meets WCAG AA >= 4.5:1
+  const fogContrast = await p.evaluate(() => {
+    const parse = (hex) => {
+      const n = parseInt(hex.replace("#", ""), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    };
+    const lum = ([r, g, b]) => {
+      const f = (v) => ((v /= 255) <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const cs = getComputedStyle(document.body);
+    const l1 = lum(parse(cs.getPropertyValue("--frame").trim()));
+    const l2 = lum(parse(cs.getPropertyValue("--sub").trim()));
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  });
+  assert.ok(fogContrast >= 4.5, `expected Fog Light --sub on --frame >= 4.5:1, got ${fogContrast.toFixed(2)}`);
+
+  // 2. Build custom command textarea carries aria-label
+  await scene(p, "build").click();
+  await click("build");
+  assert.ok(await p.locator('#dialog textarea[name="command"]').getAttribute("aria-label"));
+  await p.keyboard.press("Escape");
+
+  // 3. Connected serial send input, EOL select, and highlights textarea carry aria-labels
+  await scene(p, "serial").click();
+  await click("ports");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await release("connect");
+  await click("serialBar");
+  assert.ok(await p.locator("#send #line").getAttribute("aria-label"));
+  assert.ok(await p.locator("#send #eol").getAttribute("aria-label"));
+  await click("serialHighlights");
+  assert.ok(await p.locator("#dialog #serialHighlightInput").getAttribute("aria-label"));
+  await p.keyboard.press("Escape");
+});

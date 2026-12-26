@@ -207,7 +207,7 @@ export function createBuildController(deps: BuildControllerDeps) {
         esc(address(x)) +
         "<br>" +
         (x.host ? "独立 bash -lc" : "本地 PowerShell") +
-        ' · 先保存改动。关闭输出不会终止任务。</p><textarea name=command rows=5 required placeholder="输入完整构建命令，包括所需的环境初始化"></textarea>' +
+        ' · 先保存改动。关闭输出不会终止任务。</p><textarea name=command aria-label="构建命令" rows=5 required placeholder="输入完整构建命令，包括所需的环境初始化"></textarea>' +
         (hist.length
           ? '<div class="buildHistory"><small class="dim">本工程近期自定义命令（点击填入）</small>' +
             hist.map((c, i) => btn("pickBuildCmd", c, "History", "row", c, String(i))).join("") +

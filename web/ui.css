@@ -45,7 +45,7 @@
   --mono-font: "Maple Mono CN", "Fullwidth Fallback", "Cascadia Mono", Consolas, MiSans, monospace;
   --terminal-font: "Maple Mono NF CN", var(--mono-font);
   --log-font: "Sarasa Mono SC", var(--mono-font);
-  --sub: #68768a;
+  --sub: #566478;
   --ink: #283548;
   --line: #d7e0eb;
   --accent: #526eab;

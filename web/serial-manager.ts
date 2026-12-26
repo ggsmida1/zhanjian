@@ -117,7 +117,7 @@ export function createSerialManager(deps: SerialManagerDeps) {
         esc(s.port) +
         " · " +
         esc(s.name) +
-        '</small><input class=grow id=line placeholder="输入整行串口文本"><select id=eol style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
+        '</small><input class=grow id=line aria-label="串口发送文本" placeholder="输入整行串口文本"><select id=eol aria-label="换行符" style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
         '<label class="serialEcho" title="本地回显已发送指令（适合 U-Boot 或无远程回显的原始串口）"><input type="checkbox" id="serialEcho"' +
         (serialEchoOn ? " checked" : "") +
         ">回显</label>" +

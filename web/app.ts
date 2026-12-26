@@ -2216,7 +2216,7 @@ async function action(a, v = "", trigger = null) {
         '<div class="line">' +
         btn("serialHighlightPreset", "填入 BSP 常用预设", "Palette", "dialogActionBtn") +
         '</div>' +
-        '<textarea id="serialHighlightInput" name="rules" rows="7" spellcheck="false" placeholder="red:panic&#10;red:avc: denied&#10;amber:timeout">' +
+        '<textarea id="serialHighlightInput" name="rules" aria-label="串口关键词高亮规则" rows="7" spellcheck="false" placeholder="red:panic&#10;red:avc: denied&#10;amber:timeout">' +
         esc(initial) +
         "</textarea>",
       "保存规则",
