@@ -207,7 +207,7 @@ export function createBuildController(deps: BuildControllerDeps) {
         esc(address(x)) +
         "<br>" +
         (x.host ? "独立 bash -lc" : "本地 PowerShell") +
-        ' · 先保存改动。关闭输出不会终止任务。</p><textarea name=command aria-label="构建命令" rows=5 required placeholder="输入完整构建命令，包括所需的环境初始化"></textarea>' +
+        ' · 先保存改动。关闭输出不会终止任务。</p><textarea name=command aria-label="构建命令" rows=5 required placeholder="输入完整构建命令，包括所需的环境初始化（Ctrl+Enter 运行）"></textarea>' +
         (hist.length
           ? '<div class="buildHistory"><small class="dim">本工程近期自定义命令（点击填入）</small>' +
             hist.map((c, i) => btn("pickBuildCmd", c, "History", "row", c, String(i))).join("") +
@@ -220,14 +220,22 @@ export function createBuildController(deps: BuildControllerDeps) {
         return startBuild(x, null, d.command);
       },
     );
+    const cmdArea = dialog.querySelector<HTMLTextAreaElement>("textarea[name=command]");
+    if (cmdArea) {
+      cmdArea.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          dialog.querySelector<HTMLFormElement>("form")?.requestSubmit();
+        }
+      });
+    }
     for (const el of dialog.querySelectorAll<HTMLElement>('[data-action="pickBuildCmd"]')) {
       el.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const area = dialog.querySelector<HTMLTextAreaElement>("textarea[name=command]");
-        if (area) {
-          area.value = hist[+(el.dataset.value || 0)] || "";
-          area.focus();
+        if (cmdArea) {
+          cmdArea.value = hist[+(el.dataset.value || 0)] || "";
+          cmdArea.focus();
         }
       };
     }

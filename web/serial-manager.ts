@@ -890,12 +890,22 @@ export function createSerialManager(deps: SerialManagerDeps) {
     };
     const w = getWorkspace();
     if (w && s.key !== identity(w)) {
-      return form(
+      form(
         "跨工程发送",
         "<p>发送到 " + esc(s.name + " · " + s.port) + "，确认目标设备正确？</p>",
         "确认发送",
         act,
       );
+      dialog.addEventListener(
+        "close",
+        () => {
+          if (!dialog.open && input.isConnected && getSerial() === s && getDock().visible("serial")) {
+            queueMicrotask(() => input.focus());
+          }
+        },
+        { once: true },
+      );
+      return;
     }
     await act().catch((e) => notify(e, true));
   }

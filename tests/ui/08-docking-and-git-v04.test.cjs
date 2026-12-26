@@ -3724,3 +3724,57 @@ test("wave-40 filtering Outline, Repo Picker & Branch Picker moves .chosen highl
   await p.fill("#gitPopup input", "ven");
   assert.ok((await p.locator("#gitPopup .gitChoices .row.chosen").innerText()).includes("vendor"), "filtered Repo Picker .chosen must highlight first match");
 });
+
+test("wave-41 font zoom & Alt+Z work without an open project, Ctrl+S/Ctrl+G on Welcome do not open project modal, Ctrl+Enter submits build/serial-highlight textareas, and stale tab click is safe", async (t) => {
+  const ui = await app(t);
+  const { p, open, release } = ui;
+
+  // 1. On Welcome screen (no workspace): Ctrl+= zooms font, Alt+Z toggles wordWrap, Ctrl+S does NOT open folder modal
+  await p.locator("#hero").waitFor();
+  const sizeBefore = Number(await p.evaluate(() => localStorage.getItem("editorFontSize") || "16"));
+  await p.keyboard.press("Control+=");
+  const sizeAfter = Number(await p.evaluate(() => localStorage.getItem("editorFontSize") || "16"));
+  assert.equal(sizeAfter, sizeBefore + 1, "Ctrl+= must zoom font even when no workspace is open");
+  await p.keyboard.press("Control+0");
+  assert.equal(await p.evaluate(() => localStorage.getItem("editorFontSize")), "16");
+  await p.keyboard.press("Control+s");
+  assert.equal(await p.evaluate(() => document.getElementById("dialog").open), false, "Ctrl+S on Welcome must not open folder dialog");
+  await p.keyboard.press("Control+g");
+  assert.equal(await p.evaluate(() => document.getElementById("dialog").open), false, "Ctrl+G on Welcome must not open folder dialog");
+
+  // 2. Ctrl+Enter submits custom build command textarea
+  await open();
+  await scene(p, "build").click();
+  await p.locator('#buildPane .logBar [data-action="build"]').evaluate((b) => b.click());
+  const cmdArea = p.locator('dialog[open] textarea[name="command"]');
+  await cmdArea.fill("make -j8");
+  await cmdArea.press("Control+Enter");
+  await p.locator("dialog[open]").waitFor({ state: "detached" }).catch(() => {});
+  assert.equal(await p.evaluate(() => document.getElementById("dialog").open), false, "Ctrl+Enter in build textarea must submit form");
+
+  // 3. Ctrl+Enter submits Serial Highlights modal textarea
+  await p.evaluate(() => { mock.portsList = ["COM7"]; });
+  await scene(p, "serial").click();
+  await p.locator('[data-action="serialRefreshPorts"]').click();
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  await p.locator('#serialPane [data-action="serialHighlights"]').click();
+  const hlArea = p.locator("#serialHighlightInput");
+  await hlArea.fill("red:panic");
+  await hlArea.press("Control+Enter");
+  assert.equal(await p.evaluate(() => document.getElementById("dialog").open), false, "Ctrl+Enter in serialHighlights textarea must save rules");
+  assert.ok((await p.evaluate(() => localStorage.getItem("serialHighlights") || "")).includes("panic"));
+
+  // 4. Stale out-of-bounds tab action does not blank active editor to Welcome
+  await scene(p, "source").click();
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+  await p.evaluate(() => {
+    const b = document.createElement("button");
+    b.dataset.action = "tab";
+    b.dataset.value = "999";
+    document.body.append(b);
+    b.click();
+    b.remove();
+  });
+  assert.equal(await p.locator("#welcome").isHidden(), true, "stale tab action must not blank active editor to Welcome");
+});

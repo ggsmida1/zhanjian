@@ -89,7 +89,7 @@ dialog.addEventListener("submit", async (e) => {
   const fn = formHandler, origin = e.target as HTMLFormElement;
   if (!fn) return;
   const el = origin.querySelector<HTMLButtonElement & { submission?: symbol }>("[type=submit]");
-  if (el.disabled) return;
+  if (!el || el.disabled) return;
   // Changing a query allows another submission while its predecessor drains.
   const submission = Symbol();
   el.submission = submission;
@@ -443,6 +443,7 @@ function checkReplacementScope() {
   if (!findState.isReplaceRevealed || !findState.searchScope) return;
   // Decorations track edits and multiline boundaries, unlike the initial selection.
   const selection = ed.getSelection();
+  if (!selection) return;
   if (ed.getLineDecorations(selection.startLineNumber)?.some(d =>
     d.options.className === "findScope" && d.range.containsRange(selection))) return;
   findState.change({isReplaceRevealed: false}, false);
@@ -577,7 +578,8 @@ function tabs() {
 function clearStaleSelection() {
   // Old offsets can select unrelated text. Keep the primary caret and scroll.
   const selections = ed.getSelections();
-  if (selections.length > 1 || !selections[0].isEmpty()) ed.setPosition(ed.getPosition());
+  const pos = ed.getPosition();
+  if (selections?.length && pos && (selections.length > 1 || !selections[0].isEmpty())) ed.setPosition(pos);
 }
 // Keep the entire patch searchable, but only paint a window around the
 // viewport. The margin lets short scrolls reuse the current decorations.
@@ -856,15 +858,7 @@ function switchTo(x, save = true) {
   // Older versions stored Git as a file-tree tab. Restore it in its own scene.
   w.side ??= savedSide === "" ? "" : "tree";
   side = w.side;
-  if (switching && savedSide === "git") {
-    if (gitDock === "workspace") dock.select("git");
-    else if (gitDock === "in-files") {
-      side = "tree";
-      sidebarTab = "git";
-    } else {
-      gitSideOpen = true;
-    }
-  }
+  if (switching && savedSide === "git" && gitDock === "workspace") dock.select("git");
   if (gitDock !== "workspace" && !dock.floating("git") && dock.visible("git")) {
     dock.hide("git", true);
   }
@@ -1087,7 +1081,7 @@ async function openFile(path, {
         clearReadStatus(seq);
       }
     }
-    if (x !== w || seq !== tabSeq) return;
+    if (!data || x !== w || seq !== tabSeq) return;
     if (f && (!x.tabs.includes(f) || f.m?.isDisposed())) return;
     if (f?.busy || f?.dirty) throw Error("文件正在编辑，已取消重新读取");
     let txt = data.text ?? "",
@@ -1649,7 +1643,8 @@ function renderGitPanel() {
     if (repo !== previousRepo) gitPanel.checkActive();
     log.scrollTop = repo.logTop || 0;
     (log as any).lastTop = log.scrollTop;
-    list.querySelector(".gitUpper").scrollTop = repo.upperTop || 0;
+    const upper = list.querySelector(".gitUpper");
+    if (upper) upper.scrollTop = repo.upperTop || 0;
   }
 }
 
@@ -2286,12 +2281,20 @@ async function action(a, v = "", trigger = null) {
         notify(count ? "已启用 " + count + " 条串口高亮规则" : "已清空串口高亮规则");
       },
     );
+    const area = dialog.querySelector<HTMLTextAreaElement>("#serialHighlightInput");
+    if (area) {
+      area.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          dialog.querySelector<HTMLFormElement>("form")?.requestSubmit();
+        }
+      });
+    }
     const presetBtn = dialog.querySelector<HTMLButtonElement>('[data-action="serialHighlightPreset"]');
     if (presetBtn) {
       presetBtn.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const area = dialog.querySelector<HTMLTextAreaElement>("#serialHighlightInput");
         if (area) {
           area.value = presetText;
           area.focus();
@@ -2393,8 +2396,8 @@ async function action(a, v = "", trigger = null) {
   if (a === "filterIssues") return logs.build.toggleIssuesFilter();
   if (a === "cleanBuilds") return cleanProjectBuilds();
   if (a === "first" && active?.first) return jump(active.first);
-  if (a === "pause") return logs[v].pause();
-  if (a === "export") return logs[v].download();
+  if (a === "pause") return logs[v]?.pause();
+  if (a === "export") return logs[v]?.download();
   if (a === "fillSerial" && serial && $("line")) {
     logs.serial.toggleBar(true);
     const input = $<HTMLInputElement>("line");
@@ -2404,6 +2407,11 @@ async function action(a, v = "", trigger = null) {
     input.focus();
     return;
   }
+  if (a === "wordWrap") return toggleWordWrap();
+  if (a === "fontUp") return adjustFontSize(1);
+  if (a === "fontDown") return adjustFontSize(-1);
+  if (a === "fontReset") return adjustFontSize(0);
+  if (!w && (a === "save" || a === "gotoLine" || a === "closeActiveTab")) return;
   if (a === "build" && !w) return projects();
   if (!w) return projects();
   if (a === "git") return action("scene", "git");
@@ -2461,7 +2469,7 @@ async function action(a, v = "", trigger = null) {
     return;
   }
   if (a === "file") return openFile(v, { allowExternalLink: true });
-  if (a === "tab") return showFile(w.tabs[+v]);
+  if (a === "tab" && w.tabs[+v]) return showFile(w.tabs[+v]);
   if (a === "untab") return closeTab(+v);
   if (a === "closeProblem" && w.file?.problem) return closeTab(w.tabs.indexOf(w.file));
   if (a === "previewHead" && w.file?.problem === "large")
@@ -2480,10 +2488,6 @@ async function action(a, v = "", trigger = null) {
     return;
   }
   if (a === "gotoLine") return gotoLineDialog();
-  if (a === "wordWrap") return toggleWordWrap();
-  if (a === "fontUp") return adjustFontSize(1);
-  if (a === "fontDown") return adjustFontSize(-1);
-  if (a === "fontReset") return adjustFontSize(0);
   if (a === "closeActiveTab" && w?.file) return closeTab(w.tabs.indexOf(w.file));
   if (a === "outline" && w.file?.m)
     return openOutline(w, w.file, $("crumb").querySelector('[data-action="outline"]'));
