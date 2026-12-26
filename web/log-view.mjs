@@ -677,6 +677,7 @@ export function createLogView(
     if (e.deltaY < 0 && follow) pause();
   });
   output.onclick = (e) => {
+    if (root.ownerDocument.getSelection()?.toString()) return;
     const row = e.target.closest("[data-row]");
     if (row && target) {
       const idx = +row.dataset.row;

@@ -2868,3 +2868,71 @@ test("wave-21 GPT-001 unified full-diff concurrency (auto-load + manual click de
   assert.equal(await p.locator('#crumb [data-action="fileBlame"]').getAttribute("aria-pressed"), "false");
   assert.equal(await p.evaluate(() => !!document.activeElement?.closest("#editor")), true);
 });
+
+test("wave-22 serial ports empty/baud validation, blank EOL-none send guard & build log text-selection jump guard", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await open();
+
+  // 1. ports() with empty portsList shows "无可用端口" and disables select + submit
+  await p.evaluate(() => {
+    mock.portsList = [];
+  });
+  await scene(p, "serial").click();
+  await click("ports");
+  await p.locator("#dialog[open] select[name=port]").waitFor();
+  const emptyPortsState = await p.evaluate(() => ({
+    selectDisabled: document.querySelector("#dialog select[name=port]")?.disabled,
+    optionText: document.querySelector("#dialog select[name=port] option")?.textContent,
+    submitDisabled: document.querySelector("#dialog [type=submit]")?.disabled,
+  }));
+  assert.equal(emptyPortsState.selectDisabled, true);
+  assert.equal(emptyPortsState.optionText, "无可用端口");
+  assert.equal(emptyPortsState.submitDisabled, true);
+  await p.keyboard.press("Escape");
+
+  // 2. ports() rejects invalid baud ("abc" / "0") without saving bad baud or closing dialog
+  await p.evaluate(() => {
+    mock.portsList = ["COM7"];
+  });
+  await click("ports");
+  await p.locator("#dialog[open] input[name=baud]").fill("0");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await p.waitForFunction(() => document.getElementById("message")?.textContent?.includes("请输入有效的波特率"));
+  assert.equal(await p.evaluate(() => document.getElementById("dialog").open), true);
+  assert.notEqual(await p.evaluate(() => localStorage.getItem("serialBaud")), JSON.stringify("0"));
+
+  // Connect cleanly with valid baud and verify blank send with EOL = "无" sends no write IPC
+  await p.locator("#dialog[open] input[name=baud]").fill("115200");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await release("connect");
+  await click("serialBar");
+  await p.locator("#send #eol").selectOption("无");
+  await p.locator("#send #line").fill("");
+  const writesBefore = await p.evaluate(() => (mock.operations || []).filter((q) => q.op === "write").length);
+  await p.locator('#send [data-action="send"]').click();
+  await p.waitForTimeout(80);
+  const writesAfter = await p.evaluate(() => (mock.operations || []).filter((q) => q.op === "write").length);
+  assert.equal(writesAfter, writesBefore, "expected blank send with EOL=无 to skip write IPC");
+
+  // 3. Selecting text on a build diagnostic .hit line must NOT jump away to source
+  await p.evaluate(() => {
+    mock.buildResult = { chunk: btoa("a.c:2:5: error: undeclared foo\n"), offset: 32, more: false, active: false, code: 1 };
+  });
+  await scene(p, "build").click();
+  await click("build");
+  await p.locator('#dialog textarea[name="command"]').fill("make -j4");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await p.locator("#buildPane .logOutput .hit").first().waitFor({ state: "visible" });
+  await p.evaluate(() => {
+    const el = document.querySelector("#buildPane .logOutput .hit");
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    el.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+  await p.waitForTimeout(100);
+  assert.equal(await p.evaluate(() => document.getElementById("buildPane")?.hidden), false);
+});

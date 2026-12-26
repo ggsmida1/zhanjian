@@ -325,11 +325,11 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     }
     bar.hidden = !["running","paused"].includes(j.state);
     if (!bar.hidden && j.total) {
-      bar.value = j.done / j.total * 100;
+      bar.value = Math.max(0, Math.min(100, j.done / j.total * 100));
       text = (j.state === "paused" ? "已暂停 · " : j.resumed ? "续传中 · " : "") + fileSize(j.done) + " / " + fileSize(j.total);
       if (j.checking && j.state === "running") text = "正在校验已传内容 · " + fileSize(j.checking);
-      else if (j.speed && j.state === "running")
-        text += " · " + fileSize(j.speed) + "/s · 剩余 " + Math.ceil((j.total-j.done)/j.speed) + " 秒";
+      else if (j.speed > 0 && j.state === "running")
+        text += " · " + fileSize(j.speed) + "/s · 剩余 " + Math.max(0, Math.ceil((j.total-j.done)/j.speed)) + " 秒";
     }
     span.textContent = text;
     if (!result) span.title = text;
@@ -352,7 +352,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
       j.resumed = ev.resumed;
       j.checking = ev.checking;
       if (j.sample && now - j.sample.time > 500) {
-        j.speed = Math.round((ev.done - j.sample.done) * 1000 / (now - j.sample.time));
+        j.speed = Math.max(0, Math.round((ev.done - j.sample.done) * 1000 / (now - j.sample.time)));
         j.sample = null;
       }
       j.sample ??= {time:now, done:ev.done};
@@ -403,6 +403,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
       case "transferFolder":
       case "transferFiles": {
         const paths = a === "transferFolder" ? [await browse()].filter(Boolean) : await api({},"pickUploads");
+        if (!paths?.length || current() !== x) return;
         return confirm(x.host, paths, v ? join(x.root,v) : x.root, true);
       }
       case "transferClear":
@@ -424,7 +425,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
       return;
     }
     if (a === "transferRetry") {
-      Object.assign(j,{state:"waiting", error:null, sample:null, speed:0, total:0, done:0, resumed:0, checking:0});
+      Object.assign(j,{state:"waiting", error:null, result:null, sample:null, speed:0, total:0, done:0, resumed:0, checking:0});
       return pump();
     }
     if (a === "transferCancel" && j.state === "waiting") { j.state = "canceled"; return render(); }

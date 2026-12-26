@@ -767,27 +767,34 @@ export function createSerialManager(deps: SerialManagerDeps) {
       "连接本机串口",
       "<p>8N1 · UTF-8　手动关联 " +
         esc(w ? project(w) : "本机") +
-        "</p><label>端口<select name=port required>" +
-        list
-          .map((p) => {
-            const desc = labels[p];
-            const text = desc ? p + " · " + desc : p;
-            return (
-              '<option value="' +
-              esc(p) +
-              '"' +
-              (p === savedPort ? " selected" : "") +
-              ">" +
-              esc(text) +
-              "</option>"
-            );
-          })
-          .join("") +
+        "</p><label>端口<select name=port required" +
+        (!list.length ? " disabled" : "") +
+        ">" +
+        (list.length
+          ? list
+              .map((p) => {
+                const desc = labels[p];
+                const text = desc ? p + " · " + desc : p;
+                return (
+                  '<option value="' +
+                  esc(p) +
+                  '"' +
+                  (p === savedPort ? " selected" : "") +
+                  ">" +
+                  esc(text) +
+                  "</option>"
+                );
+              })
+              .join("")
+          : '<option value="">无可用端口</option>') +
         "</select></label>" +
         (!list.length ? "<small>未发现可用端口，请插入设备后重新打开。</small>" : "") +
         field("baud", "波特率", "", String(savedBaud)),
       "连接",
       async (d) => {
+        const baud = Number(String(d.baud || "").trim());
+        if (!d.port) throw Error("未发现可用端口");
+        if (!Number.isFinite(baud) || baud <= 0) throw Error("请输入有效的波特率");
         const curW = getWorkspace();
         const ch = new Channel<string>();
         const id = uid();
@@ -799,7 +806,7 @@ export function createSerialManager(deps: SerialManagerDeps) {
           earlyBytes: [],
           serial: true,
           port: d.port,
-          baud: Number(d.baud),
+          baud,
           key: curW ? identity(curW) : "",
           name: curW ? project(curW) : "本机",
           inputEpoch: 0,
@@ -842,6 +849,10 @@ export function createSerialManager(deps: SerialManagerDeps) {
         head();
       },
     );
+    if (!list.length) {
+      const submitBtn = dialog.querySelector<HTMLButtonElement>("[type=submit]");
+      if (submitBtn) submitBtn.disabled = true;
+    }
   }
 
   async function send(): Promise<any> {
@@ -856,6 +867,7 @@ export function createSerialManager(deps: SerialManagerDeps) {
     const value = input.value;
     const eolVal = $<HTMLSelectElement>("eol")!.value;
     const data = value + ({ CRLF: "\r\n", LF: "\n", CR: "\r", 无: "" }[eolVal] ?? "");
+    if (!data) return;
     const act = async () => {
       if (getSerial() !== s || s.closed || s.closing || s.closeFailed) throw Error("串口未连接");
       if (s.locked) throw Error("串口已锁定为只读，请先解锁");
