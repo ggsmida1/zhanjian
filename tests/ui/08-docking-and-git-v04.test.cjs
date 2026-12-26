@@ -2783,3 +2783,88 @@ test("wave-20 revealPath preserves floating Git window & unpins in-files Git nav
   await p.waitForFunction(() => !document.querySelector('#tools [data-drag="git"]')?.classList.contains("pinned"));
   assert.equal(await p.locator('#panel .sidebarTab[data-value="tree"]').evaluate((el) => el.classList.contains("on")), true);
 });
+
+test("wave-21 GPT-001 unified full-diff concurrency (auto-load + manual click dedup, retry after error, file switch isolation), blame focus restore & pickRepo chosen", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, hold, waiting, release } = ui;
+  await open();
+  await p.evaluate(() => {
+    localStorage.setItem("gitFullDiff", JSON.stringify(true));
+    mock.gitDirs = ["kernel", "vendor"];
+    mock.gitStatus = {
+      kernel: [
+        { state: " M", name: "a.c" },
+        { state: " M", name: "b.c" },
+      ],
+      vendor: [{ state: " M", name: "v.c" }],
+    };
+    mock.gitFullDiff = { original: "int x = 1;\n", modified: "int x = 2;\n" };
+  });
+  await p.reload();
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["kernel", "vendor"];
+    mock.gitStatus = {
+      kernel: [
+        { state: " M", name: "a.c" },
+        { state: " M", name: "b.c" },
+      ],
+      vendor: [{ state: " M", name: "v.c" }],
+    };
+    mock.gitFullDiff = { original: "int x = 1;\n", modified: "int x = 2;\n" };
+  });
+
+  // 1. Auto-load full diff held -> manual click on toggleFullDiff must NOT issue a second full diff request
+  await click("git");
+  await p.locator('#gitList [data-action="work"]').first().waitFor();
+  const baseCalls = await p.evaluate(() => mock.calls.filter((q) => q.op === "diff" && q.full).length);
+  await hold("autoFull", { op: "diff", full: true });
+  await p.locator('#gitList [data-action="work"]').first().click();
+  await waiting("autoFull");
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-busy"), "true");
+  await p.locator('#crumb [data-action="toggleFullDiff"]').click();
+  await release("autoFull");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  const afterAuto = await p.evaluate(() => mock.calls.filter((q) => q.op === "diff" && q.full).length);
+  assert.equal(afterAuto - baseCalls, 1, "expected auto-load + manual click to send only one diff(full:true)");
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-busy"), null);
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-pressed"), "true");
+
+  // 2. Failed auto-load clears fullDiffLoading so manual retry succeeds cleanly
+  await hold("autoFullFail", { op: "diff", full: true });
+  await p.locator('#gitList [data-action="work"]').nth(1).click();
+  await waiting("autoFullFail");
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-busy"), "true");
+  await p.evaluate(() => {
+    mock.gitError = { op: "diff", message: "transient full diff fail" };
+  });
+  await release("autoFullFail");
+  await p.waitForFunction(() => document.getElementById("toast")?.textContent?.includes("transient full diff fail"));
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-busy"), null);
+  await p.evaluate(() => {
+    mock.gitError = null;
+  });
+  await p.locator('#crumb [data-action="toggleFullDiff"]').click();
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+
+  // 3. pickRepo highlights active repository with .chosen
+  await p.locator('#gitList [data-action="repoPicker"]').click();
+  await p.locator("#gitPopup .gitChoices button.chosen").waitFor({ state: "visible" });
+  await p.keyboard.press("Escape");
+
+  // 4. Closing Git Blame restores editor focus and updates aria-pressed="false"
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.blame = {
+      commits: [["1111111111111111111111111111111111111111", "alice", "2026-12-26", "init"]],
+      lines: [0, 0, 0],
+    };
+  });
+  await click("file", "a.c");
+  await p.locator('#crumb [data-action="fileBlame"]').click();
+  await p.locator('#blameBar [data-action="closeBlame"]').waitFor({ state: "visible" });
+  assert.equal(await p.locator('#crumb [data-action="fileBlame"]').getAttribute("aria-pressed"), "true");
+  await p.locator('#blameBar [data-action="closeBlame"]').click();
+  assert.equal(await p.locator('#crumb [data-action="fileBlame"]').getAttribute("aria-pressed"), "false");
+  assert.equal(await p.evaluate(() => !!document.activeElement?.closest("#editor")), true);
+});

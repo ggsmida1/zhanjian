@@ -346,6 +346,7 @@ export function createGitViews(deps: GitViewsDeps) {
       clearBlameDecorations(f);
       renderCrumb(f);
       renderBlame(f);
+      if (x === getWorkspace() && x.file === f && !f.problem) ed.focus();
       return;
     }
     f.blameOn = true;
@@ -408,7 +409,8 @@ export function createGitViews(deps: GitViewsDeps) {
     }
     const curW = getWorkspace();
     let { line, expected } = target;
-    const model = curW.file.m;
+    const model = curW.file?.m;
+    if (!model) return;
     if (existing?.dirty || existing?.busy) {
       notify("已打开现有草稿，保留原光标位置");
       return;
@@ -454,22 +456,32 @@ export function createGitViews(deps: GitViewsDeps) {
     if (!x || !f?.diffOpts) return;
     const opts = f.diffOpts;
     if (!f.fullDiff) {
+      if (f.fullDiffLoading) return;
       const seq = ++f.fullDiffSeq || (f.fullDiffSeq = 1);
-      const data = await api(x, "diff", opts.repo, {
-        stage: opts.stage,
-        name: opts.name,
-        old: opts.old,
-        state: opts.state,
-        full: true,
-      });
-      if (x !== getWorkspace() || !x.tabs.includes(f) || f.fullDiffSeq !== seq) return;
-      const lang = langForPath(opts.path);
-      f.fullDiff = {
-        original: monaco.editor.createModel(String(data?.original ?? ""), lang),
-        modified: monaco.editor.createModel(String(data?.modified ?? ""), lang),
-        originalLabel: data?.originalLabel || (opts.stage ? "HEAD" : "暂存区"),
-        modifiedLabel: data?.modifiedLabel || (opts.stage ? "暂存区" : "工作区"),
-      };
+      f.fullDiffLoading = true;
+      if (getWorkspace() === x && x.file === f) renderCrumb(f);
+      try {
+        const data = await api(x, "diff", opts.repo, {
+          stage: opts.stage,
+          name: opts.name,
+          old: opts.old,
+          state: opts.state,
+          full: true,
+        });
+        if (x !== getWorkspace() || !x.tabs.includes(f) || f.fullDiffSeq !== seq) return;
+        const lang = langForPath(opts.path);
+        f.fullDiff = {
+          original: monaco.editor.createModel(String(data?.original ?? ""), lang),
+          modified: monaco.editor.createModel(String(data?.modified ?? ""), lang),
+          originalLabel: data?.originalLabel || (opts.stage ? "HEAD" : "暂存区"),
+          modifiedLabel: data?.modifiedLabel || (opts.stage ? "暂存区" : "工作区"),
+        };
+      } finally {
+        if (f.fullDiffSeq === seq) {
+          f.fullDiffLoading = false;
+          if (getWorkspace() === x && x.file === f && !f.fullDiff) renderCrumb(f);
+        }
+      }
     }
     f.fullDiffActive = true;
     const curW = getWorkspace();
@@ -500,7 +512,6 @@ export function createGitViews(deps: GitViewsDeps) {
     setGitFullDiff(true);
     put("gitFullDiff", true);
     const targetLine = patchTarget(f.m, ed.getPosition()?.lineNumber || 1)?.line || 0;
-    f.fullDiffLoading = true;
     try {
       await loadFullDiff(w, f, targetLine);
     } catch (err: any) {
@@ -508,8 +519,6 @@ export function createGitViews(deps: GitViewsDeps) {
       put("gitFullDiff", false);
       f.fullDiffActive = false;
       notify("无法打开全文对比：" + (err?.message || err));
-    } finally {
-      f.fullDiffLoading = false;
     }
   }
 

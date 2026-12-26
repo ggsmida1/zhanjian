@@ -487,6 +487,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
               (r.branch || "未读取分支") + " · " + status,
               g.selected === r ? "Check" : "FolderGit2",
               r.index,
+              g.selected === r ? "chosen" : "",
             );
           })
           .join("") || cap("没有匹配的仓库");

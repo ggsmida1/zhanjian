@@ -1537,6 +1537,11 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   background: var(--pick);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+#crumb [data-action="toggleFullDiff"][aria-busy="true"] {
+  color: var(--accent);
+  cursor: progress;
+  opacity: 0.8;
+}
 #crumb .crumbPos {
   min-height: 22px;
   padding: 0 6px;

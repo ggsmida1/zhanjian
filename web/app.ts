@@ -727,13 +727,15 @@ function renderCrumb(f) {
                 : "") +
               btn(
                 "toggleFullDiff",
-                "对比全文",
+                f.fullDiffLoading ? "加载全文…" : "对比全文",
                 "FileDiff",
                 f.fullDiffActive ? "on" : "",
-                f.fullDiffActive
-                  ? "当前为单栏完整文件对比视图，点击切回差异片段"
-                  : "切换为单栏完整文件对比视图",
-              )
+                f.fullDiffLoading
+                  ? "正在加载完整文件对比…"
+                  : f.fullDiffActive
+                    ? "当前为单栏完整文件对比视图，点击切回差异片段"
+                    : "切换为单栏完整文件对比视图",
+              ).replace("<button ", '<button aria-pressed="' + (f.fullDiffActive ? "true" : "false") + '"' + (f.fullDiffLoading ? ' aria-busy="true"' : "") + " ")
             : "") +
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
             f.source.files ? "打开光标所在文件的工作区源码，或按文件名选择" : "在工作区打开 · " + f.source.path) : "") +
@@ -757,6 +759,7 @@ function renderCrumb(f) {
             ? btn("outline", "", "ListFilter", "", "源码符号大纲 (Ctrl+Shift+O)") +
               btn("fileHistory", "", "History", "", "查看当前文件 Git 提交历史") +
               btn("fileBlame", "", "GitGraph", f.blameOn ? "on" : "", f.blameOn ? "关闭 Git Blame 归责视图" : "显示当前文件 Git Blame 逐行归责")
+                .replace("<button ", '<button aria-pressed="' + (f.blameOn ? "true" : "false") + '" ')
             : f.m && !f.problem && (f.fullDiffActive || f.m.getLanguageId() !== "git-patch")
               ? btn("outline", "", "ListFilter", "", "源码符号大纲 (Ctrl+Shift+O)")
               : "") +
