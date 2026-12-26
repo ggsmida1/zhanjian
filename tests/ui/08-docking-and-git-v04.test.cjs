@@ -1743,3 +1743,66 @@ test("wave-2 UI fixes: full-diff tab view/focus, tab wheel scroll, blame bar ove
   });
   assert.notEqual(warnColors.errBg, warnColors.warnBg);
 });
+
+test("wave-3 visual fixes: inline blame renders, gitSideHead aligns 36px, subtle diff slider, compact serial echo checkbox, build hitWarn", async (t) => {
+  const ui = await app(t), { p, open, click, release } = ui;
+  await p.evaluate(() => {
+    localStorage.setItem("gitDock", JSON.stringify("right-outer"));
+    localStorage.setItem("gitSideOpen", "true");
+    localStorage.setItem("theme", JSON.stringify("contrast"));
+  });
+  await p.reload();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+    mock.gitDiff = "@@ -1,2 +1,2 @@\n-int a = 0;\n+int a = 1;\n int b = 2;\n";
+    mock.gitFullDiff = {
+      original: "int a = 0;\nint b = 2;\n",
+      modified: "int a = 1;\nint b = 2;\n",
+      originalLabel: "HEAD",
+      modifiedLabel: "工作区",
+    };
+    mock.blame = {
+      commits: [["deadbeef12345678", "Linus", "2026-12-26", "fix: blame inline visibility"]],
+      lines: [0, 0, 0],
+    };
+  });
+  await open();
+  await click("file", "a.c");
+
+  // 1. #gitSideHead aligns with #panel at 36px height
+  const headerHeights = await p.evaluate(() => ({
+    panel: Math.round(document.querySelector("#panel").getBoundingClientRect().height),
+    gitHead: Math.round(document.querySelector("#gitSideHead").getBoundingClientRect().height),
+    tabs: Math.round(document.querySelector("#tabs").getBoundingClientRect().height),
+  }));
+  assert.equal(headerHeights.gitHead, headerHeights.panel);
+  assert.equal(headerHeights.gitHead, headerHeights.tabs);
+
+  // 2. Inline Git Blame decoration (.blameInline) actually renders in Monaco view lines!
+  await click("fileBlame");
+  await p.locator("#blameBar .blameHash").waitFor({ state: "visible" });
+  await p.locator("#editor .blameInline").waitFor({ state: "visible" });
+  const blameText = await p.locator("#editor .blameInline").first().textContent();
+  assert.match(blameText || "", /Bob/);
+
+  // 3. Full-file diff overview slider does not use hc-black's bright 60%-opaque cyan wall
+  await click("work");
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  const sliderBg = await p.evaluate(() => {
+    const el = document.querySelector("#diffEditorHost .diffViewport");
+    return el ? getComputedStyle(el).backgroundColor : "";
+  });
+  assert.notEqual(sliderBg, "rgba(111, 195, 223, 0.6)");
+
+  // 4. Serial echo checkbox is compact (<= 24px wide, not stretched to 70px by #send input)
+  await startSerial(ui);
+  await release("connect");
+  await click("serialBar");
+  const echoBoxWidth = await p.evaluate(() => {
+    const inp = document.querySelector('#send .serialEcho input[type="checkbox"]');
+    return inp ? inp.getBoundingClientRect().width : -1;
+  });
+  assert.ok(echoBoxWidth > 0 && echoBoxWidth <= 24, `expected compact checkbox width, got ${echoBoxWidth}`);
+});

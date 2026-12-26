@@ -437,12 +437,15 @@ export function createLogView(
               : "") +
             btn("toggleIssues", "", "X", "", "收起诊断列表") +
             '</div><div class="issueRows">' +
-            visibleIssues.map(({ x, idx }) =>
-              '<button type="button" class="row issueRow ' + (x.error ? "bad" : "warn") +
-              '" data-issue-index="' + idx + '" title="' + esc(x.line) + '">' +
-              '<span class="issueTag">' + (x.error ? "ERR" : "WARN") + '</span>' +
-              '<span class="ellipsis grow">' + esc(x.path + ":" + x.row + "  " + x.line) + "</span></button>"
-            ).join("") +
+            visibleIssues.map(({ x, idx }) => {
+              const display = x.line.includes(x.path) ? x.line : x.path + ":" + x.row + "  " + x.line;
+              return (
+                '<button type="button" class="row issueRow ' + (x.error ? "bad" : "warn") +
+                '" data-issue-index="' + idx + '" title="' + esc(x.line) + '">' +
+                '<span class="issueTag">' + (x.error ? "ERR" : "WARN") + '</span>' +
+                '<span class="ellipsis grow">' + esc(display) + "</span></button>"
+              );
+            }).join("") +
             "</div>";
         }
       }
@@ -491,10 +494,11 @@ export function createLogView(
     const parts = [];
     for (let i = first; i < end; i++) {
       const s = i < entries.length ? entries[i] : carryLine;
+      const diag = !serial ? diagnostic(s) : null;
       parts.push(
         "<div " +
-          (!serial && diagnostic(s)
-            ? 'class="hit" data-row="' + i + '"'
+          (diag
+            ? 'class="' + (/\b(?:warning|note)\b/i.test(s) && !/\b(?:error|fatal)\b/i.test(s) ? "hit hitWarn" : "hit") + '" data-row="' + i + '"'
             : serial && /\b(?:error|panic|fatal)\b/i.test(s)
               ? 'class="logError"'
               : serial && /\bwarn(?:ing)?\b/i.test(s)

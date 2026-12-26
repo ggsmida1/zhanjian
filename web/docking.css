@@ -14,10 +14,12 @@
 #workspaceShell > #gitSideHost[hidden] { display: none; }
 #gitSideHead {
   position: relative;
-  height: 30px;
+  height: 36px;
   flex: none;
+  padding: 0 5px;
   border: 0;
-  border-bottom: 1px solid var(--line);
+  background: var(--soft);
+  box-shadow: inset 0 -1px var(--line);
   border-radius: 7px 7px 0 0;
 }
 #gitSideHost #gitSidebar,
@@ -203,6 +205,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
 .logOutput { flex:1; min-height:0; padding:0 12px; overflow:auto; font:15px/22px var(--log-font); font-variant-ligatures:none; white-space:pre; user-select:text; scrollbar-width:thin; }
 .logOutput > div > div { height:22px; min-width:max-content; }
 .logOutput .hit { cursor:pointer; color:var(--bad); text-decoration:underline; }
+.logOutput .hitWarn { cursor:pointer; color:var(--git-mod-fg); text-decoration:underline; }
 .logError { color:var(--bad); background:var(--warn); }
 .logWarning { color:var(--git-mod-fg); background:var(--git-mod-bg); }
 .logEmpty { margin:auto; text-align:center; padding:20px; overflow:auto; max-width:100%; }

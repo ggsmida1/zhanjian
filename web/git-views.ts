@@ -266,6 +266,7 @@ export function createGitViews(deps: GitViewsDeps) {
       {
         range: new monaco.Range(line, maxCol, line, maxCol),
         options: {
+          showIfCollapsed: true,
           after: { content: inlineText, inlineClassName: "blameInline" },
           stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
         },
