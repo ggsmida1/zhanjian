@@ -715,7 +715,7 @@ export function createGitPanel({
       (!r.branch || x.gitWrite || uncertain(x, r) ? " disabled" : "") + '>' + esc(draft(x, r)) +
       '</textarea><div id="gitSubmit">' + submitButton(x, r) + '</div></div>' +
       '<div class="gitChanges">' + changeList(x, r) + '</div></div>' +
-      '<div id="gitRecent"><div id="gitDivider" role="separator" aria-label="调整提交历史高度" tabindex="0"></div>' +
+      '<div id="gitRecent"><div id="gitDivider" role="separator" aria-orientation="horizontal" aria-label="调整提交历史高度" tabindex="0"></div>' +
       btn("repoHistory", "", "Maximize2", "expandHistory", "展开完整提交历史", r.index) +
       '<details id="gitRecentDetails"' + (x.historyCollapsed ? "" : " open") + '><summary>' +
       icon.ChevronDown + '提交历史</summary><div id="gitLogRows" tabindex="0" role="region" aria-label="提交历史列表">' + logRows(r) + '</div></details></div></div>';
@@ -733,9 +733,9 @@ export function createGitPanel({
 
   function updateSelected(x, g, r) {
     const row = el("repo-" + r.index);
-    if (!row) return;
-    updateBranch(row, r);
     const input = el("gitMessage");
+    if (!row || !input) return;
+    updateBranch(row, r);
     input.disabled = !!(x.gitWrite || uncertain(x, r) || !r.branch);
     if (input.value !== draft(x, r)) input.value = draft(x, r);
     updateSubmit(x, r);
@@ -746,7 +746,7 @@ export function createGitPanel({
     if (focus) {
       const target = [...changes.querySelectorAll("button")].find(b =>
         b.dataset.action === focus.dataset.action && b.title === focus.title);
-      (target || row.querySelector(".gitBranch")).focus({ preventScroll: true });
+      (target || row.querySelector(".gitBranch"))?.focus({ preventScroll: true });
     }
   }
 
@@ -773,8 +773,10 @@ export function createGitPanel({
       el("gitLogRows").querySelector('[data-value="' + i + '"]')?.classList.add("chosen");
     } else {
       const j = r.items?.findIndex(item => item.name === name);
-      el("repo-" + r.index)?.querySelector('.gitPath[data-action="' + layer + '"][data-value="' +
-        r.index + ',' + j + '"]')?.closest(".changeRow").classList.add("chosen");
+      if (j != null && j >= 0) {
+        el("repo-" + r.index)?.querySelector('.gitPath[data-action="' + layer + '"][data-value="' +
+          r.index + ',' + j + '"]')?.closest(".changeRow")?.classList.add("chosen");
+      }
     }
   }
 
@@ -791,7 +793,7 @@ export function createGitPanel({
     const more = el("gitLogRows")?.querySelector('[data-action="moreLog"] span');
     if (more) more.textContent = "正在加载更早的提交…";
     try {
-      const page = await loadHistory(x, g, r, {skip: h.rows.length, tip: h.rows[0][0]});
+      const page = await loadHistory(x, g, r, {skip: h.rows.length, tip: h.rows[0]?.[0]});
       if (x.git !== g || r.historyCache !== h) return;
       const first = h.rows.length;
       h.rows.push(...page.rows);
@@ -886,7 +888,8 @@ export function createGitPanel({
         x.historyCollapsed = false;
         if (visible(x) && r === g.selected && el("gitRecentDetails")) {
           el("gitRecentDetails").open = true;
-          el("gitLogRows").scrollTop = 0;
+          const logEl = el("gitLogRows");
+          if (logEl) logEl.scrollTop = 0;
         }
         if (x.git === g && !g.stopped) loadHistory(x, g, r, {refresh: true}).catch(() => {});
       } else {
@@ -996,8 +999,9 @@ export function createGitPanel({
     if (controls || g.filtered || g.stagedOnly || g.searchTerm) updateActions(x, g);
     if (!r) return;
     const focused = el("list").ownerDocument.activeElement;
+    const wasInGit = !!(focused && el("list").contains(focused));
     if (g.filtered || g.stagedOnly || g.searchTerm) syncPage(x, g);
-    if (!focused?.isConnected) {
+    if (wasInGit && !focused?.isConnected) {
       (el("gitActions")?.querySelector('[data-action="gitStaged"], [data-action="gitFilter"]') || el("gitRepoFilter"))?.focus();
     }
     const row = el("repo-" + r.index);

@@ -2779,6 +2779,10 @@ function setLogHeight(height, persist = true) {
   pendingLogHeight = size;
   document.body.style.setProperty("--git-log-height", size + "px");
   split.ownerDocument.body.style.setProperty("--git-log-height", size + "px");
+  const divider = $("gitDivider");
+  if (divider && split.clientHeight > 0) {
+    divider.setAttribute("aria-valuenow", String(Math.round((size / split.clientHeight) * 100)));
+  }
   if (persist) put("gitLogHeight", size);
 }
 if (read("gitLogHeight", 0)) document.body.style.setProperty("--git-log-height", read("gitLogHeight", 0) + "px");

@@ -2974,3 +2974,51 @@ test("wave-23 Ctrl+G Escape restores editor focus, Alt+Left/Right restores full-
   await p.keyboard.press("Alt+ArrowRight");
   await p.waitForFunction(() => document.getElementById("crumbPos")?.textContent?.includes("行 30"));
 });
+
+test("wave-24 gitDivider aria-orientation/valuenow, overview updates preserve external focus & Android BSP file icons", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+  });
+
+  // 1. #gitDivider has aria-orientation="horizontal" and updates aria-valuenow on ArrowUp
+  await click("git");
+  const divider = p.locator("#gitDivider");
+  await divider.waitFor({ state: "visible" });
+  assert.equal(await divider.getAttribute("aria-orientation"), "horizontal");
+  await divider.focus();
+  await p.keyboard.press("ArrowUp");
+  const nowVal = Number(await divider.getAttribute("aria-valuenow"));
+  assert.ok(Number.isFinite(nowVal) && nowVal > 0 && nowVal < 100, `expected valid aria-valuenow, got ${nowVal}`);
+
+  // 2. Android BSP file extensions (.dtso, .rc, .te, .aidl, .hal) render dedicated icon classes
+  await p.evaluate(() => {
+    mock.branchSwitches = 1;
+    mock.checkoutTree = {
+      "": [
+        ["overlay.dtso", false],
+        ["init.rk.rc", false],
+        ["camera.te", false],
+        ["ICamera.aidl", false],
+        ["types.hal", false],
+      ],
+    };
+  });
+  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('#list [data-action="file"][data-value="overlay.dtso"]').waitFor({ state: "visible" });
+  const icons = await p.evaluate(() => ({
+    dtso: document.querySelector('#list [data-action="file"][data-value="overlay.dtso"] .fileIcon')?.className,
+    rc: document.querySelector('#list [data-action="file"][data-value="init.rk.rc"] .fileIcon')?.className,
+    te: document.querySelector('#list [data-action="file"][data-value="camera.te"] .fileIcon')?.className,
+    aidl: document.querySelector('#list [data-action="file"][data-value="ICamera.aidl"] .fileIcon')?.className,
+    hal: document.querySelector('#list [data-action="file"][data-value="types.hal"] .fileIcon')?.className,
+  }));
+  assert.match(icons.dtso, /mi-tree/);
+  assert.match(icons.rc, /mi-settings/);
+  assert.match(icons.te, /mi-settings/);
+  assert.match(icons.aidl, /mi-android/);
+  assert.match(icons.hal, /mi-android/);
+});

@@ -13,8 +13,9 @@ const files = new Map(Object.entries({
 }));
 const extensions = new Map(Object.entries({
   ...MATERIAL_THEME.fileExtensions,
-  dts: "tree", dtsi: "tree", dtb: "hex", dtbo: "hex",
+  dts: "tree", dtsi: "tree", dtso: "tree", dtb: "hex", dtbo: "hex",
   img: "hex", mbn: "hex", elf: "hex", ko: "dll", defconfig: "settings",
+  rc: "settings", te: "settings", aidl: "android", hal: "android",
 }));
 
 function fileType(name) {
