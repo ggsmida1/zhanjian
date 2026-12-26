@@ -873,6 +873,9 @@ textarea {
   resize: vertical;
   font-family: var(--mono-font);
 }
+.copyChoice .line {
+  margin-bottom: 5px;
+}
 .copyChoice textarea {
   display: block;
   field-sizing: content;

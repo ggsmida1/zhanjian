@@ -42,9 +42,12 @@ export function createLogView(
         '<input class="logFilter" id="serialFilter" aria-label="过滤日志" placeholder="筛选日志" spellcheck="false">' +
         btn("clearSerialFilter", "", "X", "serialFilterClear", "清除筛选，返回终端") +
         "</div>"
-      : '<input class="logFilter" id="' +
+      : '<div class="serialFilterWrap">' +
+        '<input class="logFilter" id="' +
         kind +
-        'Filter" aria-label="过滤日志" placeholder="筛选日志" spellcheck="false">') +
+        'Filter" aria-label="过滤日志" placeholder="筛选日志" spellcheck="false">' +
+        btn("clearBuildFilter", "", "X", "serialFilterClear", "清除筛选") +
+        "</div>") +
     cmd("pause", "", "Pause", "暂停跟随") +
     (serial
       ? btn("serialAutoReconnect", "", "RotateCcw", "", "掉线自动重连") +
@@ -215,8 +218,14 @@ export function createLogView(
     return true;
   }
   function clearFilter(focusTerminal = true) {
-    if (!serial) return;
     input.value = "";
+    if (!serial) {
+      output.scrollTop = 0;
+      update();
+      sync();
+      input.focus();
+      return;
+    }
     update();
     fitTerm();
     const win = root.ownerDocument.defaultView;
@@ -478,7 +487,10 @@ export function createLogView(
     pause.classList.toggle("on", !follow);
     pause.setAttribute("aria-pressed", String(!follow));
     pause.hidden = !t || t.stored || (serial && !isFiltering);
-    if (!serial) input.hidden = !t || t.stored;
+    if (!serial) {
+      filterWrap.hidden = !t || t.stored;
+      button("clearBuildFilter").hidden = !input.value;
+    }
     button("export").hidden = !t || t.stored;
     const focus = bar.ownerDocument.activeElement;
     if (bar.contains(focus)) focus.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -682,14 +694,12 @@ export function createLogView(
     };
   }
   input.oninput = () => {
-    if (serial) {
-      update();
-      if (!input.value) {
-        fitTerm();
-        const win = root.ownerDocument.defaultView;
-        win?.requestAnimationFrame(() => fitTerm());
-        return;
-      }
+    update();
+    if (serial && !input.value) {
+      fitTerm();
+      const win = root.ownerDocument.defaultView;
+      win?.requestAnimationFrame(() => fitTerm());
+      return;
     }
     output.scrollTop = 0;
     sync();
@@ -697,12 +707,7 @@ export function createLogView(
   input.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && input.value && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      if (serial) clearFilter(true);
-      else {
-        input.value = "";
-        output.scrollTop = 0;
-        sync();
-      }
+      clearFilter(true);
     }
   });
   root.addEventListener("focusin", (e) => {
@@ -726,6 +731,7 @@ export function createLogView(
       setDrop(false);
       appendScratch(text);
     });
+    noteSection.ownerDocument.addEventListener("dragend", () => setDrop(false));
   }
   new ResizeObserver(() => {
     if (shown && target) {

@@ -347,6 +347,10 @@ export function createTreePanel(deps: TreePanelDeps) {
     renderSidebarHeader();
     const showTreeList = getGitDock() !== "in-files" || getSidebarTab() === "tree";
     list.hidden = !showTreeList;
+    if (getGitDock() === "in-files") {
+      const gitSidebar = $("gitSidebar");
+      if (gitSidebar) gitSidebar.hidden = showTreeList;
+    }
     updateGitBadge(w);
     if (!showTreeList) return;
     const top = currentPanel.top;
@@ -576,7 +580,7 @@ export function createTreePanel(deps: TreePanelDeps) {
               label +
               "</label>" +
               fill +
-              '<button type="button" aria-label="复制' +
+              '<button type="button" class="dialogActionBtn" aria-label="复制' +
               label +
               '">' +
               ICONS.Copy +

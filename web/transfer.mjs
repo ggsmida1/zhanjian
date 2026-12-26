@@ -329,6 +329,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
         text += " · " + fileSize(j.speed) + "/s · 剩余 " + Math.ceil((j.total-j.done)/j.speed) + " 秒";
     }
     span.textContent = text;
+    if (!result) span.title = text;
   }
   async function pump() {
     render();
@@ -403,7 +404,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
       }
       case "transferClear":
         for (let i=jobs.length-1;i>=0;i--) if (!pending(jobs[i])) {
-          jobs[i].row.remove();
+          jobs[i].row?.remove();
           jobs.splice(i,1);
         }
         return render();

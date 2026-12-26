@@ -2305,3 +2305,49 @@ test("wave-12 visual fixes: Dark theme preserves compact 11px Git/diag small met
   );
   assert.equal(gitLogSmallSize, 11);
 });
+
+test("wave-13 UI fixes: revealPath in in-files hides gitSidebar, buildFilter clear button, copyPath bordered buttons", async (t) => {
+  const ui = await buildWorkspace(t);
+  const { p, click } = ui;
+
+  // 1. Build filter reveals clickable clearBuildFilter button when non-empty and clears on click
+  await click("bspRun", "start");
+  await p.locator("#buildFilter").waitFor({ state: "visible" });
+  assert.equal(await p.isVisible('#buildPane [data-action="clearBuildFilter"]'), false);
+  await p.fill("#buildFilter", "something");
+  assert.equal(await p.isVisible('#buildPane [data-action="clearBuildFilter"]'), true);
+  await p.locator('#buildPane [data-action="clearBuildFilter"]').click();
+  assert.equal(await p.inputValue("#buildFilter"), "");
+  assert.equal(await p.isVisible('#buildPane [data-action="clearBuildFilter"]'), false);
+
+  // 2. When gitDock === "in-files" on Git tab, Ctrl+Shift+E reveal switches to #list AND hides #gitSidebar
+  await scene(p, "source").click();
+  await p.evaluate(() => {
+    localStorage.setItem("gitDock", JSON.stringify("in-files"));
+    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
+  });
+  await p.reload();
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+  await p.locator('#panel .sidebarTab[data-value="git"]').click();
+  await p.locator("#gitSidebar").waitFor({ state: "visible" });
+  await p.locator("#editor .view-lines").click();
+  await p.keyboard.press("Control+Shift+E");
+  await p.locator("#list").waitFor({ state: "visible" });
+  const sidebarState = await p.evaluate(() => ({
+    listHidden: document.querySelector("#list").hidden,
+    gitHidden: document.querySelector("#gitSidebar").hidden,
+  }));
+  assert.deepEqual(sidebarState, { listHidden: false, gitHidden: true });
+
+  // 3. copyPath modal buttons have crisp 1px borders and clean spacing above textareas
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click({ button: "right" });
+  await p.locator('.fileMenu [data-action="copyPath"]').click();
+  await p.locator("#dialog[open] .copyChoice button").first().waitFor({ state: "visible" });
+  const copyStyle = await p.evaluate(() => ({
+    border: getComputedStyle(document.querySelector("#dialog .copyChoice button")).borderTopWidth,
+    marginBottom: parseFloat(getComputedStyle(document.querySelector("#dialog .copyChoice .line")).marginBottom),
+  }));
+  assert.equal(copyStyle.border, "1px");
+  assert.ok(copyStyle.marginBottom >= 4);
+  await p.keyboard.press("Escape");
+});

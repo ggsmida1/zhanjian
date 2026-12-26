@@ -2178,6 +2178,7 @@ async function action(a, v = "", trigger = null) {
   if (a === "serialRefreshPorts") return refreshSerialPorts({ quiet: false });
   if (a === "serialQuickConnect") return connectSerialInline();
   if (a === "clearSerialFilter") return logs.serial.clearFilter(true);
+  if (a === "clearBuildFilter") return logs.build.clearFilter(true);
   if (a === "copySerialScratch") {
     const text = logs.serial.scratch?.value || "";
     if (!text) return notify("临时记事为空");
