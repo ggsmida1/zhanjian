@@ -27,7 +27,7 @@
 .buildBody button { font-size:13px; justify-content:center; min-width:0; height:32px; }
 .buildBody button:not(.primary), .buildFallback button { border:1px solid var(--line); }
 .buildBody button.on, .buildBody button:not(:disabled):hover { border-color:var(--accent); }
-.buildCommand.bad { color:var(--bad); background:var(--warn); }
+.buildCommand.bad { color:var(--bad); background:var(--warn); border-color:var(--bad); }
 .buildBody .buildLinks button { flex:1; border:none; color:var(--sub); padding:4px; }
 .buildBody .buildLinks button:hover { color:var(--accent); }
 .buildCommand, .buildPath, #buildTransfer {
@@ -36,7 +36,7 @@
 .buildCommand { margin-top:5px; background:var(--bg); border:1px solid var(--line); padding:8px 10px; border-radius:5px; color:var(--accent); }
 .buildRun button.primary { flex:2; }
 .buildRun button:first-child { flex:1; }
-.buildFiles { overflow:auto; max-height:46vh; }
+.buildFiles { overflow:auto; max-height:46vh; scrollbar-width:thin; }
 .buildFiles .row { width:100%; }
 .buildFiles .row svg { color:var(--accent); }
 #buildPane .taskRow { width:100%; font-size:13px; }

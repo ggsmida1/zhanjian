@@ -2659,3 +2659,72 @@ test("wave-18 keyboard safety, full-diff Ctrl+Shift+O, floating Ctrl+W guard, so
   assert.match(await p.innerText("#dialog"), /只读/);
   await p.keyboard.press("Escape");
 });
+
+test("wave-19 build fallback action & empty group headings, projectMenu ArrowRight/border safety, and search #queries Escape", async (t) => {
+  const ui = await buildWorkspace(t);
+  const { p, click } = ui;
+
+  // 1. Build config without "incremental" selects first available action and hides empty group headings
+  await p.evaluate(() => {
+    mock.configs = [
+      { platform: "rk3576", branch: "android15", variant: "userdebug", folder: "/proj/sdk", sdk: "android", jobs: 16, actions: ["kernel"] },
+    ];
+  });
+  await click("bspRefresh");
+  await p.locator("#buildControls .buildBody").waitFor({ state: "visible" });
+  const buildState = await p.evaluate(() => ({
+    cmd: document.querySelector(".buildCommand")?.textContent,
+    active: document.querySelector("[data-action=bspChoose].on")?.dataset.value,
+    headings: [...document.querySelectorAll(".buildBody h3")].map((h) => h.textContent),
+  }));
+  assert.equal(buildState.active, "kernel");
+  assert.equal(buildState.cmd, "./build.sh kernel -j 16");
+  assert.deepEqual(buildState.headings, ["常用目标"]);
+
+  // Invalid jobs marks .buildCommand.bad with red border
+  await p.locator("#buildJobs").fill("0");
+  const badInfo = await p.locator(".buildCommand").evaluate((el) => ({
+    bad: el.classList.contains("bad"),
+    border: getComputedStyle(el).borderTopColor,
+    expected: getComputedStyle(el).color,
+  }));
+  assert.equal(badInfo.bad, true);
+  assert.equal(badInfo.border, badInfo.expected);
+
+  // 2. #projectMenu has bordered location toggle & pressing ArrowRight on ".." does not navigate up
+  await scene(p, "source").click();
+  await p.locator('#top [data-action="projects"]').click();
+  await p.locator("#projectMenu .projectChoice").first().waitFor({ state: "visible" });
+  const locBorder = await p.locator('#projectMenu [data-action="projectLocation"]').evaluate((el) => getComputedStyle(el).borderTopWidth);
+  assert.equal(locBorder, "1px");
+  const upRow = p.locator('#projectMenu .projectChoice:has-text("..")');
+  if (await upRow.count()) {
+    const pathBefore = await p.locator("#projectPath").inputValue();
+    await upRow.focus();
+    await p.keyboard.press("ArrowRight");
+    await p.waitForTimeout(100);
+    assert.equal(await p.locator("#projectPath").inputValue(), pathBefore);
+  }
+  await p.keyboard.press("Escape");
+
+  // 3. Search #queries: Escape closes #queries and focuses search input without closing #dialog
+  await click("search");
+  await p.locator('#dialog [name="term"]').fill("a");
+  await p.keyboard.press("Enter");
+  await p.locator("#results .row").first().waitFor();
+  await p.locator('#dialog [name="term"]').fill("b");
+  await p.keyboard.press("Enter");
+  await p.locator("#results .row").first().waitFor();
+  await p.locator('#dialog [data-action="recentSearches"]').click();
+  await p.locator("#queries button").first().waitFor({ state: "visible" });
+  await p.keyboard.press("Escape");
+  const searchAfterEsc = await p.evaluate(() => ({
+    dialogOpen: document.getElementById("dialog").open,
+    queriesHidden: document.getElementById("queries").hidden,
+    focusedTerm: document.activeElement?.getAttribute("name") === "term",
+  }));
+  assert.equal(searchAfterEsc.dialogOpen, true);
+  assert.equal(searchAfterEsc.queriesHidden, true);
+  assert.equal(searchAfterEsc.focusedTerm, true);
+  await p.keyboard.press("Escape");
+});

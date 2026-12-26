@@ -137,7 +137,8 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
       const row = e.target as HTMLElement;
       if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
         e.preventDefault();
-        if (!e.repeat) browseHost(e.key === "ArrowLeft" ? parent : row.dataset.value || "");
+        const nextPath = e.key === "ArrowLeft" ? parent : row.dataset.value || "";
+        if (!e.repeat && nextPath) browseHost(nextPath);
         return;
       }
       const next: Record<string, Element | null | undefined> = {
@@ -267,7 +268,7 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
           cap(count) +
           (end < total ? btn("folderPage", "", "ArrowRight", "", "下一页", end) : "") +
           nameHint +
-          btn("local", "显示本地", "Laptop") +
+          btn("local", "显示本地", "Laptop", "dialogActionBtn") +
           btn("useFolder", "确定", "Check", "primary") +
           "</div>",
       );
@@ -306,9 +307,9 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
         html(
           "picker",
           "<div class=line>" +
-            btn("browseDir", "重试", "RefreshCw", "", "重试", path) +
+            btn("browseDir", "重试", "RefreshCw", "dialogActionBtn", "重试", path) +
             (current
-              ? btn("browseDir", "回到上个目录", "ArrowLeft", "", "返回", current.root)
+              ? btn("browseDir", "回到上个目录", "ArrowLeft", "dialogActionBtn", "返回", current.root)
               : "") +
             "</div>",
         );
@@ -444,7 +445,7 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
         '<div class="projectMenuError">' +
         esc(error?.message || error) +
         "</div>" +
-        btn(open ? "projectDir" : "projectMenuRefresh", "重试", "RefreshCw", "", "重试", root);
+        btn(open ? "projectDir" : "projectMenuRefresh", "重试", "RefreshCw", "dialogActionBtn", "重试", root);
     } finally {
       if (seq === state.seq) state.opening = null;
     }
@@ -478,7 +479,7 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
         "primary",
         choosingHost ? "连接" : "打开当前路径",
       ) +
-      btn("projectLocation", host === "" ? "显示远程" : "显示本地");
+      btn("projectLocation", host === "" ? "显示远程" : "显示本地", "", "dialogActionBtn");
     const input = (state.input = $<HTMLInputElement>("projectPath")!);
     input.focus({ preventScroll: true });
     if (choosingHost) {
@@ -546,10 +547,11 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
       if (!event.repeat) loadProjectMenu(state, target.dataset.value || "", { open: true });
     } else if (state.host !== null && (key === "ArrowLeft" || key === "ArrowRight")) {
       if (!event.repeat) {
-        loadProjectMenu(
-          state,
-          key === "ArrowLeft" ? projectParentPath(state.root) : target.dataset.value || "",
-        );
+        if (key === "ArrowLeft") {
+          if (state.root) loadProjectMenu(state, projectParentPath(state.root));
+        } else if (target.matches(".projectMenuRow") && target.dataset.value) {
+          loadProjectMenu(state, target.dataset.value);
+        }
       }
     } else return;
     event.preventDefault();

@@ -80,22 +80,24 @@ export function createBuildPanel({pane, api, btn, esc, icons, form, download, fi
     const variants = configs.filter(c => c.platform === platform && c.branch === branch);
     const option = a => button("bspChoose", a === "module" && dual ? "QSSI" : labels[a], "", "", a, "./build.sh " + a);
     const group = names => '<div class="buildOptions">' + names.filter(a => actions.includes(a)).map(option).join("") + '</div>';
+    const commonActions = ["settings","launcher","framework","kernel","rootfs","uboot","recovery"].filter(a => actions.includes(a));
+    const firmwareActions = firmware.filter(a => actions.includes(a));
     box.innerHTML = header() + '<div class="buildBody">' +
       '<label>平台<select id="buildPlatform">' + options(configs.map(c=>c.platform),platform) + '</select></label>' +
       '<label>工程<select id="buildBranch">' + options(configs.filter(c=>c.platform===platform).map(c=>c.branch),branch) + '</select></label>' +
       '<div class="buildFields"><label>配置<select id="buildVariant">' + options(variants.map(c=>c.variant),variant) +
       '</select></label><label>并行<input id="buildJobs" type="number" min="1" max="99" value="' + esc(saved.jobs || config.jobs) + '"></label></div>' +
-      '<h3>常用目标</h3>' + group(["settings","launcher","framework","kernel","rootfs","uboot","recovery"]) +
+      (commonActions.length ? '<h3>常用目标</h3>' + group(commonActions) : "") +
       (actions.includes("module") ? '<div class="buildModule"><input id="buildModule" aria-label="模块名" placeholder="模块名，如 SystemUI" value="' +
         esc(saved.module || "") + '">' + option("module") + (dual ? option("target") : "") + '</div>' : "") +
-      '<h3>固件</h3>' + group(firmware) +
+      (firmwareActions.length ? '<h3>固件</h3>' + group(firmwareActions) : "") +
       '<code class="buildCommand"></code><div class="buildRun">' +
       button("bspRun","试运行","","","dry","仅执行脚本的 --dry-run") +
       button("bspRun","开始编译","Play","primary","start") +
       button("bspStop","停止","Square","bad","","停止当前配置的编译任务") +
       '</div><div class="buildLinks">' + button("bspFiles","日志","FolderOpen","","logs") +
       button("bspFiles","产物","FolderOpen","","artifacts") + button("build","自定义","Terminal") + '</div></div>';
-    choose(actions.includes(saved.action) ? saved.action : "incremental");
+    choose(actions.includes(saved.action) ? saved.action : actions.includes("incremental") ? "incremental" : actions[0] || "incremental");
     remember();
   }
   box.onchange = e => {

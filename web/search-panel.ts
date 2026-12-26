@@ -376,6 +376,7 @@ export function createSearchController(deps: SearchControllerDeps) {
         (rows[(i + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length] as HTMLElement).focus();
       } else return;
       e.preventDefault();
+      e.stopPropagation();
     };
 
     $("searchHeader")!.addEventListener("focusout", (e: FocusEvent) => {
