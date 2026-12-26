@@ -248,7 +248,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
   .logBar .logFilter { width:100px; }
 }
 @container logs (max-width:580px) {
-  #serialPane .logAside { display:none; }
+  #serialPane .logAside, #serialPane [data-action="serialAside"] { display:none; }
   .logBar { height:auto; flex-wrap:wrap; padding:4px 6px; max-height:112px; }
   .logBar button { padding:4px; }
   .logBar .logState { font-size:12px; flex:1 1 125px; max-width:100%; }

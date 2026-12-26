@@ -281,7 +281,9 @@ export function createGitViews(deps: GitViewsDeps) {
         "查看提交 " + short + " 详情",
         JSON.stringify([f.blame.repoPath, hash, f.blame.relFile]),
       ) +
-      "<span>" +
+      '<span class="blameAuthor ellipsis" title="' +
+      esc((author || "未知作者") + (date ? " · " + date : "")) +
+      '">' +
       esc((author || "未知作者") + (date ? " · " + date : "")) +
       "</span>" +
       '<span class="blameSummary ellipsis" title="' +

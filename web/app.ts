@@ -609,9 +609,11 @@ function showFile(f, line = 0, column = 1, result = null) {
   nextTabRequest();
   if (resultToast && toastTimer === resultToast) $("toast").textContent = "";
   resultToast = null;
-  if (w.file && !w.file.fullDiffActive && ed.getModel() === w.file.m) {
+  if (w.file && ed.getModel() === w.file.m && !w.file.fullDiffActive) {
     w.file.view = ed.saveViewState();
     w.file.cursor = ed.getPosition();
+  } else if (w.file?.fullDiffActive && diffEd) {
+    w.file.fullDiffView = diffEd.getModifiedEditor().saveViewState();
   }
   w.file = f;
   if (f?.path) w.lastSourcePath = f.path;
@@ -630,6 +632,7 @@ function showFile(f, line = 0, column = 1, result = null) {
     const de = getDiffEditor();
     de.setModel({ original: f.fullDiff.original, modified: f.fullDiff.modified });
     de.layout();
+    if (f.fullDiffView) de.getModifiedEditor().restoreViewState(f.fullDiffView);
   } else {
     if (diffEd?.getModel()) diffEd.setModel(null);
     ed.setModel(f?.m || null);
@@ -646,6 +649,7 @@ function showFile(f, line = 0, column = 1, result = null) {
     return;
   }
   if (showFull) {
+    if (!dialog.open && dock.visible("source")) diffEd?.getModifiedEditor().focus();
     footer();
     return;
   }
@@ -1423,6 +1427,14 @@ $("tabs").addEventListener("contextmenu", (e) => {
   const tab = (e.target as HTMLElement).closest<HTMLElement>("[data-action=tab]");
   if (tab) showFileMenu(e, w.tabs[+tab.dataset.value]?.path);
 });
+$("tabs").addEventListener("wheel", (e) => {
+  const bar = $("tabs");
+  if (!bar || bar.scrollWidth <= bar.clientWidth) return;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    e.preventDefault();
+    bar.scrollLeft += e.deltaY;
+  }
+}, { passive: false });
 $("crumb").addEventListener("contextmenu", (e) => {
   if ((e.target as HTMLElement).closest(".ellipsis")) showFileMenu(e, w?.file?.path);
 });

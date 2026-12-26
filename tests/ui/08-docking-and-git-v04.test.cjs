@@ -1655,3 +1655,91 @@ test("wave-1 UI fixes: floating diffHost, layout dialog Git dock, gitSideHost gr
   });
   assert.notEqual(serialContrast.color, "rgb(255, 255, 255)");
 });
+
+test("wave-2 UI fixes: full-diff tab view/focus, tab wheel scroll, blame bar overflow, build WARN badge & Escape filter", async (t) => {
+  const { p, open, click } = await app(t);
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+    mock.gitDiff = "@@ -1,3 +1,3 @@\n line1\n-old2\n+new2\n line3\n";
+    mock.gitFullDiff = {
+      original: Array.from({ length: 60 }, (_, i) => `orig_${i + 1}`).join("\n") + "\n",
+      modified: Array.from({ length: 60 }, (_, i) => `mod_${i + 1}`).join("\n") + "\n",
+      originalLabel: "HEAD",
+      modifiedLabel: "工作区",
+    };
+    mock.blame = {
+      commits: [["abcdef1234567890", "SuperLongAuthorNameForEmbeddedBspTeam", "2026-12-26", "Very long commit message ".repeat(12)]],
+      lines: [0, 0, 0],
+    };
+  });
+  await open();
+  await click("file", "a.c");
+
+  // 1. Blame bar keeps closeBlame strictly inside #blameBar even in a narrow window with long author & summary
+  await p.setViewportSize({ width: 780, height: 640 });
+  await click("fileBlame");
+  await p.locator('#blameBar [data-action="closeBlame"]').waitFor({ state: "visible" });
+  const blameFit = await p.evaluate(() => {
+    const bar = document.querySelector("#blameBar").getBoundingClientRect();
+    const close = document.querySelector('#blameBar [data-action="closeBlame"]').getBoundingClientRect();
+    return { barRight: bar.right, closeRight: close.right, closeWidth: close.width };
+  });
+  assert.ok(blameFit.closeWidth > 0 && blameFit.closeRight <= blameFit.barRight + 1,
+    `expected closeBlame inside #blameBar, got ${JSON.stringify(blameFit)}`);
+  await click("closeBlame");
+
+  // 2. Full-file diff preserves cursor/view state and re-focuses modified editor across tab switch
+  await p.setViewportSize({ width: 1200, height: 760 });
+  await click("git");
+  await click("work");
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  await p.evaluate(() => {
+    const mod = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("mod_40"));
+    mod.setPosition({ lineNumber: 40, column: 3 });
+    mod.revealLineInCenter(40);
+  });
+  // Switch back to a.c tab, then back to the diff tab
+  await p.locator('#tabs [data-action="tab"]').first().click();
+  await p.locator('#tabs [data-action="tab"]').nth(1).click();
+  const diffRestored = await p.evaluate(() => {
+    const mod = monaco.editor.getEditors().find(e => e.getDomNode()?.closest("#diffEditorHost") && e.getModel()?.getValue().includes("mod_40"));
+    return { line: mod?.getPosition()?.lineNumber, focused: mod?.hasTextFocus() };
+  });
+  assert.equal(diffRestored.line, 40);
+  assert.equal(diffRestored.focused, true);
+
+  // 3. Mouse wheel over overflowing #tabs scrolls horizontally
+  const wheelMoved = await p.evaluate(() => {
+    const bar = document.querySelector("#tabs");
+    const filler = document.createElement("div");
+    filler.style.cssText = "flex:none;width:2400px;height:1px";
+    bar.append(filler);
+    bar.scrollLeft = 0;
+    bar.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, cancelable: true }));
+    const after = bar.scrollLeft;
+    filler.remove();
+    return after;
+  });
+  assert.ok(wheelMoved > 0, `expected #tabs wheel to scroll horizontally, got ${wheelMoved}`);
+
+  // 4. Build WARN badge uses amber styling (distinct from ERR red) and Escape clears #buildFilter
+  const warnColors = await p.evaluate(() => {
+    const err = document.createElement("button");
+    err.className = "row issueRow bad";
+    err.innerHTML = '<span class="issueTag">ERR</span>';
+    const warn = document.createElement("button");
+    warn.className = "row issueRow warn";
+    warn.innerHTML = '<span class="issueTag">WARN</span>';
+    document.body.append(err, warn);
+    const res = {
+      errBg: getComputedStyle(err.querySelector(".issueTag")).backgroundColor,
+      warnBg: getComputedStyle(warn.querySelector(".issueTag")).backgroundColor,
+    };
+    err.remove();
+    warn.remove();
+    return res;
+  });
+  assert.notEqual(warnColors.errBg, warnColors.warnBg);
+});

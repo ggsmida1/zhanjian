@@ -284,7 +284,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     sorted.forEach((j,i) => {
       let row = j.row;
       if (!row) {
-        row = document.createElement("div");
+        row = pane.ownerDocument.createElement("div");
         row.dataset.job = j.id;
         row.className = "txJob";
       }

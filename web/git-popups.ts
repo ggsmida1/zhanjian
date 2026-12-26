@@ -296,10 +296,16 @@ export function createGitPopups(deps: GitPopupsDeps) {
     doc.body.append(box);
     box.style.left =
       Math.max(6, Math.min(rect.right - box.offsetWidth, innerWidth - box.offsetWidth - 6)) + "px";
-    const above = rect.bottom > innerHeight * 0.6;
-    if (above) box.style.bottom = innerHeight - rect.top + 4 + "px";
-    else box.style.top = rect.bottom + 4 + "px";
-    box.style.maxHeight = (above ? rect.top - 12 : innerHeight - rect.bottom - 12) + "px";
+    const above = rect.bottom > innerHeight * 0.6 && rect.top > innerHeight - rect.bottom;
+    if (above) {
+      const bottom = Math.max(6, Math.min(innerHeight - 6, innerHeight - rect.top + 4));
+      box.style.bottom = bottom + "px";
+      box.style.maxHeight = Math.max(140, innerHeight - bottom - 8) + "px";
+    } else {
+      const top = Math.max(6, Math.min(innerHeight - 146, rect.bottom + 4));
+      box.style.top = top + "px";
+      box.style.maxHeight = Math.max(140, innerHeight - top - 8) + "px";
+    }
     button.setAttribute("aria-expanded", "true");
     const input = box.querySelector<HTMLInputElement>("input")!;
     const list = box.querySelector<HTMLElement>(".gitChoices")!;

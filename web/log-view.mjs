@@ -682,14 +682,17 @@ export function createLogView(
     output.scrollTop = 0;
     sync();
   };
-  if (serial) {
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && input.value && !e.isComposing && e.keyCode !== 229) {
-        e.preventDefault();
-        clearFilter(true);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && input.value && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      if (serial) clearFilter(true);
+      else {
+        input.value = "";
+        output.scrollTop = 0;
+        sync();
       }
-    });
-  }
+    }
+  });
   root.addEventListener("focusin", (e) => {
     if (e.target.closest("#send,.logFilter,.serialTerm,.serialQuick,.serialScratch")) invalidate();
   });
