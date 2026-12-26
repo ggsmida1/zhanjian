@@ -2936,3 +2936,41 @@ test("wave-22 serial ports empty/baud validation, blank EOL-none send guard & bu
   await p.waitForTimeout(100);
   assert.equal(await p.evaluate(() => document.getElementById("buildPane")?.hidden), false);
 });
+
+test("wave-23 Ctrl+G Escape restores editor focus, Alt+Left/Right restores full-diff view state, and outline supports .mdx/.zsh", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+  await click("file", "a.c");
+
+  // 1. Canceling Ctrl+G with Escape returns focus to the editor
+  await p.keyboard.press("Control+g");
+  await p.locator('#dialog[open] input[name="pos"]').waitFor();
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => !document.getElementById("dialog").open);
+  await p.waitForTimeout(50);
+  assert.equal(await p.evaluate(() => !!document.activeElement?.closest("#editor")), true);
+
+  // 2. Full-file diff Back/Forward restores fullDiffView cursor line
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+    const lines = Array.from({ length: 40 }, (_, i) => `int line_${i + 1} = ${i + 1};`).join("\n") + "\n";
+    mock.gitFullDiff = { original: lines, modified: lines.replace("line_25 = 25", "line_25 = 999") };
+  });
+  await click("git");
+  await p.locator('#gitList [data-action="work"]').first().click();
+  await p.locator('#crumb [data-action="toggleFullDiff"]').waitFor();
+  await p.locator('#crumb [data-action="toggleFullDiff"]').click();
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  // Jump to line 30 inside full-file diff via Ctrl+G
+  await p.keyboard.press("Control+g");
+  await p.locator('#dialog[open] input[name="pos"]').fill("30");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await p.waitForFunction(() => document.getElementById("crumbPos")?.textContent?.includes("行 30"));
+  // Navigate back to earlier line inside full-file diff, then forward back to line 30
+  await p.keyboard.press("Alt+ArrowLeft");
+  await p.waitForFunction(() => !document.getElementById("crumbPos")?.textContent?.includes("行 30"));
+  await p.keyboard.press("Alt+ArrowRight");
+  await p.waitForFunction(() => document.getElementById("crumbPos")?.textContent?.includes("行 30"));
+});

@@ -786,6 +786,7 @@ function remember(stack = back, navigating = false) {
       active,
       shellId: shell?.id,
       view: w.file?.view,
+      fullDiffView: w.file?.fullDiffActive ? w.file.fullDiffView : null,
       wrapSearch: w.file?.wrapSearch,
       searchPosition: w.file?.searchPosition,
       modelId: w.file?.m?.id,
@@ -1180,8 +1181,8 @@ async function save() {
       if (x === w) {
         tabs();
         footer();
-        if (f.blameOn && x.file === f) loadFileBlame(x, f);
       }
+      if (f.blameOn && x.file === f) loadFileBlame(x, f);
     }
     notify((f.dirty ? "已保存上一版，仍有未保存修改 · " : "已保存 · ") + source, true);
   } catch (e) {
@@ -1259,8 +1260,15 @@ function gotoLineDialog() {
       targetEd.setPosition(pos);
       targetEd.revealPositionInCenter(pos);
       footer();
-      dialog.addEventListener("close", () => queueMicrotask(() => targetEd.focus()), { once: true });
     },
+  );
+  dialog.addEventListener(
+    "close",
+    () =>
+      queueMicrotask(() => {
+        if (!dialog.open && w?.file === f && dock.visible("source")) targetEd.focus();
+      }),
+    { once: true },
   );
   const inp = dialog.querySelector<HTMLInputElement>('input[name="pos"]');
   inp?.select();
@@ -1974,7 +1982,7 @@ async function action(a, v = "", trigger = null) {
     put("dark", dark);
     setupTheme();
     refreshSourceGutters();
-    for (let s of sessions) s.term.options.theme = ioTheme();
+    for (const s of sessions) if (s.term) s.term.options.theme = ioTheme();
     if (serial?.term) serial.term.options.theme = ioTheme();
     head();
     return;
@@ -2048,7 +2056,9 @@ async function action(a, v = "", trigger = null) {
       showFile(b.file);
     }
     const f = w.file;
-    if (b.view && f?.m && (f === b.file || (b.previewPath && f.path === b.previewPath))) {
+    if (f?.fullDiffActive && diffEd && f === b.file) {
+      if (b.fullDiffView) diffEd.getModifiedEditor().restoreViewState(b.fullDiffView);
+    } else if (b.view && f?.m && (f === b.file || (b.previewPath && f.path === b.previewPath))) {
       const unchanged = b.modelId === f.m.id
         ? b.version === f.m.getAlternativeVersionId()
         : !f.dirty && b.hash != null && b.hash === f.hash;
@@ -2074,7 +2084,7 @@ async function action(a, v = "", trigger = null) {
   if (a.startsWith("transfer")) return transfers.action(a,v);
   if (a === "scene") {
     if (!w && (v === "git" || v === "build")) return projects();
-    if (v === "git" && gitDock !== "workspace") {
+    if (v === "git" && gitDock !== "workspace" && !dock.floating("git")) {
       if (!isGitShown()) gitPanel.followFile(w);
       if (!dock.visible("source")) dock.select("source");
       if (gitDock === "in-files") {

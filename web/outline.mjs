@@ -68,7 +68,7 @@ export function extractOutline(text, path = "") {
     items.push({ kind, name: name.trim(), line, detail });
   };
 
-  if (ext === "md" || ext === "markdown") {
+  if (ext === "md" || ext === "markdown" || ext === "mdx") {
     let fenced = false;
     for (let i = 0; i < lines.length; i++) {
       const s = lines[i];
@@ -150,7 +150,7 @@ export function extractOutline(text, path = "") {
     return items;
   }
 
-  if (ext === "sh" || ext === "bash") {
+  if (ext === "sh" || ext === "bash" || ext === "zsh") {
     for (let i = 0; i < lines.length; i++) {
       const s = lines[i].trim();
       if (!s || s.startsWith("#")) continue;
