@@ -3136,3 +3136,35 @@ test("wave-27 Ctrl+B from non-source scenes opens sidebar instead of hiding it, 
   assert.equal(await p.evaluate(() => document.getElementById("dialog").open), true);
   await p.keyboard.press("Escape");
 });
+
+test("wave-28 file tree aria-current sync, #gitRepoFilter Escape clear & sticky #gitPages border/padding", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+
+  // 1. File tree active row carries aria-current="true" and moves cleanly on tab/file switch
+  await click("file", "a.c");
+  assert.equal(await p.locator('#list [data-action="file"][data-value="a.c"]').getAttribute("aria-current"), "true");
+  assert.equal(await p.locator('#list [data-action="file"][data-value="b.c"]').getAttribute("aria-current"), null);
+  await click("file", "b.c");
+  assert.equal(await p.locator('#list [data-action="file"][data-value="b.c"]').getAttribute("aria-current"), "true");
+  assert.equal(await p.locator('#list [data-action="file"][data-value="a.c"]').getAttribute("aria-current"), null);
+
+  // 2. Multi-repo #gitRepoFilter clears on Escape & sticky #gitPages has bottom border
+  await p.evaluate(() => {
+    const dirs = Array.from({ length: 40 }, (_, i) => `repo_${String(i + 1).padStart(2, "0")}`);
+    mock.gitDirs = dirs;
+    mock.gitDiscovery = { batch: true, sources: {}, warnings: [], partial: false };
+    mock.gitStatus = Object.fromEntries(dirs.map((d) => [d, []]));
+  });
+  await click("git");
+  await p.locator('#gitList [data-action="gitOverview"]').waitFor();
+  await p.locator('#gitList [data-action="gitOverview"]').click();
+  await p.locator("#gitRepoFilter").waitFor({ state: "visible" });
+  const pagesBorder = await p.locator("#gitPages").evaluate((el) => getComputedStyle(el).borderBottomWidth);
+  assert.equal(pagesBorder, "1px");
+  await p.locator("#gitRepoFilter").fill("repo_01");
+  await p.waitForFunction(() => document.querySelectorAll("#gitRepos .gitRepo").length === 1);
+  await p.locator("#gitRepoFilter").press("Escape");
+  await p.waitForFunction(() => document.getElementById("gitRepoFilter")?.value === "" && document.querySelectorAll("#gitRepos .gitRepo").length > 1);
+});

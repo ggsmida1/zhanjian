@@ -193,7 +193,9 @@ export function createTreePanel(deps: TreePanelDeps) {
           (d ? "dir" : "file") +
           '" data-value="' +
           esc(path) +
-          '" title="' +
+          '"' +
+          (!d && path === w.file?.path ? ' aria-current="true"' : "") +
+          ' title="' +
           esc(path) +
           '" style="padding-left:' +
           ((depth <= 6 ? depth * 14 : 84 + Math.min(depth - 6, 8) * 6) + (d ? 3 : 25)) +
@@ -229,7 +231,12 @@ export function createTreePanel(deps: TreePanelDeps) {
     const current = list.querySelector<HTMLElement>(".row.on");
     if (current?.dataset.value === path) return;
     current?.classList.remove("on");
-    if (path) list.querySelector(rowSelector("file", path))?.classList.add("on");
+    current?.removeAttribute("aria-current");
+    if (path) {
+      const next = list.querySelector<HTMLElement>(rowSelector("file", path));
+      next?.classList.add("on");
+      next?.setAttribute("aria-current", "true");
+    }
   }
 
   // During a page request the user can scroll or leave this tree. Save a row
@@ -271,8 +278,10 @@ export function createTreePanel(deps: TreePanelDeps) {
       button.setAttribute("aria-busy", String(w.pending.has(path)));
       if (button.getAttribute("aria-expanded") !== String(expanded)) {
         button.setAttribute("aria-expanded", String(expanded));
-        button.querySelector("svg")!.outerHTML = ICONS[expanded ? "ChevronDown" : "ChevronRight"];
-        button.querySelector(".fileIcon")!.outerHTML = fileIcon(base(path), true, expanded);
+        const chevron = button.querySelector("svg");
+        if (chevron) chevron.outerHTML = ICONS[expanded ? "ChevronDown" : "ChevronRight"];
+        const iconEl = button.querySelector(".fileIcon");
+        if (iconEl) iconEl.outerHTML = fileIcon(base(path), true, expanded);
       }
     }
     const children = button ? (button.parentElement!.nextElementSibling as HTMLElement) : list;

@@ -223,6 +223,14 @@ export function createGitPanel({
       applySearch(activeHost.x, activeHost.g, event.target.value);
     }
   });
+  el("list").addEventListener("keydown", event => {
+    if (event.key === "Escape" && event.target === el("gitRepoFilter") && event.target.value &&
+        !event.isComposing && event.keyCode !== 229 && activeHost && activeHost.x.git === activeHost.g) {
+      event.preventDefault();
+      event.target.value = "";
+      applySearch(activeHost.x, activeHost.g, "");
+    }
+  });
   el("list").addEventListener("scroll", event => {
     const log = event.target;
     if (log.id !== "gitLogRows" || !activeHost || !log.clientHeight) return;
