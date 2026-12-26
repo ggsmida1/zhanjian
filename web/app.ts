@@ -2202,8 +2202,8 @@ async function action(a, v = "", trigger = null) {
     form(
       "串口关键词高亮规则",
       '<p>每行一条，格式为 <code>颜色:关键词</code>（颜色支持 <code>red</code> / <code>amber</code> / <code>green</code> / <code>cyan</code>，省略颜色默认为 <code>amber</code>）。实时终端与筛选视图同步生效。</p>' +
-        '<div class="line" style="margin-bottom:6px">' +
-        btn("serialHighlightPreset", "填入 BSP 常用预设", "Palette") +
+        '<div class="line">' +
+        btn("serialHighlightPreset", "填入 BSP 常用预设", "Palette", "dialogActionBtn") +
         '</div>' +
         '<textarea id="serialHighlightInput" name="rules" rows="7" spellcheck="false" placeholder="red:panic&#10;red:avc: denied&#10;amber:timeout">' +
         esc(initial) +
@@ -2956,14 +2956,21 @@ function floatEditor(doc) {
     host.remove();
     // Drop any animation frame still queued on the closing popup window so
     // Monaco's View resumes scheduling paints on the main window.
-    const view = (ed as any)._modelData?.view;
-    if (view?._renderAnimationFrame) {
-      view._renderAnimationFrame.dispose?.();
-      view._renderAnimationFrame = null;
+    const flushEditor = (instance: any) => {
+      const view = instance?._modelData?.view;
+      if (view?._renderAnimationFrame) {
+        view._renderAnimationFrame.dispose?.();
+        view._renderAnimationFrame = null;
+      }
+      instance?.layout?.();
+      instance?.render?.(true);
+    };
+    flushEditor(ed);
+    if (diffEd) {
+      flushEditor(diffEd.getOriginalEditor());
+      flushEditor(diffEd.getModifiedEditor());
+      diffEd.layout();
     }
-    ed.layout();
-    ed.render(true);
-    diffEd?.layout();
   };
 }
 let windowNumber = 1;

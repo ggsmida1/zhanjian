@@ -205,7 +205,7 @@ button {
   cursor: pointer;
   flex: none;
 }
-button:hover,
+button:not(:disabled):hover,
 .on {
   color: var(--accent);
   background: var(--pick);
@@ -226,7 +226,7 @@ button:disabled {
   color: var(--bg);
   padding: 8px 14px;
 }
-.primary:hover {
+.primary:not(:disabled):hover {
   background: var(--accent);
   color: var(--bg);
   opacity: 0.9;
@@ -821,6 +821,19 @@ textarea {
 dialog label > * {
   margin-top: 5px;
   font-size: 13px;
+}
+dialog p code {
+  font: 12px var(--mono-font);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+.layoutActions button,
+.dialogActionBtn {
+  border: 1px solid var(--line);
+  background: var(--soft);
 }
 dialog[data-mode="folder"] {
   width: min(640px, 82vw);

@@ -2047,3 +2047,67 @@ test("wave-7 UI fixes: Ocean active tabs, Fog/Ocean file tree hover, serial port
   // Without cap: 10 * 14 + 25 = 165px; with progressive cap: 84 + 4 * 6 + 25 = 133px
   assert.ok(deepPad > 100 && deepPad <= 140, `expected capped deep indent <= 140px, got ${deepPad}`);
 });
+
+test("wave-8 visual polish: disabled button hover guard, wider serialPort select, bordered dialog/empty action buttons, inline code chips", async (t) => {
+  const { p, open, click, release } = await app(t);
+  await open();
+
+  // 1. Disconnected serial scene: disabled quick-command buttons do not highlight on hover, #serialPort allows 230px, empty button bordered
+  await p.evaluate(() => {
+    mock.portsList = ["COM7"];
+    mock.portLabels = { COM7: "USB-SERIAL CH340" };
+  });
+  await scene(p, "serial").click();
+  await p.locator('#serialPane .serialCmdRow [data-action="runSerial"]').first().waitFor({ state: "visible" });
+  const disabledCmd = p.locator('#serialPane .serialCmdRow [data-action="runSerial"]').first();
+  assert.equal(await disabledCmd.isDisabled(), true);
+  await disabledCmd.hover({ force: true });
+  const serialChecks = await p.evaluate(() => {
+    const cmd = document.querySelector('#serialPane .serialCmdRow [data-action="runSerial"]');
+    const sel = document.querySelector("#serialPort");
+    const emptyBtn = document.querySelector('#serialPane .logEmpty [data-action="ports"]');
+    return {
+      disabledHoverBg: getComputedStyle(cmd).backgroundColor,
+      selectMaxW: parseFloat(getComputedStyle(sel).maxWidth),
+      emptyBtnBorder: getComputedStyle(emptyBtn).borderTopWidth,
+    };
+  });
+  assert.equal(serialChecks.disabledHoverBg, "rgba(0, 0, 0, 0)");
+  assert.ok(serialChecks.selectMaxW >= 220, `expected #serialPort max-width >= 220px, got ${serialChecks.selectMaxW}`);
+  assert.equal(serialChecks.emptyBtnBorder, "1px");
+
+  // 2. Serial highlights modal: inline <code> chips have border & padding, preset button has crisp border
+  await click("ports");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await release("connect");
+  await click("serialHighlights");
+  await p.locator("#dialog[open] #serialHighlightInput").waitFor({ state: "visible" });
+  const hlChecks = await p.evaluate(() => {
+    const code = document.querySelector("#dialog p code");
+    const preset = document.querySelector('#dialog [data-action="serialHighlightPreset"]');
+    return {
+      codeBorder: getComputedStyle(code).borderTopWidth,
+      codePadLeft: parseFloat(getComputedStyle(code).paddingLeft),
+      presetBorder: getComputedStyle(preset).borderTopWidth,
+    };
+  });
+  assert.equal(hlChecks.codeBorder, "1px");
+  assert.ok(hlChecks.codePadLeft >= 4);
+  assert.equal(hlChecks.presetBorder, "1px");
+  await p.keyboard.press("Escape");
+
+  // 3. Layout dialog action buttons (.layoutActions button) have crisp 1px border
+  await p.evaluate(() => {
+    const b = document.createElement("button");
+    b.dataset.action = "layouts";
+    document.body.append(b);
+    b.click();
+    b.remove();
+  });
+  await p.locator("#dialog[open] .layoutActions button").first().waitFor({ state: "visible" });
+  const layoutBtnBorder = await p.evaluate(() =>
+    getComputedStyle(document.querySelector("#dialog .layoutActions button")).borderTopWidth,
+  );
+  assert.equal(layoutBtnBorder, "1px");
+  await p.keyboard.press("Escape");
+});

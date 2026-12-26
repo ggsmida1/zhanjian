@@ -188,7 +188,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
 .dockDivider[data-axis=y]::before { top:2px; left:calc(50% - 15px); height:2px; width:30px; }
 .dockDivider:is(:hover,:active,:focus-visible) { background:var(--accent); outline:0; }
 .floating [data-pane] { position:relative; inset:auto!important; width:100%!important; height:auto!important; flex:1!important; border-radius:0; }
-.floating .floatTitle { position:relative; height:36px; flex:none; padding:0 10px; gap:8px; border-radius:0; }
+.floating .floatTitle { position:relative; height:36px; flex:none; padding:0 10px; gap:8px; border:0; border-bottom:1px solid var(--line); border-radius:0; }
 .logContent { display:flex; flex:1; min-height:0; min-width:0; container:logs / size; }
 .logMain,.logAside { display:flex; flex-direction:column; min-width:0; min-height:0; }
 .logMain { flex:1; }
@@ -211,6 +211,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
 .logWarning { color:var(--git-mod-fg); background:var(--git-mod-bg); }
 .logEmpty { margin:auto; text-align:center; padding:20px; overflow:auto; max-width:100%; }
 .logEmpty .primary { margin-top:8px; }
+.logEmpty button:not(.primary) { margin-top:8px; border:1px solid var(--line); background:var(--soft); }
 .logEmpty>svg { width:30px; height:30px; margin-bottom:12px; color:var(--accent); }
 .firstIssue { border-top:1px solid var(--line); padding:4px 7px; }
 .firstIssue button { font-size:12px; }
@@ -218,7 +219,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
 .serialTerm > div { position:absolute; inset:5px 10px; }
 .serialTerm.serialLocked { box-shadow:inset 0 2px 0 var(--git-mod-fg); }
 .serialQuick { gap:5px; flex:none; }
-.serialQuick select { height:27px; padding:2px 6px; min-width:92px; max-width:150px; background:var(--bg); font:13px var(--mono-font); }
+.serialQuick select { height:27px; padding:2px 6px; min-width:92px; max-width:230px; background:var(--bg); font:13px var(--mono-font); }
 .serialQuick input { width:84px; min-width:72px; height:27px; padding:2px 6px; background:var(--bg); font:13px var(--mono-font); }
 .serialQuick button { height:27px; }
 .serialFilterWrap { position:relative; display:inline-flex; align-items:center; flex:0 1 auto; }
@@ -250,6 +251,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
   #serialPane .logAside { width:min(236px, 42%); }
   .logBar { gap:2px; }
   .logBar .logFilter { width:100px; }
+  #serialPane .serialQuick select { max-width:150px; }
 }
 @container logs (max-width:580px) {
   #serialPane .logAside, #serialPane [data-action="serialAside"] { display:none; }
