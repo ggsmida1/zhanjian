@@ -1857,7 +1857,7 @@ test("wave-4 UI polish: search select width, outline info hint & leading icon, t
   await p.keyboard.press("Escape");
 });
 
-test("wave-5 UI polish: sidebarTab dark tab style, git log keeps date unclipped, sidebar toggle reflects scene visibility, active shell close visible", async (t) => {
+test("wave-5 UI polish: sidebarTab dark tab style, git log keeps date unclipped, sidebar toggle reflects scene visibility", async (t) => {
   const { p, open, click, release } = await app(t);
   await p.evaluate(() => {
     localStorage.setItem("theme", JSON.stringify("ocean"));
@@ -1895,13 +1895,6 @@ test("wave-5 UI polish: sidebarTab dark tab style, git log keeps date unclipped,
   await release("connect");
   await p.locator("#bar .sessionTab").first().waitFor({ state: "visible" });
   assert.equal(await p.evaluate(() => document.querySelector('#top [data-action="toggle"]').classList.contains("on")), false);
-
-  // 4. Active terminal tab close button is discoverable (opacity > 0.5) without needing hover
-  const closeOpacity = await p.evaluate(() => {
-    const btn = document.querySelector('#bar .sessionTab [data-action="endShell"]');
-    return parseFloat(getComputedStyle(btn).opacity);
-  });
-  assert.ok(closeOpacity > 0.5, `expected active shell close button opacity > 0.5, got ${closeOpacity}`);
 });
 
 test("wave-6 UI polish: Ctrl+Tab closes stale outline popup, middle-click guarded & prevents autoscroll, find widget themed in Ocean", async (t) => {
@@ -1950,4 +1943,107 @@ test("wave-6 UI polish: Ctrl+Tab closes stale outline popup, middle-click guarde
   await p.locator("#editor .find-widget.visible").waitFor({ state: "visible" });
   const findBg = await p.evaluate(() => getComputedStyle(document.querySelector("#editor .find-widget")).backgroundColor);
   assert.equal(findBg, "rgb(17, 29, 40)");
+});
+
+test("wave-7 UI fixes: Ocean active tabs, Fog/Ocean file tree hover, serial ports labels & saved defaults, deep tree indent, dark fileMenu", async (t) => {
+  const { p, open, click, release } = await app(t);
+  await p.evaluate(() => {
+    localStorage.setItem("theme", JSON.stringify("ocean"));
+    localStorage.setItem("serialPort", JSON.stringify("COM7"));
+    localStorage.setItem("serialBaud", JSON.stringify("921600"));
+  });
+  await p.reload();
+  await open();
+
+  // 1. Ocean theme active scene & terminal tabs keep Ocean fill (not overridden by dark-contrast transparent rule)
+  await scene(p, "shell").click();
+  await release("connect");
+  await p.locator("#bar .sessionTab [data-action=session].on").waitFor({ state: "visible" });
+  const oceanTabs = await p.evaluate(() => ({
+    sceneImg: getComputedStyle(document.querySelector("#tools .sceneButton.on")).backgroundImage,
+    shellBg: getComputedStyle(document.querySelector("#bar .sessionTab [data-action=session].on")).backgroundColor,
+  }));
+  assert.match(oceanTabs.sceneImg, /linear-gradient/);
+  assert.equal(oceanTabs.shellBg, "rgb(22, 56, 63)");
+  await scene(p, "source").click();
+
+  // 2. File tree hover background differs from sidebar container background in Ocean and Fog Light themes
+  const checkHoverDiff = async () => {
+    const row = p.locator('#list .folderRow button[data-action="file"]').first();
+    await row.hover();
+    return p.evaluate(() => {
+      const asideBg = getComputedStyle(document.querySelector("#sidebar")).backgroundColor;
+      const rowEl = document.querySelector('#list .folderRow button[data-action="file"]');
+      return { asideBg, rowBg: getComputedStyle(rowEl).backgroundColor };
+    });
+  };
+  const oceanHover = await checkHoverDiff();
+  assert.notEqual(oceanHover.rowBg, oceanHover.asideBg);
+
+  await click("theme"); // Ocean -> Fog Light (or cycle until light)
+  await p.evaluate(() => {
+    document.body.classList.remove("dark", "ocean");
+  });
+  const fogHover = await checkHoverDiff();
+  assert.notEqual(fogHover.rowBg, fogHover.asideBg);
+
+  // 3. Dark Contrast file context menu uses elevated #09141a surface
+  await p.evaluate(() => {
+    document.body.classList.add("dark");
+    document.body.classList.remove("ocean");
+  });
+  await p.locator('#list button[data-action="file"]').first().click({ button: "right" });
+  await p.locator(".fileMenu").waitFor({ state: "visible" });
+  const menuBg = await p.evaluate(() => getComputedStyle(document.querySelector(".fileMenu")).backgroundColor);
+  assert.equal(menuBg, "rgb(9, 20, 26)");
+  await p.keyboard.press("Escape");
+
+  // 4. Serial ports() modal shows friendly port labels and pre-selects saved port & baud
+  await p.evaluate(() => {
+    mock.portsList = ["COM3", "COM7"];
+    mock.portLabels = { COM3: "Intel AMT", COM7: "USB-SERIAL CH340" };
+  });
+  await scene(p, "serial").click();
+  await click("ports");
+  await p.locator("dialog select[name=port]").waitFor({ state: "visible" });
+  const modalState = await p.evaluate(() => {
+    const sel = document.querySelector("dialog select[name=port]");
+    const baud = document.querySelector("dialog input[name=baud]");
+    return {
+      selectedPort: sel.value,
+      options: [...sel.options].map((o) => ({ value: o.value, text: o.textContent })),
+      baud: baud.value,
+    };
+  });
+  assert.equal(modalState.selectedPort, "COM7");
+  assert.equal(modalState.baud, "921600");
+  assert.equal(modalState.options[1].text, "COM7 · USB-SERIAL CH340");
+  await p.keyboard.press("Escape");
+  await scene(p, "source").click();
+
+  // 5. Deep file tree caps progressive indentation so filenames remain legible
+  await p.evaluate(() => {
+    const levels = ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10"];
+    mock.branchSwitches = 1;
+    mock.checkoutTree = {};
+    let cur = "";
+    for (const seg of levels) {
+      const next = cur ? cur + "/" + seg : seg;
+      mock.checkoutTree[cur] = [[seg, true]];
+      cur = next;
+    }
+    mock.checkoutTree[cur] = [["deep_driver.c", false]];
+  });
+  await click("refresh");
+  let path = "";
+  for (const seg of ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10"]) {
+    path = path ? path + "/" + seg : seg;
+    await click("dir", path);
+  }
+  const deepPad = await p.evaluate((target) => {
+    const el = document.querySelector(`#list [data-action="file"][data-value="${target}"]`);
+    return el ? parseFloat(getComputedStyle(el).paddingLeft) : -1;
+  }, path + "/deep_driver.c");
+  // Without cap: 10 * 14 + 25 = 165px; with progressive cap: 84 + 4 * 6 + 25 = 133px
+  assert.ok(deepPad > 100 && deepPad <= 140, `expected capped deep indent <= 140px, got ${deepPad}`);
 });

@@ -741,23 +741,45 @@ export function createSerialManager(deps: SerialManagerDeps) {
       !dialog.open &&
       origin === dialog.querySelector("form");
     let list: string[];
+    let labels: Record<string, string> = {};
     try {
-      list = await io("", "ports");
+      const res = await Promise.all([
+        io("", "ports"),
+        io("", "portLabels").catch(() => ({})),
+      ]);
+      list = res[0];
+      labels = res[1] && typeof res[1] === "object" ? res[1] : {};
     } catch (e) {
       if (current()) throw e;
       return;
     }
     if (!current()) return;
     const w = getWorkspace();
+    const savedPort = read("serialPort", "");
+    const savedBaud = read("serialBaud", "115200") || "115200";
     form(
       "连接本机串口",
       "<p>8N1 · UTF-8　手动关联 " +
         esc(w ? project(w) : "本机") +
         "</p><label>端口<select name=port required>" +
-        list.map((p) => "<option>" + esc(p) + "</option>").join("") +
+        list
+          .map((p) => {
+            const desc = labels[p];
+            const text = desc ? p + " · " + desc : p;
+            return (
+              '<option value="' +
+              esc(p) +
+              '"' +
+              (p === savedPort ? " selected" : "") +
+              ">" +
+              esc(text) +
+              "</option>"
+            );
+          })
+          .join("") +
         "</select></label>" +
         (!list.length ? "<small>未发现可用端口，请插入设备后重新打开。</small>" : "") +
-        field("baud", "波特率", "", "115200"),
+        field("baud", "波特率", "", String(savedBaud)),
       "连接",
       async (d) => {
         const curW = getWorkspace();

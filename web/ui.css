@@ -683,10 +683,6 @@ mark.hl-cyan { background: rgba(6, 182, 212, 0.22); color: var(--accent); border
   opacity: 0;
   pointer-events: none;
 }
-#bar .sessionTab:has([data-action="session"].on) [data-action="endShell"] {
-  opacity: 0.72;
-  pointer-events: auto;
-}
 #bar .sessionTab:is(:hover, :has(:focus-visible)) [data-action="endShell"] {
   opacity: 1;
   pointer-events: auto;
@@ -869,7 +865,10 @@ textarea {
   color: var(--sub);
   font-size: 12px;
 }
-.folderRow .row:not(.on):hover,
+.folderRow .row:not(.on):hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 7%, var(--soft));
+}
 #results [aria-selected=false]:hover {
   color: var(--ink);
   background: var(--soft);
@@ -1001,6 +1000,15 @@ form:has(#picker) #message {
   background: var(--soft);
   color: var(--ink);
   box-shadow: 0 8px 24px #0003;
+}
+.dark .fileMenu {
+  background: #09141a;
+  border-color: var(--accent);
+  box-shadow: 0 10px 28px #000a;
+}
+.ocean .fileMenu {
+  background: var(--soft);
+  border-color: var(--line);
 }
 .treeHeading .caption { min-width: 0; }
 
@@ -1422,13 +1430,15 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .dark #tabs, .dark #panel { border-radius: 8px 8px 0 0; }
 .dark #panel button, .dark #tools button, .dark header button { padding-block: 4px; }
 .dark .tab.on { box-shadow: inset 0 -2px var(--accent); }
-.dark :is(header, #panel, #tools, #bar) button.on:not(.sidebarTab) {
+.dark:not(.ocean) :is(header, #panel, #tools, #bar) button.on:not(.sidebarTab) {
   color: var(--ink);
   background: transparent;
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 .dark .folderRow .row:not(.on):hover,
 .dark #results [aria-selected=false]:hover { background: #122028; }
+.ocean .folderRow .row:not(.on):hover,
+.ocean #results [aria-selected=false]:hover { background: #1a2c3b; }
 .dark :is(input, textarea, select, kbd, dialog, #gitRepoFilter, .gitBranch) {
   border-color: var(--accent);
 }

@@ -9,14 +9,14 @@
 .txTitle button, .txJob button { padding:5px; color:var(--sub); }
 .txTitle button:hover, .txJob button:hover { color:var(--accent); }
 .txPath { margin:3px 0; }
-.txPath input { flex:1; padding:6px 9px; border:1px solid var(--line); font:13px var(--mono-font); }
+.txPath input { flex:1; min-width:0; padding:6px 9px; background:var(--bg); border:1px solid var(--line); font:13px var(--mono-font); }
 .txEntries, .txJobs { flex:1; overflow:auto; scrollbar-width:thin; }
 .txEntries { padding:0 7px 6px; }
 .txEntry { display:flex; align-items:center; padding-left:7px; border-radius:5px; }
 .txEntry:hover { background:var(--soft); }
 .txEntry.chosen { background:var(--pick); color:var(--accent); }
 .txEntry input { width:15px; height:15px; padding:0; margin:0 5px 0 0; accent-color:var(--accent); cursor:pointer; }
-.txEntry button { flex:1; gap:9px; text-align:left; height:33px; }
+.txEntry button { flex:1; min-width:0; gap:9px; text-align:left; height:33px; }
 .txEntry button:hover { background:none; }
 .txEntry svg { width:13px; color:var(--sub); }
 .txEntry small, .txStat { font:12px var(--mono-font); }

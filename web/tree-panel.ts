@@ -196,7 +196,7 @@ export function createTreePanel(deps: TreePanelDeps) {
           '" title="' +
           esc(path) +
           '" style="padding-left:' +
-          (depth * 14 + (d ? 3 : 25)) +
+          ((depth <= 6 ? depth * 14 : 84 + Math.min(depth - 6, 8) * 6) + (d ? 3 : 25)) +
           'px" ' +
           (d ? 'aria-expanded="' + opened + '" aria-busy="' + w.pending.has(path) + '"' : "") +
           ">" +

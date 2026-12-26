@@ -1289,7 +1289,8 @@ function closeTab(i, discard = false) {
     const next = w.tabs[i] || w.tabs.at(-1);
     if (next?.lazy) showFile(null);
     showFile(next);
-  } else ed.focus();
+  } else if (w.file?.fullDiffActive && diffEd) diffEd.getModifiedEditor().focus();
+  else ed.focus();
   disposeFullDiff(f);
   f.m?.dispose();
   tabs();
@@ -3041,6 +3042,7 @@ dock = createDock({
             const slotX = Math.min(hr.right + 4, Math.max(pr.left + 4, actionsLeft - 52));
             const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
             if (e.clientX >= hr.left && e.clientX <= actionsLeft) {
+              if (gitDock === "in-files") return { cancel: true };
               return {
                 shell: true,
                 kind: "git-in-files",
@@ -3178,7 +3180,8 @@ dock = createDock({
         break;
       case "git-workspace-right":
         setGitDock("workspace");
-        dock.move("git", "source", "right");
+        if (dock.visible("source")) dock.move("git", "source", "right");
+        else dock.show("git");
         gitPanel.checkActive();
         break;
       case "files-between-source-and-right-git":
