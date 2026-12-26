@@ -164,6 +164,8 @@ export function createDiagnostics(deps: DiagnosticsDeps) {
               serial.lines.length +
               " 行" +
               (serial.closed ? " · 已断开" : "") +
+              (serial.closeFailed ? " · 断开失败" : "") +
+              (serial.locked ? " · 只读" : "") +
               (serial.recordPath ? " · 录制中" : ""),
           )
         : "未连接") +

@@ -361,7 +361,8 @@ export function createGitPopups(deps: GitPopupsDeps) {
   }
 
   function openOutline(x: any, f: any, button: HTMLElement | null): void {
-    if (!x || !f?.m || f.problem || f.m.getLanguageId() === "git-patch") return;
+    const model = f?.fullDiffActive && f.fullDiff?.modified ? f.fullDiff.modified : f?.m;
+    if (!x || !model || f.problem || model.getLanguageId() === "git-patch") return;
     const pop = openGitPopup(
       x,
       x.git,
@@ -372,11 +373,12 @@ export function createGitPopups(deps: GitPopupsDeps) {
     );
     if (!pop) return;
     const { input, list, hint } = pop;
-    const symbols = extractOutline(f.m.getValue(), f.path || f.title || "");
+    const pathHint = f.source?.path || f.path || f.title || "";
+    const symbols = extractOutline(model.getValue(), pathHint);
     const cursorLine = getActiveEditor().getPosition()?.lineNumber || 1;
     hint.classList.add("info");
     hint.textContent = symbols.length
-      ? base(f.path || f.title || "") + " · 共 " + symbols.length + " 个符号（回车跳转）"
+      ? base(pathHint) + " · 共 " + symbols.length + " 个符号（回车跳转）"
       : "当前文件未识别到函数、结构体或节点";
     function render() {
       const term = input.value.trim().toLowerCase();

@@ -757,7 +757,7 @@ function renderCrumb(f) {
             ? btn("outline", "", "ListFilter", "", "源码符号大纲 (Ctrl+Shift+O)") +
               btn("fileHistory", "", "History", "", "查看当前文件 Git 提交历史") +
               btn("fileBlame", "", "GitGraph", f.blameOn ? "on" : "", f.blameOn ? "关闭 Git Blame 归责视图" : "显示当前文件 Git Blame 逐行归责")
-            : f.m && !f.problem && f.m.getLanguageId() !== "git-patch"
+            : f.m && !f.problem && (f.fullDiffActive || f.m.getLanguageId() !== "git-patch")
               ? btn("outline", "", "ListFilter", "", "源码符号大纲 (Ctrl+Shift+O)")
               : "") +
           (f.truncated ? '<span class="accent" title="' + esc(f.externalLink || f.path) + '">' +
@@ -2668,20 +2668,22 @@ function dispatchKey(e) {
       return;
     }
     if (dialog.open || e.isComposing) return;
-    if (e.key === "Delete" && e.target.matches?.('[data-action="session"]')) {
+    const asEl = (n: any): HTMLElement | null => (n && n.nodeType === 1 ? n : null);
+    const targetEl = asEl(e.target);
+    if (e.key === "Delete" && targetEl?.matches('[data-action="session"]')) {
       e.preventDefault();
-      if (!e.repeat && !switchingBranch) endShell(sessions[+e.target.dataset.value]).catch(notify);
+      if (!e.repeat && !switchingBranch) endShell(sessions[+targetEl.dataset.value]).catch(notify);
       return;
     }
-    if (e.target.id === "gitMessage" && e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.keyCode !== 229) {
+    if (targetEl?.id === "gitMessage" && e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.keyCode !== 229) {
       e.preventDefault();
       e.stopPropagation();
       if (!e.repeat) $("gitSubmit")?.querySelector<HTMLButtonElement>("button:enabled")?.click();
       return;
     }
-    const inputTarget = e.composedPath()[0];
+    const inputTarget = asEl(e.composedPath()[0]) || targetEl;
     if (e.key === "F4" && !e.altKey && !e.ctrlKey && !e.metaKey && e.keyCode !== 229 &&
-        w?.lastSearch?.response.items.length && !inputTarget.closest(
+        w?.lastSearch?.response.items.length && !inputTarget?.closest(
           "#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
       e.preventDefault();
       e.stopPropagation();
@@ -2689,14 +2691,14 @@ function dispatchKey(e) {
       return;
     }
     if (e.key === "F8" && !e.altKey && !e.ctrlKey && !e.metaKey && e.keyCode !== 229 &&
-        !inputTarget.closest("#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
+        !inputTarget?.closest("#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
       e.preventDefault();
       e.stopPropagation();
       if (!e.repeat) stepBuildIssue(e.shiftKey ? -1 : 1).catch(notify);
       return;
     }
     if (e.key === "F5" && e.altKey && !e.ctrlKey && !e.metaKey && e.keyCode !== 229 &&
-        (w?.file?.gutterHunks?.length || w?.file?.fullDiffActive) && !inputTarget.closest(
+        (w?.file?.gutterHunks?.length || w?.file?.fullDiffActive) && !inputTarget?.closest(
           "#bottom, .xterm, input, select, textarea:not(.inputarea), [contenteditable=true], .find-widget")) {
       e.preventDefault();
       e.stopPropagation();
@@ -2706,15 +2708,15 @@ function dispatchKey(e) {
       }
       return;
     }
-    if (e.key === "Enter" && e.target.id === "line") {
+    if (e.key === "Enter" && targetEl?.id === "line") {
       if (e.keyCode === 229) return;
       e.preventDefault();
       if (!e.repeat) send().catch(notify);
       return;
     }
-    if (e.target.closest(".xterm") || e.metaKey || e.keyCode === 229) return;
+    if (targetEl?.closest(".xterm") || e.metaKey || e.keyCode === 229) return;
     if (e.ctrlKey && !e.altKey && e.key === "Tab" && w?.tabs?.length > 1 &&
-        !inputTarget.closest("input:not(#gitPopup input), select, textarea:not(.inputarea)")) {
+        !inputTarget?.closest("input:not(#gitPopup input), select, textarea:not(.inputarea)")) {
       e.preventDefault();
       e.stopPropagation();
       const idx = w.tabs.indexOf(w.file);
@@ -2723,6 +2725,8 @@ function dispatchKey(e) {
       return;
     }
     const key = e.key.toLowerCase();
+    const sourceDoc = $("sourcePane")?.ownerDocument;
+    const eventDoc = targetEl?.ownerDocument ?? (e.target?.nodeType === 9 ? e.target : e.currentTarget?.nodeType === 9 ? e.currentTarget : document);
     let a = "";
     if (e.ctrlKey && !e.altKey) {
       if (!e.shiftKey) {
@@ -2732,21 +2736,21 @@ function dispatchKey(e) {
           o: "projects",
           p: "search",
           g: "gotoLine",
-          w: w?.file && !inputTarget.closest("input, select, textarea:not(.inputarea)") ? "closeActiveTab" : "",
+          w: w?.file && eventDoc === sourceDoc && !inputTarget?.closest("input, select, textarea:not(.inputarea)") ? "closeActiveTab" : "",
           "=": "fontUp",
           "+": "fontUp",
           "-": "fontDown",
           "0": "fontReset",
         }[key];
-      } else if (w && !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
+      } else if (w && !inputTarget?.closest("input, select, textarea:not(.inputarea)")) {
         if (key === "f") a = "resumeSearch";
         if (key === "e" && w.file?.path) a = "reveal";
-        if (key === "o" && w.file?.m && !w.file.problem && w.file.m.getLanguageId() !== "git-patch") a = "outline";
+        if (key === "o" && w.file?.m && !w.file.problem && (w.file.fullDiffActive || w.file.m.getLanguageId() !== "git-patch")) a = "outline";
       }
     } else if (e.altKey && !e.shiftKey && !e.ctrlKey) {
       if (e.key === "ArrowLeft") a = "back";
       if (e.key === "ArrowRight") a = "forward";
-      if (key === "z" && !inputTarget.closest("input, select, textarea:not(.inputarea)")) a = "wordWrap";
+      if (key === "z" && !inputTarget?.closest("input, select, textarea:not(.inputarea)")) a = "wordWrap";
     }
     if (a) {
       e.preventDefault();

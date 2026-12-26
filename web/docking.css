@@ -151,8 +151,9 @@ body.ocean {
 #panel .fileHeading svg { color:var(--accent); width:15px; height:15px; }
 #gitPane:has(#gitSidebar[hidden])::after { content:"打开工程后查看 Git 仓库"; margin:auto; color:var(--sub); }
 #workspace.emptyDock::after { content:"面板已在独立窗口打开，可点击顶部入口收回"; margin:auto; color:var(--sub); }
-#workspace [data-pane]:not(.solo) #upper, #workspace [data-pane]:not(.solo) aside,
-#workspace #bottom, #workspace #buildPane, #workspace #transferPane, #workspace #serialPane { border:1px solid var(--line); border-radius:0 0 7px 7px; }
+#workspace #sourcePane:not(.solo) #upper, #workspace #sourcePane:not(.solo) aside,
+#workspace #gitPane, #workspace #bottom, #workspace #buildPane, #workspace #transferPane, #workspace #serialPane { border:1px solid var(--line); border-radius:0 0 7px 7px; }
+#workspace [data-pane]:not(.solo) :is(#tabs, #panel) { border-radius:0; }
 #workspace #bottom { flex:auto; }
 #terms { min-width:0; }
 #bar { border-top:0; }

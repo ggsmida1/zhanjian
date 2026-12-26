@@ -2579,3 +2579,83 @@ test("wave-17 floating windows & polish: floating terminal renders full height, 
   const txBorder = await p.locator("#transferPane .txFoot .primary").first().evaluate((el) => getComputedStyle(el).borderTopWidth);
   assert.equal(txBorder, "1px");
 });
+
+test("wave-18 keyboard safety, full-diff Ctrl+Shift+O, floating Ctrl+W guard, solo Git border & split tab radius", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await open();
+
+  // 1. Dispatching shortcuts directly on document (non-Element target) must never throw
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  await p.evaluate(() => {
+    for (const init of [
+      { key: "F4" },
+      { key: "F8" },
+      { key: "Tab", ctrlKey: true },
+      { key: "w", ctrlKey: true },
+      { key: "z", altKey: true },
+    ]) {
+      document.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    }
+  });
+  assert.deepEqual(errors, [], `unexpected pageerrors on document keydown: ${errors.join("; ")}`);
+
+  // 2. Ctrl+Shift+O works in full-file diff mode (even though w.file.m is git-patch)
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+    mock.gitFullDiff = {
+      original: "int helper(void) {\n  return 1;\n}\n",
+      modified: "int helper(void) {\n  return 0;\n}\n",
+    };
+  });
+  await click("git");
+  await p.locator('#gitList [data-action="work"]').first().click();
+  await p.locator('#crumb [data-action="toggleFullDiff"]').waitFor();
+  await p.locator('#crumb [data-action="toggleFullDiff"]').click();
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  await p.keyboard.press("Control+Shift+O");
+  await p.locator("#gitPopup .gitChoices button").first().waitFor({ state: "visible" });
+  assert.match(await p.innerText("#gitPopup"), /helper/);
+  await p.keyboard.press("Escape");
+
+  // 3. Ctrl+W inside a floating Git window must NOT close the active source tab in main window
+  const tabCountBefore = await p.locator("#tabs .tab").count();
+  assert.ok(tabCountBefore >= 1);
+  const [gitWin] = await Promise.all([
+    p.context().waitForEvent("page"),
+    p.locator('.dockStrip[data-drag="git"] [data-dock="out"]').click(),
+  ]);
+  await gitWin.locator("body.floating #gitPane").waitFor({ state: "visible" });
+  await gitWin.keyboard.press("Control+w");
+  await p.waitForTimeout(100);
+  assert.equal(await p.locator("#tabs .tab").count(), tabCountBefore);
+  await gitWin.locator('[data-action="dockBack"]').click();
+  await p.locator("#workspace #gitPane").waitFor({ state: "visible" });
+
+  // 4. Split #sourcePane #tabs has flat top border-radius (0px) and maximized/solo #gitPane keeps 1px border
+  const splitTabRadius = await p.locator("#tabs").evaluate((el) => getComputedStyle(el).borderTopLeftRadius);
+  assert.equal(splitTabRadius, "0px");
+  await p.locator('.dockStrip[data-drag="git"] [data-dock="zoom"]').click();
+  const soloGitBorder = await p.locator("#gitPane").evaluate((el) => ({
+    solo: el.classList.contains("solo"),
+    borderLeft: getComputedStyle(el).borderLeftWidth,
+    borderBottom: getComputedStyle(el).borderBottomWidth,
+  }));
+  assert.equal(soloGitBorder.solo, true);
+  assert.equal(soloGitBorder.borderLeft, "1px");
+  assert.equal(soloGitBorder.borderBottom, "1px");
+  await p.locator('.dockStrip[data-drag="git"] [data-dock="zoom"]').click();
+
+  // 5. Diagnostics modal shows serial readonly state when locked
+  await scene(p, "serial").click();
+  await click("ports");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await release("connect");
+  await click("serialLock");
+  await click("diagnostics");
+  await p.locator("#dialog[open] .diagList").waitFor();
+  assert.match(await p.innerText("#dialog"), /只读/);
+  await p.keyboard.press("Escape");
+});
