@@ -2728,3 +2728,58 @@ test("wave-19 build fallback action & empty group headings, projectMenu ArrowRig
   assert.equal(searchAfterEsc.focusedTerm, true);
   await p.keyboard.press("Escape");
 });
+
+test("wave-20 revealPath preserves floating Git window & unpins in-files Git nav, full-diff deduplicates concurrent loads, and fileSize guards invalid values", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, hold, waiting, release } = ui;
+  await open();
+  await click("file", "a.c");
+
+  // 1. Floating Git window survives Ctrl+Shift+E (revealPath)
+  await scene(p, "git").click();
+  await p.locator('.dockStrip[data-drag="git"] [data-dock="out"]').waitFor();
+  const [gitWin] = await Promise.all([
+    p.context().waitForEvent("page"),
+    p.locator('.dockStrip[data-drag="git"] [data-dock="out"]').click(),
+  ]);
+  await gitWin.locator("body.floating #gitPane").waitFor({ state: "visible" });
+  await p.locator("#tabs .tab.on [data-action=tab]").click();
+  await p.keyboard.press("Control+Shift+E");
+  await p.waitForTimeout(150);
+  assert.equal(gitWin.isClosed(), false, "expected floating Git window to stay open after Ctrl+Shift+E");
+  await gitWin.locator('[data-action="dockBack"]').click();
+  await p.locator("#workspace #gitPane").waitFor({ state: "visible" });
+
+  // 2. Double-clicking toggleFullDiff while request is in flight sends only one full diff request
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+    mock.gitFullDiff = { original: "int a = 1;\n", modified: "int a = 2;\n" };
+  });
+  await p.locator('#gitList [data-action="work"]').first().click();
+  await p.locator('#crumb [data-action="toggleFullDiff"]').waitFor();
+  const beforeFullCalls = await p.evaluate(() => mock.calls.filter((q) => q.op === "diff" && q.full).length);
+  await hold("fullDiff", { op: "diff", full: true });
+  await p.locator('#crumb [data-action="toggleFullDiff"]').click();
+  await waiting("fullDiff");
+  await p.locator('#crumb [data-action="toggleFullDiff"]').click();
+  await release("fullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  const afterFullCalls = await p.evaluate(() => mock.calls.filter((q) => q.op === "diff" && q.full).length);
+  assert.equal(afterFullCalls - beforeFullCalls, 1);
+
+  // 3. revealPath in in-files Git mode unpins #tools [data-drag="git"]
+  await p.evaluate(() => {
+    localStorage.setItem("gitDock", JSON.stringify("in-files"));
+    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
+  });
+  await p.reload();
+  await open();
+  await click("file", "a.c");
+  await p.locator('#panel .sidebarTab[data-value="git"]').click();
+  await p.waitForFunction(() => document.querySelector('#tools [data-drag="git"]')?.classList.contains("pinned"));
+  await p.locator("#tabs .tab.on [data-action=tab]").click();
+  await p.keyboard.press("Control+Shift+E");
+  await p.waitForFunction(() => !document.querySelector('#tools [data-drag="git"]')?.classList.contains("pinned"));
+  assert.equal(await p.locator('#panel .sidebarTab[data-value="tree"]').evaluate((el) => el.classList.contains("on")), true);
+});

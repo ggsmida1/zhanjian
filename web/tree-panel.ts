@@ -621,8 +621,9 @@ export function createTreePanel(deps: TreePanelDeps) {
     if (getGitDock() === "in-files") {
       setSidebarTab("tree");
       put("sidebarTab", "tree");
+      dock.draw();
     }
-    if (dock.visible("git")) dock.hide("git", true);
+    if (dock.visible("git") && !dock.floating("git")) dock.hide("git", true);
     const x = getWorkspace();
     const request = nextTabRequest();
     const token = bumpHistorySeq();

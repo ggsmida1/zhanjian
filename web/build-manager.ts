@@ -391,29 +391,30 @@ export function createBuildController(deps: BuildControllerDeps) {
     if (!t.finished && delay) t.timer = setTimeout(() => poll(t), delay);
   }
 
-  async function jump(line: string, t: any = getActive()): Promise<void> {
+  async function jump(line: string, t: any = getActive(), silent = false): Promise<boolean> {
     const m = diag(line);
-    if (!m || !t) return;
+    if (!m || !t) return false;
     let path = m.path.replaceAll("\\", "/");
     const root = t.root.replaceAll("\\", "/").replace(/\/$/, "");
     if (path.startsWith(root + "/")) path = path.slice(root.length + 1);
     if (t.spec) {
       const seq = nextTabRequest();
       path = await api(t, "buildSource", m.path, { spec: t.spec });
-      if (seq !== getTabSeq()) return;
+      if (seq !== getTabSeq()) return false;
     }
     const x = workspaces.get(identity(t));
     if (!x || x !== getWorkspace()) {
       if (x) switchTo(x);
-      else if (!(await enter(t))) return;
+      else if (!(await enter(t))) return false;
     } else {
       rememberFile();
     }
     const dock = getDock();
     if (!dock.visible("source")) dock.select("source");
-    if (!(await openFile(path, { line: m.line, column: m.column }))) return;
+    if (!(await openFile(path, { line: m.line, column: m.column }))) return false;
     head();
-    notify("显示当前工作树 · " + path + " 第 " + m.line + " 行");
+    if (!silent) notify("显示当前工作树 · " + path + " 第 " + m.line + " 行");
+    return true;
   }
 
   async function stepBuildIssue(delta: number): Promise<void> {
@@ -435,8 +436,9 @@ export function createBuildController(deps: BuildControllerDeps) {
         : (t.issueCursor + delta + pool.length) % pool.length;
     t.issueCursor = next;
     const issue = pool[next];
-    await jump(issue.line, t);
-    notify("编译诊断 " + (next + 1) + " / " + pool.length + " · " + issue.path + ":" + issue.row);
+    if (await jump(issue.line, t, true)) {
+      notify("编译诊断 " + (next + 1) + " / " + pool.length + " · " + issue.path + ":" + issue.row);
+    }
   }
 
   return {

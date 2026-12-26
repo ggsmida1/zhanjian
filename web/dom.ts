@@ -116,6 +116,7 @@ export const bytes = (b: string): Uint8Array =>
   Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
 
 export function fileSize(size: number): string {
+  if (!Number.isFinite(size) || size < 0) return "0 B";
   if (size < 1024) return size + " B";
   const unit = Math.min(4, Math.floor(Math.log2(size) / 10));
   return (size / 1024 ** unit).toFixed(2) + " " + ["B", "KiB", "MiB", "GiB", "TiB"][unit];

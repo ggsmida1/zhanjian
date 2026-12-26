@@ -173,6 +173,7 @@ export function createGitViews(deps: GitViewsDeps) {
                 return [cols[0], cols[1], cols[2], cols.slice(3).join(" ")];
               }),
             );
+            hint.classList.add("info");
             hint.textContent = relFile + " · 已加载 " + rows.length + " 条提交";
           } catch (err: any) {
             if (valid()) {
@@ -271,10 +272,12 @@ export function createGitViews(deps: GitViewsDeps) {
       " · " +
       (date || "") +
       (shortSummary ? " · " + shortSummary : "");
-    const maxCol = f.m.getLineMaxColumn(Math.min(line, f.m.getLineCount()));
+    if (f.m.isDisposed?.()) return;
+    const safeLine = Math.max(1, Math.min(line, f.m.getLineCount()));
+    const maxCol = f.m.getLineMaxColumn(safeLine);
     f.blameIds = f.m.deltaDecorations(f.blameIds || [], [
       {
-        range: new monaco.Range(line, maxCol, line, maxCol),
+        range: new monaco.Range(safeLine, maxCol, safeLine, maxCol),
         options: {
           showIfCollapsed: true,
           after: { content: inlineText, inlineClassName: "blameInline" },
@@ -485,7 +488,7 @@ export function createGitViews(deps: GitViewsDeps) {
   async function toggleFullDiff(): Promise<void> {
     const w = getWorkspace();
     const f = w?.file;
-    if (!f?.diffOpts) return;
+    if (!f?.diffOpts || f.fullDiffLoading) return;
     if (f.fullDiffActive) {
       setGitFullDiff(false);
       put("gitFullDiff", false);
@@ -497,6 +500,7 @@ export function createGitViews(deps: GitViewsDeps) {
     setGitFullDiff(true);
     put("gitFullDiff", true);
     const targetLine = patchTarget(f.m, ed.getPosition()?.lineNumber || 1)?.line || 0;
+    f.fullDiffLoading = true;
     try {
       await loadFullDiff(w, f, targetLine);
     } catch (err: any) {
@@ -504,6 +508,8 @@ export function createGitViews(deps: GitViewsDeps) {
       put("gitFullDiff", false);
       f.fullDiffActive = false;
       notify("无法打开全文对比：" + (err?.message || err));
+    } finally {
+      f.fullDiffLoading = false;
     }
   }
 
