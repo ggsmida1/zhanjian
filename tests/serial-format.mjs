@@ -37,3 +37,14 @@ test("does not prepend timestamp to bare CR when CRLF splits across chunks", () 
   const b = fmt.transform("\nhello\r\n");
   assert.equal(b.plain, "\n[08:05:09.042] hello\r\n");
 });
+
+test("preserves OSC window title sequences containing highlight keywords", () => {
+  const fmt = createSerialFormatter({
+    timestamps: false,
+    rules: [{ keyword: "ERROR", color: "red" }],
+  });
+  const osc = "\x1b]0;root@rk3576:/home/ERROR\x07";
+  const out = fmt.transform(osc + "ERROR happened\n");
+  assert.ok(out.term.startsWith(osc), "OSC title sequence must stay intact");
+  assert.ok(out.term.endsWith("\x1b[1;31mERROR\x1b[0m happened\n"));
+});

@@ -103,7 +103,8 @@ dialog.addEventListener("submit", async (e) => {
     if (el.submission === submission) el.disabled = false;
   }
 });
-let recent = read("recent", []),
+let recentRaw = read("recent", []),
+  recent = Array.isArray(recentRaw) ? recentRaw : [],
   lastProject = read("lastProject", null),
   workspaces = new Map(),
   w = null,
@@ -115,7 +116,8 @@ let recent = read("recent", []),
   left = read("left", false),
   tabSeq = 0,
   historySeq = 0;
-let tasks = read("tasks", []).map((t) => ({
+const tasksRaw = read("tasks", []);
+let tasks = (Array.isArray(tasksRaw) ? tasksRaw : []).map((t) => ({
     ...t,
     stored: true,
     state: t.code == null ? "待核实" : t.state,
@@ -227,7 +229,7 @@ const ed = monaco.editor.create(editorHost, {
   renderLineHighlight: "all",
   lineNumbersMinChars: 4,
   lineDecorationsWidth: 4,
-  wordWrap: "off",
+  wordWrap: editorWordWrap ? "on" : "off",
   fixedOverflowWidgets: true,
   links: false,
   unicodeHighlight: { ambiguousCharacters: false },

@@ -8,7 +8,7 @@ const ANSI_COLORS = {
 };
 const ANSI_RESET = "\x1b[0m";
 const ANSI_DIM = "\x1b[90m";
-const ANSI_SEQ = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_SEQ = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 
 export const BSP_HIGHLIGHT_PRESETS = [
   { keyword: "panic", color: "red" },

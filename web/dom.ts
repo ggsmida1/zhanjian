@@ -106,8 +106,13 @@ export const field = (name: string, label: string, ph = "", val = ""): string =>
 
 export const uid = (): string => crypto.randomUUID();
 
-export const read = <T = any>(k: string, def: any): T =>
-  JSON.parse(localStorage.getItem(k) || "null") ?? def;
+export const read = <T = any>(k: string, def: any): T => {
+  try {
+    return JSON.parse(localStorage.getItem(k) || "null") ?? def;
+  } catch {
+    return def;
+  }
+};
 
 export const put = (k: string, v: unknown): void =>
   localStorage.setItem(k, JSON.stringify(v));

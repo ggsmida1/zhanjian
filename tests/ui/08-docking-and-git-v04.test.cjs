@@ -3466,3 +3466,33 @@ test("wave-34 Transfer chosen row keeps --pick highlight on hover in Dark and Oc
     assert.equal(bg, pick, `hovered chosen transfer row in ${mode} must preserve --pick background`);
   }
 });
+
+test("wave-35 saved Alt+Z wordWrap persists on main editor across reload & corrupted localStorage does not brick startup", async (t) => {
+  const ui = await app(t);
+  const { p, open } = ui;
+  await open();
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+
+  // Enable wordWrap via Alt+Z, verify persisted, then reload
+  await p.evaluate(() => monaco.editor.getEditors()[0].focus());
+  await p.keyboard.press("Alt+z");
+  assert.equal(await p.evaluate(() => localStorage.getItem("editorWordWrap")), "true");
+
+  // Also inject corrupted non-JSON & non-array localStorage keys to test startup resilience
+  await p.evaluate(() => {
+    localStorage.setItem("recent", "{broken-json");
+    localStorage.setItem("tasks", '{"not":"an-array"}');
+    localStorage.setItem("editorFontSize", "{bad");
+  });
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  await p.reload();
+  await p.locator("#top").waitFor();
+  assert.deepEqual(errors, [], "corrupted localStorage must not crash Workbench startup");
+
+  const wrapOpt = await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    return ed.getOption(monaco.editor.EditorOption.wordWrap);
+  });
+  assert.equal(wrapOpt, "on", "main Monaco editor must boot with saved editorWordWrap='on'");
+});
