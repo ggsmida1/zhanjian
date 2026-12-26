@@ -6,138 +6,30 @@ import { createTransfers } from "./transfer.mjs";
 import { createDock, names as paneNames } from "./docking.mjs";
 import { registerWindow } from "monaco-editor/esm/vs/base/browser/dom.js";
 import { createGitPanel, matchAncestor, commitSources } from "./git.mjs";
-import { cacheStats, clearAllCaches } from "./git-cache.mjs";
 import { hunkHeader, newSideStart, sourceRanges } from "./git-gutter.mjs";
 import { extractOutline } from "./outline.mjs";
 import { BSP_HIGHLIGHT_PRESETS, buildMatcher, createSerialFormatter, normalizeRules } from "./serial-format.mjs";
 import { diagnostic as diag, fileQuery, directQuery } from "./diagnostic.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
-// The standalone editor API registers find icons without importing their font.
-import "monaco-editor/esm/vs/base/browser/ui/codicons/codiconStyles.js";
-import "monaco-editor/esm/vs/basic-languages/cpp/cpp.contribution.js";
-import { language as cppLanguage } from "monaco-editor/esm/vs/basic-languages/cpp/cpp.js";
-import "monaco-editor/esm/vs/basic-languages/python/python.contribution.js";
-import { conf as shellConf, language as shellLanguage } from "monaco-editor/esm/vs/basic-languages/shell/shell.js";
-import "monaco-editor/esm/vs/basic-languages/markdown/markdown.contribution.js";
-import "monaco-editor/esm/vs/basic-languages/xml/xml.contribution.js";
-import "monaco-editor/esm/vs/basic-languages/yaml/yaml.contribution.js";
-import "monaco-editor/esm/vs/basic-languages/ini/ini.contribution.js";
-import "monaco-editor/esm/vs/basic-languages/javascript/javascript.contribution.js";
-import "monaco-editor/esm/vs/basic-languages/kotlin/kotlin.contribution.js";
-import "monaco-editor/esm/vs/basic-languages/java/java.contribution.js";
-import "monaco-editor/esm/vs/basic-languages/typescript/typescript.contribution.js";
 import { CommonFindController } from "monaco-editor/esm/vs/editor/contrib/find/browser/findController.js";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import "./ui.css";
 import "./docking.css";
-declare const ICONS: Record<string, string>;
+import {
+  $, base, btn, bytes, cap, childDocs, esc, field, fileSize, fill, hide, html,
+  item, join, nameHint, nameKeys, put, read, rowSelector, uid,
+} from "./dom.ts";
+import { api, Channel, invoke, io, perfBuckets, recordPerf, summarizePerf } from "./ipc.ts";
+import {
+  applyWorkbenchTheme, langForPath as resolveLangForPath, loadEditorFont as loadFont,
+  patchDecorations, registerWorkbenchLanguages,
+} from "./editor-theme.ts";
+import { createDiagnostics } from "./diagnostics-modal.ts";
+import { createProjectPicker, projectChildPath, projectParentPath } from "./project-menu.ts";
 window.MonacoEnvironment = { getWorker: () => new Worker("worker.js") };
-const { invoke, Channel } = window.__TAURI__.core;
-const childDocs = new Set<Document>();
-function $(id) {
-  const local = document.getElementById(id);
-  if (local) return local;
-  for (const doc of childDocs) {
-    const el = doc.getElementById(id);
-    if (el) return el;
-  }
-  return null;
-}
-const
-  html = (id, s) => ($(id).innerHTML = s),
-  hide = (id, bool) => ($(id).hidden = bool),
-  esc = (x) =>
-    String(x ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#39;"),
-  btn = (a, t = "", i = "", css = "", title = t, value = "", trailingIcon = "") =>
-    '<button type="button" data-action="' +
-    a +
-    '" data-value="' +
-    esc(value) +
-    '" class="' +
-    css +
-    '" title="' +
-    esc(title) +
-    '" aria-label="' +
-    esc(title) +
-    '">' +
-    (ICONS[i] || "") +
-    (t ? '<span class="ellipsis">' + esc(t) + "</span>" : "") +
-    (ICONS[trailingIcon] || "") +
-    "</button>",
-  fill = "<div class=grow></div>",
-  base = (p) =>
-    p
-      .replace(/[\\/]+$/, "")
-      .split(/[\\/]/)
-      .pop() || p,
-  join = (a, b) => (a && a !== "." ? a + "/" + b : b),
-  item = (a, t, d, i, v, css = "") =>
-    '<button class="' + (css ? "row " + css : "row") + '" type=button data-action="' +
-    a +
-    '" data-value="' +
-    esc(v) +
-    '">' +
-    (i === "FileCode2" || i === "Folder" ? fileIcon(t, i === "Folder") : ICONS[i] || "") +
-    "<span class=double><strong>" +
-    esc(t) +
-    "</strong><small>" +
-    esc(d) +
-    "</small></span></button>",
-  cap = (s) => "<div class=caption>" + esc(s) + "</div>",
-  uid = () => crypto.randomUUID(),
-  read = (k, def) => JSON.parse(localStorage.getItem(k) || "null") ?? def,
-  put = (k, v) => localStorage.setItem(k, JSON.stringify(v)),
-  perfBuckets = { ls: [], read: [], search: [], git: [] },
-  perfOps = {
-    ls: "ls",
-    read: "read",
-    search: "search",
-    repos: "git",
-    status: "git",
-    diff: "git",
-    history: "git",
-    show: "git",
-    branches: "git",
-    blame: "git",
-    switch: "git",
-    stageFiles: "git",
-    unstageFiles: "git",
-    commitStaged: "git",
-  },
-  recordPerf = (op, ms) => {
-    const key = perfOps[op];
-    if (!key) return;
-    const list = perfBuckets[key];
-    list.push(Math.max(0, Math.round(ms)));
-    if (list.length > 20) list.shift();
-  },
-  summarizePerf = (key) => {
-    const list = perfBuckets[key];
-    if (!list.length) return "暂无样本";
-    const last = list[list.length - 1];
-    const sorted = [...list].sort((a, b) => a - b);
-    const p50 = sorted[Math.floor((sorted.length - 1) / 2)];
-    const max = sorted[sorted.length - 1];
-    return "最近 " + last + " ms · 中位 " + p50 + " ms · 峰值 " + max + " ms（" + list.length + " 次）";
-  },
-  api = (w, op, path = "", more = {}) => {
-    const t0 = performance.now();
-    const p = invoke("api", { q: { host: w.host, root: w.root, op, path, ...(op === "read" ? {view: "editor"} : {}), ...more } });
-    if (perfOps[op]) {
-      const done = () => recordPerf(op, performance.now() - t0);
-      p.then(done, done);
-    }
-    return p;
-  },
-  io = (id, op, opts = {}) => invoke("io", { q: { id, op, ...opts } }),
-  bytes = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
+const langForPath = (p) => resolveLangForPath(p, base);
 let toastTimer, resultToast, formHandler;
 const dialog = $("dialog");
 function notify(e, background = false) {
@@ -155,7 +47,7 @@ function form(title, body, ok = "", fn = null) {
   if (!pendingRead?.resuming) nextTabRequest();
   cancelActiveSearch();
   closeProjectMenu();
-  picker = null;
+  projectPicker.clearPicker();
   formHandler = fn;
   dialog.dataset.mode = title === "打开文件夹" ? "folder" : "";
   html(
@@ -208,16 +100,6 @@ dialog.addEventListener("submit", async (e) => {
     if (el.submission === submission) el.disabled = false;
   }
 });
-const field = (name, label, ph = "", val = "") =>
-  "<label>" +
-  esc(label) +
-  '<input name="' +
-  name +
-  '" placeholder="' +
-  esc(ph) +
-  '" value="' +
-  esc(val) +
-  '" required spellcheck=false></label>';
 let recent = read("recent", []),
   lastProject = read("lastProject", null),
   workspaces = new Map(),
@@ -247,157 +129,14 @@ let dock;
 const identity = (x) => JSON.stringify([x.host, x.root]),
   address = (x) => (x.host || "本机") + "  /  " + x.root,
   project = (x) => x.name || base(x.root);
-monaco.languages.register({ id: "git-patch" });
-monaco.languages.setMonarchTokensProvider("git-patch", {
-  tokenizer: {
-    root: [
-      [/^@@.*$/, "patchHunk"],
-      [/^(?:diff --git |index |commit [a-f0-9]{40,64}|--- "?a\/|\+\+\+ "?b\/|--- \/dev\/null|\+\+\+ \/dev\/null).*$/, "patchMeta"],
-      [/^(?:Author|AuthorDate|Commit|CommitDate|Date|Merge|分支|基线):.*$/, "patchMeta"],
-      [/^ (?:.+ \| +\d+(?: [+-]+)?|\d+ files? changed(?:, \d+ insertions?\(\+\))?(?:, \d+ deletions?\(-\))?)$/, "patchStat"],
-      [/^\+.*$/, "patchAddition"],
-      [/^-.*$/, "patchDeletion"],
-    ],
-  },
-});
-const cppTokens = {
-  ...cppLanguage,
-  tokenizer: {
-    ...cppLanguage.tokenizer,
-    root: [
-      [/^(\s*#\s*(?:define|undef|ifdef|ifndef)\s+)([A-Za-z_]\w*)/, ["keyword.directive", "macro"]],
-      [/[A-Za-z_]\w*(?=\s*\()/, { cases: { "@keywords": { token: "keyword.$0" }, "@default": "function" } }],
-      ...cppLanguage.tokenizer.root,
-    ],
-  },
-};
-monaco.languages.setMonarchTokensProvider("cpp", cppTokens);
-
-monaco.languages.register({ id: "device-tree" });
-monaco.languages.setMonarchTokensProvider("device-tree", {
-  tokenizer: {
-    root: [
-      [/^\s*\/(?:dts-v1|plugin|memreserve|include|bits|delete-node|delete-property)\//, "keyword.directive"],
-      [/^\s*#\s*(?:include|define|ifdef|ifndef|endif|if|else)\b.*$/, "keyword.directive"],
-      [/\/\//, { token: "comment", next: "@lineComment" }],
-      [/\/\*/, { token: "comment", next: "@comment" }],
-      [/#.*$/, "comment"],
-      [/"(?:[^"\\]|\\.)*"/, "string"],
-      [/&[A-Za-z_]\w*/, "type.identifier"],
-      [/\b(?:true|false|okay|ok|disabled|fail)\b/, "keyword"],
-      [/\b0[xX][0-9a-fA-F]+\b/, "number.hex"],
-      [/\b\d+\b/, "number"],
-      [/[A-Za-z_][\w,.-]*(?=\s*:\s*)/, "type.identifier"],
-      [/[A-Za-z_][\w,.-]*(?=\s*=)/, "identifier"],
-      [/[A-Za-z_][\w,.-]*/, "identifier"],
-      [/[{}\[\]();:,<>]/, "delimiter"],
-    ],
-    lineComment: [[/.*$/, "comment", "@pop"]],
-    comment: [[/[^/*]+/, "comment"], [/\*\//, "comment", "@pop"], [/[/*]/, "comment"]],
-  },
-});
-
-monaco.languages.register({ id: "makefile" });
-monaco.languages.setMonarchTokensProvider("makefile", {
-  tokenizer: {
-    root: [
-      [/^\s*#.*$/, "comment"],
-      [/^\s*(?:-?include|ifeq|ifneq|ifdef|ifndef|else|endif|define|endef|export|override|unexport|vpath)\b.*$/, "keyword"],
-      [/\$\([^)]+\)|\$\{[^}]+\}|\$[@%<?^+*]/, "variable"],
-      [/^[^\s:=#][^:=#]*(?=\s*(?:::|:))/, "type.identifier"],
-      [/\b[A-Za-z_][\w.-]*(?=\s*[:+?!]?=)/, "macro"],
-      [/[:+?!]?=/, "operator"],
-      [/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/, "string"],
-      [/\b0[xX][0-9a-fA-F]+\b/, "number.hex"],
-      [/\b\d+\b/, "number"],
-      [/[A-Za-z_][\w.-]*/, "identifier"],
-      [/[\\|&;(){}]/, "delimiter"],
-    ],
-  },
-});
-// Markdown resolves fenced languages by alias. Include bash and zsh in the Shell registration.
-monaco.languages.register({ id: "shell", aliases: ["Shell", "sh", "bash", "zsh"], extensions: [".sh", ".bash", ".zsh"] });
-monaco.languages.setLanguageConfiguration("shell", shellConf);
-monaco.languages.setMonarchTokensProvider("shell", {
-  ...shellLanguage,
-  tokenizer: {
-    ...shellLanguage.tokenizer,
-    root: [[/(?:^|\s)\.{1,2}\/[\w./-]+/, "function"], ...shellLanguage.tokenizer.root],
-  },
-});
+registerWorkbenchLanguages();
 function setupTheme() {
-  document.body.classList.toggle("dark", dark);
-  document.body.classList.toggle("ocean", ocean);
-  document.body.classList.toggle("left", left);
-  for (const doc of childDocs) doc.body.className = "floating " + document.body.className;
-  const css = getComputedStyle(document.body);
-  const color = name => css.getPropertyValue(name).trim().replace(/^#/, "").toUpperCase();
-  monaco.editor.defineTheme("desk", {
-    base: ocean ? "vs-dark" : dark ? "hc-black" : "vs",
-    inherit: true,
-    rules: [
-      { token: "identifier", foreground: color("--code-foreground") },
-      { token: "delimiter", foreground: color("--code-foreground") },
-      { token: "keyword.md", foreground: color("--code-keyword"), fontStyle: "bold" },
-      { token: "strong.md", foreground: color("--code-macro"), fontStyle: "bold" },
-      { token: "emphasis.md", foreground: color("--code-directive"), fontStyle: "italic" },
-      { token: "variable.md", foreground: color("--code-type") },
-      { token: "variable.source.md", foreground: color("--code-string") },
-      { token: "comment.md", foreground: color("--code-directive") },
-      { token: "string.link.md", foreground: color("--code-keyword"), fontStyle: "underline" },
-      { token: "attribute.name.shell", foreground: color("--code-directive") },
-      { token: "keyword", foreground: color("--code-keyword") },
-      { token: "keyword.directive", foreground: color("--code-directive") },
-      { token: "macro", foreground: color("--code-macro") },
-      { token: "type", foreground: color("--code-type") },
-      { token: "type.identifier", foreground: color("--code-type") },
-      { token: "function", foreground: color("--code-function") },
-      { token: "variable", foreground: color("--code-variable") },
-      { token: "string", foreground: color("--code-string") },
-      { token: "number", foreground: color("--code-number") },
-      { token: "number.hex", foreground: color("--code-hex") },
-      { token: "comment", foreground: color("--code-comment") },
-      { token: "patchMeta", foreground: color("--patch-meta") },
-      { token: "patchHunk", foreground: color("--patch-hunk"), background: color("--patch-hunk-bg"), fontStyle: "bold" },
-      { token: "patchStat", foreground: color("--patch-stat") },
-      { token: "patchAddition", foreground: color("--git-add-fg") },
-      { token: "patchDeletion", foreground: color("--git-del-fg") },
-    ],
-    colors: {
-      "editor.background": css.getPropertyValue("--bg").trim(),
-      "editor.foreground": css.getPropertyValue("--code-foreground").trim(),
-      "editorLineNumber.foreground": css.getPropertyValue("--sub").trim(),
-      "editorLineNumber.activeForeground": css.getPropertyValue("--accent").trim(),
-      "editorCursor.foreground": css.getPropertyValue("--accent").trim(),
-      "editorIndentGuide.background1": css.getPropertyValue("--line").trim(),
-      "editorIndentGuide.activeBackground1": css.getPropertyValue("--sub").trim(),
-      "focusBorder": css.getPropertyValue("--accent").trim(),
-      "editor.lineHighlightBackground": css.getPropertyValue("--editor-line-highlight").trim(),
-      "editor.lineHighlightBorder": "#00000000",
-      "editorOverviewRuler.border": css.getPropertyValue("--line").trim(),
-      "editor.selectionBackground": css.getPropertyValue("--selection").trim(),
-      "editor.inactiveSelectionBackground": css.getPropertyValue("--selection").trim(),
-      "editor.selectionForeground": "#00000000",
-      "editor.selectionHighlightBackground": css.getPropertyValue("--selection-highlight").trim(),
-      "diffEditor.insertedLineBackground": css.getPropertyValue("--git-diff-add-line").trim(),
-      "diffEditor.removedLineBackground": css.getPropertyValue("--git-diff-del-line").trim(),
-      "diffEditor.insertedTextBackground": css.getPropertyValue("--git-diff-add-bg").trim(),
-      "diffEditor.removedTextBackground": css.getPropertyValue("--git-diff-del-bg").trim(),
-      "diffEditor.insertedTextBorder": "#00000000",
-      "diffEditor.removedTextBorder": "#00000000",
-      "diffEditor.diagonalFill": css.getPropertyValue("--line").trim(),
-    },
-  });
-  monaco.editor.setTheme("desk");
-  invoke("set_window_theme", { dark, ocean }).catch(() => {});
+  applyWorkbenchTheme(dark, ocean, left, childDocs);
 }
 setupTheme();
 const monoFont = getComputedStyle(document.body).getPropertyValue("--mono-font").trim();
 const terminalFont = getComputedStyle(document.body).getPropertyValue("--terminal-font").trim();
-// WebView2 can measure the fallback during startup, before the embedded face is decoded.
-function loadEditorFont(doc) {
-  doc.fonts.load("16px " + monoFont, "mｍ中").then(() => monaco.editor.remeasureFonts()).catch(console.warn);
-}
+const loadEditorFont = (doc) => loadFont(doc, monoFont);
 loadEditorFont(document);
 const editorHost = document.createElement("div");
 editorHost.style.cssText = "position:absolute;inset:0";
@@ -471,43 +210,6 @@ function disposeFullDiff(f) {
   f.fullDiff.modified?.dispose();
   f.fullDiff = null;
   f.fullDiffActive = false;
-}
-function langForPath(path) {
-  const filename = base(path).toLowerCase();
-  const extension = filename.includes(".") ? filename.split(".").pop() : "";
-  return (
-    {
-      c: "cpp",
-      cc: "cpp",
-      h: "cpp",
-      cpp: "cpp",
-      hpp: "cpp",
-      cxx: "cpp",
-      hxx: "cpp",
-      dts: "device-tree",
-      dtsi: "device-tree",
-      java: "java",
-      kt: "kotlin",
-      kts: "kotlin",
-      md: "markdown",
-      markdown: "markdown",
-      mdx: "markdown",
-      xml: "xml",
-      yaml: "yaml",
-      yml: "yaml",
-      ini: "ini",
-      properties: "ini",
-      js: "javascript",
-      mjs: "javascript",
-      cjs: "javascript",
-      py: "python",
-      sh: "shell",
-      bash: "shell",
-      zsh: "shell",
-      ts: "typescript",
-      mk: "makefile",
-    }[extension] || (/(?:^|\/)(?:makefile|gnumakefile|kbuild)$/.test(filename) ? "makefile" : "plaintext")
-  );
 }
 const ed = monaco.editor.create(editorHost, {
   model: null,
@@ -829,26 +531,6 @@ function clearStaleSelection() {
   const selections = ed.getSelections();
   if (selections.length > 1 || !selections[0].isEmpty()) ed.setPosition(ed.getPosition());
 }
-function patchDecorations(model, first, last) {
-  const decorations = [];
-  for (let lineNumber = first; lineNumber <= last; lineNumber++) {
-    const line = model.getLineContent(lineNumber);
-    const added = line.startsWith("+") && !/^\+\+\+ (?:"?b\/|\/dev\/null)/.test(line);
-    const deleted = line.startsWith("-") && !/^--- (?:"?a\/|\/dev\/null)/.test(line);
-    const hunk = line.startsWith("@@");
-    if (!added && !deleted && !hunk) continue;
-    const kind = hunk ? "Hunk" : added ? "Added" : "Deleted";
-    decorations.push({
-      range: new monaco.Range(lineNumber, 1, lineNumber, 1),
-      options: {
-        isWholeLine: true,
-        className: "gitDiff" + kind + "Line",
-        linesDecorationsClassName: hunk ? undefined : "gitDiff" + kind + "Stripe",
-      },
-    });
-  }
-  return decorations;
-}
 // Keep the entire patch searchable, but only paint a window around the
 // viewport. The margin lets short scrolls reuse the current decorations.
 function updatePatchWindow() {
@@ -865,11 +547,6 @@ function updatePatchWindow() {
 }
 ed.onDidScrollChange(e => { if (e.scrollTopChanged) updatePatchWindow(); });
 ed.onDidLayoutChange(updatePatchWindow);
-function fileSize(size) {
-  if (size < 1024) return size + " B";
-  const unit = Math.min(4, Math.floor(Math.log2(size) / 10));
-  return (size / 1024 ** unit).toFixed(2) + " " + ["B","KiB","MiB","GiB","TiB"][unit];
-}
 function fileProblem(f) {
   const { problem, size, detail } = f;
   const large = problem === "large";
@@ -1074,115 +751,28 @@ function rememberFile() {
   // Project switches collect after activating the target. In-place jumps have no such step.
   if (remember()) releaseIdleProjects();
 }
-function hasOpenFiles(x) {
-  return x.tabs.some(f => !f.preview || f.dirty || f.busy);
-}
-function reclaimIdleMemory() {
-  const modelsBefore = monaco.editor.getModels().length;
-  const activeShellRoots = new Set(sessions.filter((s) => !s.closed).map((s) => identity(s)));
-  let droppedWorkspaces = 0;
-  for (const [key, x] of [...workspaces]) {
-    if (
-      x === w ||
-      activeShellRoots.has(key) ||
-      x.tabs.some((f) => f.dirty || f.busy) ||
-      x.gitWrite ||
-      x.unconfirmedGit?.size ||
-      x.gitDrafts?.size
-    ) continue;
-    if (x.git) gitPanel.stop(x, x.git);
-    cancelExpansions(x);
-    x.git = null;
-    for (const f of x.tabs) {
-      disposeFullDiff(f);
-      f.m?.dispose();
-    }
-    x.tabs.length = 0;
-    x.dirs?.clear();
-    x.ages?.clear();
-    x.repoHints?.clear();
-    back = back.filter((entry) => entry.w !== x);
-    forward = forward.filter((entry) => entry.w !== x);
-    workspaces.delete(key);
-    droppedWorkspaces++;
-  }
-  const freedCache = clearAllCaches();
-  const freedModels = Math.max(0, modelsBefore - monaco.editor.getModels().length);
-  head();
-  return { droppedWorkspaces, freedModels, freedCache };
-}
-
-function openDiagnostics() {
-  const stats = cacheStats();
-  const models = monaco.editor.getModels().length;
-  let dirtyTabs = 0, totalTabs = 0;
-  for (const x of workspaces.values()) {
-    totalTabs += x.tabs.length;
-    dirtyTabs += x.tabs.filter((f) => f.dirty).length;
-  }
-  const liveShells = sessions.filter((s) => !s.closed).length;
-  const runningBuilds = tasks.filter((t) => !t.stored && !t.finished && !t.error).length;
-  const pendingTransfers = transfers.pending();
-  const mem = performance?.memory;
-  const heapText = mem
-    ? fileSize(mem.usedJSHeapSize) + " / " + fileSize(mem.jsHeapSizeLimit)
-    : "由 WebView2 管理";
-  const body =
-    '<div class="diagGrid">' +
-    '<div class="diagCard"><small>已加载工程 / 标签</small><strong>' +
-    workspaces.size + " 工程 · " + totalTabs + " 标签" + (dirtyTabs ? "（" + dirtyTabs + " 草稿）" : "") +
-    "</strong></div>" +
-    '<div class="diagCard"><small>Monaco 编辑器模型</small><strong>' + models + " 个</strong></div>" +
-    '<div class="diagCard"><small>Git 共享缓存（上限 32 MiB）</small><strong>' +
-    fileSize(stats.totalBytes) + " / 32 MiB</strong></div>" +
-    '<div class="diagCard"><small>JS 堆内存</small><strong>' + esc(heapText) + "</strong></div>" +
-    "</div>" +
-    '<ul class="diagList">' +
-    "<li>Git 缓存明细：提交 " + fileSize(stats.commits.bytes) + "（" + stats.commits.size + " 项） · 分支 " +
-    fileSize(stats.branches.bytes) + "（" + stats.branches.size + " 项） · 工作区差异 " +
-    fileSize(stats.work.bytes) + " · 暂存差异 " + fileSize(stats.staged.bytes) + "</li>" +
-    "<li>终端会话：活动 " + liveShells + " / 总计 " + sessions.length + " · 宿主连接：<span id=\"diagNative\">查询中…</span></li>" +
-    "<li>串口：" + (serial ? esc(serial.port + " (" + serial.baud + ") · 缓存 " + serial.lines.length + " 行" + (serial.closed ? " · 已断开" : "") + (serial.recordPath ? " · 录制中" : "")) : "未连接") + "</li>" +
-    "<li>后台编译：运行中 " + runningBuilds + " / 记录 " + tasks.length + " · 文件传输待完成：" + pendingTransfers + " 项</li>" +
-    "<li>操作耗时 · 目录：" + esc(summarizePerf("ls")) + "</li>" +
-    "<li>操作耗时 · 读文件：" + esc(summarizePerf("read")) + " · 搜索：" + esc(summarizePerf("search")) + "</li>" +
-    "<li>操作耗时 · Git：" + esc(summarizePerf("git")) + "</li>" +
-    "</ul>";
-  form("工作台资源与会话诊断", body, "释放闲置工程与缓存", () => {
-    const { droppedWorkspaces, freedModels, freedCache } = reclaimIdleMemory();
-    dialog.close();
-    notify(
-      "已清理：释放 " + droppedWorkspaces + " 个闲置工程、" + freedModels + " 个模型、" + fileSize(freedCache) + " Git 缓存",
-    );
-  });
-  invoke("connected").then(
-    (n) => {
-      const el = dialog.querySelector("#diagNative");
-      if (el) el.textContent = String(n) + " 路";
-    },
-    () => {
-      const el = dialog.querySelector("#diagNative");
-      if (el) el.textContent = "无法读取";
-    },
-  );
-}
-
-function releaseIdleProjects() {
-  const keep = new Set([...back, ...forward].map(entry => entry.w));
-  for (const target of recent) keep.add(workspaces.get(identity(target)));
-  for (const [key, x] of workspaces) {
-    if (x === w || keep.has(x) || hasOpenFiles(x) || x.gitWrite || x.unconfirmedGit?.size || x.gitDrafts?.size) continue;
-    // A preview-only project has no remaining route back to its models.
-    if (x.git) gitPanel.stop(x, x.git);
-    cancelExpansions(x);
-    x.git = null;
-    for (const f of x.tabs) {
-      disposeFullDiff(f);
-      f.m?.dispose();
-    }
-    workspaces.delete(key);
-  }
-}
+const diagnostics = createDiagnostics({
+  dialog,
+  workspaces,
+  getWorkspace: () => w,
+  getRecent: () => recent,
+  getBack: () => back,
+  setBack: (list) => { back = list; },
+  getForward: () => forward,
+  setForward: (list) => { forward = list; },
+  getSessions: () => sessions,
+  getTasks: () => tasks,
+  getSerial: () => serial,
+  getPendingTransfers: () => transfers.pending(),
+  identity,
+  stopGit: (x, g) => gitPanel.stop(x, g),
+  cancelExpansions: (x) => cancelExpansions(x),
+  disposeFullDiff,
+  head,
+  form,
+  notify,
+});
+const { hasOpenFiles, reclaimIdleMemory, openDiagnostics, releaseIdleProjects } = diagnostics;
 function switchTo(x, save = true) {
   historySeq++;
   opening++;
@@ -1275,208 +865,26 @@ function openWorkspace(target, data, origin, next = null) {
   if (restore && x.resumePath) resumeSource(x);
   return true;
 }
-let picker = null;
-function openForm(remote, preset = null) {
-  if (!remote)
-    return form(
-      "打开文件夹",
-      field("root", "文件夹路径", "E:\\projects", preset?.root || "") +
-        btn("browse", "浏览目录", "Folder") +
-        btn("remote", "显示远程", "Server"),
-      "打开",
-      (d) => enter({ host: "", root: d.root.trim() }),
-    );
-  form(
-    "打开文件夹",
-    '<div id=aliases class=aliasGroup></div><div id=hostRow class=line><input id=host name=host required placeholder="SSH 别名或 user@host" aria-label="SSH 主机">' +
-      btn("connectHost", "连接", "Server", "on") +
-      "</div><div id=picker></div>",
-    "",
-    null,
-  );
-  $("message").setAttribute("role", "status");
-  const state = (picker = { seq: 0, host: "", current: null, positions: new Map() });
-  const reset = () => {
-    state.seq++;
-    state.loading = null;
-    state.current = null;
-    state.positions.clear();
-    html("picker", "");
-    $("message").textContent = "";
-  };
-  $("host").oninput = reset;
-  $("host").onkeydown = (e) => {
-    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
-      e.preventDefault();
-      browseHost("~");
-    }
-  };
-  if (preset?.host) {
-    $("host").value = preset.host;
-    $("hostRow").hidden = true;
-    $("aliases").hidden = true;
-    browseHost(preset.root || "~");
-  }
-  sshAliases()
-    .then((all) => {
-      if (state !== picker || !$("aliases")) return;
-      html(
-        "aliases",
-        all.map((x) => btn("alias", x, "Server", "", x, x)).join(""),
-      );
-    })
-    .catch((e) => { if (state === picker && dialog.open) notify(e); });
-}
-async function sshAliases() {
-  const names = await invoke("api", { q: { op: "aliases" } });
-  return [...new Set([...recent.map(x => x.host).filter(Boolean), ...names])];
-}
-dialog.addEventListener("close", () => {
-  if (!dialog.open) {
-    picker = null;
-  }
+const directoryPage = 250;
+const projectPicker = createProjectPicker({
+  dialog,
+  directoryPage,
+  getWorkspace: () => w,
+  getRecent: () => recent,
+  form,
+  notify,
+  enter,
+  nextTabRequest,
 });
-async function browseHost(path, mode = "browse", offset = 0) {
-  const state = picker,
-    host = $("host").value.trim();
-  if (!host) return notify("选择或输入一个 SSH 主机");
-  if (!path) return notify("请填写远程目录，或点击主目录");
-  const key = JSON.stringify([host, path, mode, offset]);
-  if (state.loading === key) return;
-  state.loading = key;
-  const seq = ++state.seq;
-  if (host !== state.host || path === "~") {
-    state.current = null;
-    state.positions.clear();
-  }
-  state.host = host;
-  $("message").textContent = "";
-  const current = state.current;
-  const stale = () => state !== picker || state.seq !== seq || !dialog.open;
-  const folders = $("folders"), scroll = folders?.scrollTop, focus = document.activeElement;
-  const canFocus = () => document.activeElement === document.body ||
-    (document.activeElement === focus && focus.matches("[data-action=alias], [data-action=connectHost], #host"));
-  const previous = mode !== "browse" ? Array.from($("picker").childNodes) : [];
-  const restore = () => {
-    $("picker").replaceChildren(...previous);
-    if (folders) folders.scrollTop = scroll;
-    if (document.activeElement === document.body && focus?.isConnected)
-      focus.focus({ preventScroll: true });
-  };
-  // Remember only the row within its parent, never the directory contents.
-  const child = current && folders?.querySelector(rowSelector("browseDir", path));
-  if (child) {
-    state.positions.delete(current.root);
-    state.positions.set(current.root, {
-      anchor: path.slice(path.lastIndexOf("/") + 1), revision: current.revision,
-      y: child.getBoundingClientRect().top - folders.getBoundingClientRect().top,
-    });
-    if (state.positions.size > 40) state.positions.delete(state.positions.keys().next().value);
-  }
-  const position = mode === "browse" && !child && state.positions.get(path);
-  html("picker", cap((mode === "open" ? "正在打开 " : "正在读取 ") + host + " · " + path + " …"));
-  try {
-    const target = { host, root: path };
-    if (mode === "open") {
-      // A directory-only page is never a valid file tree, even on page one.
-      if (!(await enter(target, stale)) && !stale()) restore();
-      return;
-    }
-    const readPage = (options = {}) => api(target, "ls", "", {
-      limit: directoryPage, dirsOnly: true, ...options,
-    });
-    let data, missing = false;
-    if (position) {
-      const {anchor, revision} = position;
-      data = await readPage({anchor, revision, fallback: true});
-      missing = !!data.anchorMissing;
-    } else data = await readPage(mode === "page" ? {offset, revision: current.revision} : {});
-    if (stale()) return;
-    state.current = data;
-    const dirs = data.items.filter((x) => x[1]);
-    const start = data.offset ?? 0, end = start + dirs.length;
-    const total = data.total ?? dirs.length;
-    const count = total > directoryPage ? (start + 1) + "–" + end + " / " + total : total + " 个子目录";
-    const parent = data.root.slice(0, data.root.lastIndexOf("/")) || "/";
-    html(
-      "picker",
-      "<div class=line>" +
-        btn("browseDir", "", "ArrowLeft", "", "上一级", parent) +
-        btn("browseDir", "主目录", "Folder", "", "返回主目录", "~") +
-        '<input id=jumpPath aria-label="远程目录" value="' +
-        esc(data.root) +
-        '">' +
-        btn("goDir", "", "ArrowRight", "", "转到路径") +
-        btn("refreshFolders", "", "RefreshCw", "", "刷新当前目录并回到第一页") +
-        "</div><div id=folders>" +
-        (dirs
-          .map(([n]) =>
-            btn(
-              "browseDir",
-              n,
-              "Folder",
-              "row",
-              n,
-              (data.root === "/" ? "" : data.root) + "/" + n,
-            ),
-          )
-          .join("") || cap("没有子目录，可打开当前文件夹")) +
-        "</div><div class=line>" +
-        (start ? btn("folderPage", "", "ArrowLeft", "", "上一页", start - directoryPage) : "") +
-        cap(count) +
-        (end < total ? btn("folderPage", "", "ArrowRight", "", "下一页", end) : "") +
-        nameHint +
-        btn("local", "显示本地", "Laptop") +
-        btn("useFolder", "确定", "Check", "primary") +
-        "</div>",
-    );
-    const list = $("folders");
-    const row = position && list.querySelector(rowSelector("browseDir", join(data.root === "/" ? "" : data.root, position.anchor)));
-    if (position) state.positions.delete(path);
-    if (missing) notify("原子目录已移走或更名，已返回第一页。");
-    if (row) list.scrollTop = row.getBoundingClientRect().top - list.getBoundingClientRect().top - position.y;
-    folderKeys(list, row || list.querySelector("button"), parent, canFocus());
-    $("jumpPath").onkeydown = (e) => {
-      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
-        e.preventDefault();
-        browseHost(e.target.value.trim());
-      }
-    };
-    $("jumpPath").oninput = () => {
-      const changed = $("jumpPath").value !== data.root;
-      for (const button of $("picker").querySelectorAll(
-        "[data-action=useFolder],[data-action=folderPage],[data-action=refreshFolders]",
-      )) button.disabled = changed;
-    };
-  } catch (e) {
-    if (stale()) return;
-    if (previous.length) restore();
-    else html(
-      "picker",
-      "<div class=line>" +
-        btn("browseDir", "重试", "RefreshCw", "", "重试", path) +
-        (current
-          ? btn(
-              "browseDir",
-              "回到上个目录",
-              "ArrowLeft",
-              "",
-              "返回",
-              current.root,
-            )
-          : "") +
-        "</div>",
-    );
-    if (!previous.length && canFocus()) $("picker").querySelector("button")?.focus();
-    notify(
-      String(e).includes("Permission denied") && !String(e).includes("Errno 13")
-        ? "SSH 登录失败，请选正确的主机别名并检查免交互登录。"
-        : e,
-    );
-  } finally {
-    if (state.seq === seq) state.loading = null;
-  }
-}
+const {
+  openForm,
+  sshAliases,
+  browseHost,
+  closeProjectMenu,
+  loadProjectMenu,
+  projectLocation,
+  projects,
+} = projectPicker;
 // Match only names already rendered in this list. Moving focus never reads a directory.
 nameKeys($("list"), '[data-action=dir], [data-action=file]');
 // A refresh can replace the pressed row, or expanding a sibling can move
@@ -1540,285 +948,6 @@ $("list").addEventListener("pointerdown", e => {
     current?.click();
   }, options);
 });
-const nameHint = '<small class="grow ellipsis nameHint" style="text-align:center" role="status"></small>';
-function nameKeys(list, selector = "button") {
-  let query = "", missed = false, timer, hint;
-  const reset = () => {
-    clearTimeout(timer);
-    if (hint) hint.textContent = "";
-    hint = null;
-    query = "";
-    missed = false;
-  };
-  list.addEventListener("focusout", reset);
-  list.addEventListener("pointerdown", reset);
-  list.addEventListener("keydown", e => {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey ||
-        e.target !== list.ownerDocument.activeElement || !e.target.matches(selector)) return;
-    let next;
-    if (e.key === "Backspace" && !e.shiftKey && query) {
-      e.preventDefault();
-      next = Array.from(query).slice(0, -1).join("");
-      if (!next) return reset();
-    } else if (Array.from(e.key).length === 1 && e.key !== " ") {
-      // After a miss, Backspace corrects the fragment. Typing starts a fresh one.
-      next = (missed ? "" : query) + e.key;
-    } else {
-      if (e.key !== "Shift") reset();
-      return;
-    }
-    const term = next.toLowerCase();
-    let match;
-    for (const row of list.querySelectorAll(selector)) {
-      if (row.textContent.toLowerCase().includes(term)) {
-        match = row;
-        break;
-      }
-    }
-    // A focus change clears the previous fragment synchronously.
-    match?.focus();
-    query = next;
-    missed = !match;
-    clearTimeout(timer);
-    hint = list.parentElement.querySelector(".nameHint");
-    hint.textContent = match ? next : list.id === "folders" ? "本页未匹配 · " + next : "未匹配";
-    timer = setTimeout(reset, 900);
-  });
-}
-// One Tab stop for the page. Browsing a row never opens the project itself.
-function folderKeys(list, initial, parent, moveFocus) {
-  nameKeys(list);
-  const rows = list.querySelectorAll("button");
-  for (const row of rows) row.tabIndex = row === initial ? 0 : -1;
-  let selected = initial;
-  list.addEventListener("focusin", ({target}) => {
-    if (target === selected || !target.matches("button")) return;
-    if (selected) selected.tabIndex = -1;
-    selected = target;
-    selected.tabIndex = 0;
-  });
-  list.onkeydown = (e) => {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    const row = e.target;
-    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-      e.preventDefault();
-      if (!e.repeat) browseHost(e.key === "ArrowLeft" ? parent : row.dataset.value);
-      return;
-    }
-    const next = { ArrowDown: row.nextElementSibling, ArrowUp: row.previousElementSibling,
-      Home: rows[0], End: rows[rows.length - 1] };
-    if (!Object.hasOwn(next, e.key)) return;
-    e.preventDefault();
-    next[e.key]?.focus();
-  };
-  if (moveFocus) {
-    const target = initial || $("jumpPath");
-    target.focus({preventScroll: true});
-    target.scrollIntoView({block: "nearest"});
-  }
-}
-let projectMenu = null;
-function projectParentPath(path) {
-  // A Windows drive or UNC share is a root, not a folder under "C:" or "\\server".
-  if (/^[A-Za-z]:[\\/]$/.test(path) || /^\\\\[^\\]+\\[^\\]+\\?$/.test(path)) return path;
-  const sep = path.startsWith("/") || !path.includes("\\") ? "/" : "\\";
-  const dir = path.replace(sep === "/" ? /\/+$/ : /\\+$/, "");
-  const at = dir.lastIndexOf(sep);
-  if (at < 0) return path;
-  if (at === 0 || (at === 2 && /^[A-Za-z]:/.test(dir))) return dir.slice(0, at + 1);
-  return dir.slice(0, at);
-}
-function projectChildPath(parent, name) {
-  const sep = parent.startsWith("/") || !parent.includes("\\") ? "/" : "\\";
-  return parent + (parent.endsWith(sep) ? "" : sep) + name;
-}
-function closeProjectMenu(restore = false) {
-  const state = projectMenu;
-  if (!state) return;
-  projectMenu = null;
-  clearTimeout(state.timer);
-  state.controller.abort();
-  state.box.remove();
-  state.button.setAttribute("aria-expanded", "false");
-  if (restore && state.button.isConnected) state.button.focus({ preventScroll: true });
-}
-function positionProjectMenu(state) {
-  const rect = state.button.getBoundingClientRect();
-  const box = state.box;
-  box.style.left = Math.max(8, Math.min(rect.left, innerWidth - box.offsetWidth - 8)) + "px";
-  box.style.top = rect.bottom + 5 + "px";
-  box.style.maxHeight = Math.max(120, innerHeight - rect.bottom - 16) + "px";
-}
-function renderProjectMenu(state, data) {
-  const { root, items, offset = 0, total = items.length } = data;
-  const parent = projectParentPath(root);
-  const rows = items.filter(([, dir]) => dir).map(([name]) => {
-    const path = projectChildPath(root, name);
-    const selected = state.host === w.host && path === w.root;
-    return btn("projectBrowse", name, selected ? "FolderOpen" : "Folder",
-      "projectChoice projectMenuRow" + (selected ? " on" : ""), "浏览 " + path, path, "ChevronRight");
-  });
-  const end = offset + rows.length;
-  state.content.innerHTML =
-    '<div class="projectMenuRows">' +
-      (parent !== root ? btn("projectBrowse", "..", "ArrowLeft", "projectChoice", "上一级", parent) : "") +
-      (rows.join("") || cap("没有子目录")) +
-    '</div>' +
-    (total > directoryPage ? '<div class="projectMenuFoot">' +
-      (offset ? btn("projectMenuPage", "", "ArrowLeft", "", "上一页", offset - directoryPage) : "") +
-      '<small class="grow">' + (offset + 1) + '–' + end + ' / ' + total + '</small>' +
-      (end < total ? btn("projectMenuPage", "", "ArrowRight", "", "下一页", end) : "") +
-    '</div>' : "");
-  const current = state.content.querySelector(".projectChoice.on");
-  current?.setAttribute("aria-current", "true");
-  current?.scrollIntoView({ block: "nearest" });
-}
-async function loadProjectMenu(state, root, { offset = 0, open = false, anchor, typing = false } = {}) {
-  clearTimeout(state.timer);
-  if (state.host === null) {
-    if (!root) return state.input.focus();
-    return projectLocation(state, root);
-  }
-  if (open && state.opening === root) return;
-  state.opening = open ? root : null;
-  const seq = ++state.seq;
-  const stale = () => projectMenu !== state || state.seq !== seq || w !== state.workspace;
-  const { host, input, content } = state;
-  if (!root) {
-    content.innerHTML = cap("请输入文件夹路径");
-    return;
-  }
-  if (open && host === w.host && root === w.root) return closeProjectMenu(true);
-  if (!typing) {
-    input.value = root;
-    input.focus({ preventScroll: true });
-    input.scrollLeft = input.scrollWidth;
-  }
-  content.innerHTML = cap(open ? "正在打开工程…" : "正在读取目录…");
-  try {
-    if (open) {
-      // The project tree needs files too. Never reuse the directory-only page.
-      await enter({ host, root }, stale);
-      return;
-    }
-    const readPage = (options = {}) =>
-      api({ host, root }, "ls", "", { limit: directoryPage, dirsOnly: true, ...options });
-    const data = await readPage(offset ? { offset, revision: state.revision } : anchor ? { anchor, fallback: true } : {});
-    if (stale()) return;
-    state.revision = data.revision;
-    state.root = data.root;
-    if (!typing) {
-      input.value = data.root;
-      input.scrollLeft = input.scrollWidth;
-    }
-    renderProjectMenu(state, data);
-  } catch (error) {
-    if (stale()) return;
-    content.innerHTML = '<div class="projectMenuError">' + esc(error?.message || error) + '</div>' +
-      btn(open ? "projectDir" : "projectMenuRefresh", "重试", "RefreshCw", "", "重试", root);
-  } finally {
-    if (seq === state.seq) state.opening = null;
-  }
-}
-// Keep the directory list, path entry and host selection under the same button.
-async function projectLocation(state, host) {
-  clearTimeout(state.timer);
-  const seq = ++state.seq;
-  if (state.host != null && state.root) state.paths.set(state.host, state.root);
-  state.host = host;
-  state.root = null;
-  state.opening = null;
-  const choosingHost = host === null;
-  const prompt = choosingHost ? "SSH 别名或 user@host" : "工程目录";
-  state.box.querySelector(".projectMenuHead").innerHTML =
-    (!choosingHost && host !== w.host ? '<small class="projectHost ellipsis">' + esc(host || "本机") + '</small>' : "") +
-    '<input id="projectPath" aria-label="' + prompt + '" placeholder="' + prompt + '" spellcheck="false" autocomplete="off">' +
-    (choosingHost ? "" : btn("projectMenuRefresh", "", "RefreshCw", "", "读取路径下的目录")) +
-    btn("projectDir", choosingHost ? "连接" : "确定", "", "primary", choosingHost ? "连接" : "打开当前路径") +
-    btn("projectLocation", host === "" ? "显示远程" : "显示本地");
-  const input = state.input = $("projectPath");
-  input.focus({preventScroll:true});
-  if (choosingHost) {
-    state.content.innerHTML = "";
-    try {
-      const aliases = await sshAliases();
-      if (projectMenu !== state || seq !== state.seq) return;
-      state.content.innerHTML = '<div class="projectMenuRows">' + aliases.map(name =>
-        btn("projectHost", name, "Server", "projectChoice", name, name)).join("") + '</div>';
-    } catch (error) {
-      if (projectMenu === state && seq === state.seq) state.content.innerHTML = cap(error?.message || error);
-    }
-    return;
-  }
-  input.title = (host || "本机") + " · 输入路径后按回车浏览，点击确定打开";
-  input.oninput = event => {
-    ++state.seq;
-    state.opening = null;
-    clearTimeout(state.timer);
-    state.content.innerHTML = "";
-    if (!event.isComposing)
-      state.timer = setTimeout(() => loadProjectMenu(state, input.value.trim(), { typing:true }), 400);
-  };
-  const root = state.paths.get(host) || "~";
-  const anchor = host === w.host && root !== w.root && root === projectParentPath(w.root) ? base(w.root) : undefined;
-  return loadProjectMenu(state, root, { anchor });
-}
-function projectMenuKeys(event, state) {
-  if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
-  const { input, content } = state;
-  const target = event.target;
-  const key = event.key;
-  if (target === input && key === "Enter") {
-    event.preventDefault();
-    if (!event.repeat) loadProjectMenu(state, input.value.trim());
-    return;
-  }
-  if (target !== input && !target.matches(".projectChoice")) return;
-  const rows = [...content.querySelectorAll(".projectChoice")];
-  const index = rows.indexOf(target);
-  let next;
-  if (key === "ArrowDown") next = rows[index + 1];
-  else if (key === "ArrowUp") next = index < 0 ? rows.at(-1) : rows[index - 1] || input;
-  else if (target === input) return;
-  else if (key === "Home") next = rows[0];
-  else if (key === "End") next = rows.at(-1);
-  else if (key === "Enter" && target.matches(".projectMenuRow")) {
-    if (!event.repeat) loadProjectMenu(state, target.dataset.value, { open: true });
-  }
-  else if (state.host !== null && (key === "ArrowLeft" || key === "ArrowRight")) {
-    if (!event.repeat) loadProjectMenu(state, key === "ArrowLeft" ? projectParentPath(state.root) : target.dataset.value);
-  } else return;
-  event.preventDefault();
-  next?.focus();
-}
-function projects() {
-  const button = $("top").querySelector('[data-action="projects"]');
-  if (!w || !button) return openForm(false);
-  if (projectMenu) return closeProjectMenu(true);
-  nextTabRequest();
-  const box = document.createElement("div");
-  box.id = "projectMenu";
-  box.setAttribute("role", "dialog");
-  box.setAttribute("aria-label", "切换工程目录");
-  box.innerHTML = '<div class="projectMenuHead"></div><div class="projectMenuContent" aria-live="polite"></div>';
-  document.body.append(box);
-  const root = projectParentPath(w.root);
-  const state = projectMenu = {
-    button, box, workspace: w, paths: new Map([[w.host, root]]), seq: 0,
-    controller: new AbortController(), content: box.querySelector(".projectMenuContent"),
-  };
-  button.setAttribute("aria-expanded", "true");
-  positionProjectMenu(state);
-  const { signal } = state.controller;
-  const dismiss = (event) => {
-    if (!box.contains(event.target) && !button.contains(event.target)) closeProjectMenu();
-  };
-  document.addEventListener("pointerdown", dismiss, { capture: true, signal });
-  document.addEventListener("focusin", dismiss, { signal });
-  window.addEventListener("resize", () => positionProjectMenu(state), { signal });
-  box.onkeydown = event => projectMenuKeys(event, state);
-  return projectLocation(state, w.host);
-}
 // Keep only the latest unsent choice per host. Explicit opens stay independent
 // of previews, so rapid stepping cannot delay a pinned choice in the UI.
 const previewReads = new Map(), fileReads = new Map(), directReads = new Map();
@@ -2728,7 +1857,6 @@ function preview(x, title, text, seq, g, repo, source = null, gitMark = null, un
   }
   return f;
 }
-const directoryPage = 250;
 function validTabPath(path) {
   return typeof path === "string" && !/[\\\0\r\n]|^[a-z]:/i.test(path) &&
     path.split("/").every(part => part && part !== "." && part !== "..");
@@ -2877,9 +2005,6 @@ function tree(folder = "", depth = 0, start = 0) {
   return rows + btn("moreFiles", label, "ChevronDown", "row", label, folder);
 }
 let displayedPanel = null, displayedGit = null;
-function rowSelector(action, value) {
-  return '[data-action="' + action + '"][data-value="' + CSS.escape(value) + '"]';
-}
 // Opening, previewing or switching files only changes selection. Keep the
 // mounted rows and scroll position even when the active path is collapsed.
 function syncTreeSelection() {
@@ -5296,14 +4421,15 @@ async function action(a, v = "", trigger = null) {
   }
   if (a === "alias" || a === "connectHost") {
     if (a === "alias") $("host").value = v;
-    picker.current = null;
+    const pickerState = projectPicker.getPicker();
+    if (pickerState) pickerState.current = null;
     return browseHost("~");
   }
   if (a === "browseDir") return browseHost(v);
   if (a === "goDir") return browseHost($("jumpPath").value.trim());
-  if (a === "folderPage") return browseHost(picker.current.root, "page", Number(v));
-  if (a === "refreshFolders") return browseHost(picker.current.root, "refresh");
-  if (a === "useFolder") return browseHost(picker.current.root, "open");
+  if (a === "folderPage") return browseHost(projectPicker.getPicker().current.root, "page", Number(v));
+  if (a === "refreshFolders") return browseHost(projectPicker.getPicker().current.root, "refresh");
+  if (a === "useFolder") return browseHost(projectPicker.getPicker().current.root, "open");
   if (a === "fillGap" || a === "previousFiles" || a === "moreFiles") {
     const [path, at] = a === "fillGap" ? JSON.parse(v) : [v];
     const page = w.pages.get(path);
@@ -5348,11 +4474,12 @@ async function action(a, v = "", trigger = null) {
   if (a === "projects") return projects();
   if (a === "retryWorkspace" && !w && !recentOpen) return restoreWorkspace();
   if (a === "local" || a === "remote") return openForm(a === "remote");
-  if (a === "projectLocation" && projectMenu)
-    return projectLocation(projectMenu, projectMenu.host === "" ? null : "");
-  if (a === "projectHost" && projectMenu) return projectLocation(projectMenu, v);
+  const activeProjectMenu = projectPicker.getProjectMenu();
+  if (a === "projectLocation" && activeProjectMenu)
+    return projectLocation(activeProjectMenu, activeProjectMenu.host === "" ? null : "");
+  if (a === "projectHost" && activeProjectMenu) return projectLocation(activeProjectMenu, v);
   if (a === "projectDir" || a === "projectMenuRefresh" || a === "projectBrowse" || a === "projectMenuPage") {
-    const state = projectMenu;
+    const state = activeProjectMenu;
     if (!state || state.workspace !== w) return;
     if (a === "projectMenuPage") return loadProjectMenu(state, state.root, { offset: Number(v) });
     return loadProjectMenu(state, v || state.input.value.trim(), { open: a === "projectDir" });
@@ -6066,7 +5193,7 @@ document.addEventListener("click", dispatchClick);
 document.addEventListener("auxclick", dispatchAuxClick);
 document.addEventListener("keydown", dispatchKey, true);
 function dispatchKey(e) {
-    if (projectMenu && e.key === "Escape") {
+    if (projectPicker.getProjectMenu() && e.key === "Escape") {
       e.preventDefault();
       closeProjectMenu(true);
       return;
