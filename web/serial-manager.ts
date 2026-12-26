@@ -355,7 +355,11 @@ export function createSerialManager(deps: SerialManagerDeps) {
       });
   }
 
-  function writeSerialRaw(s: any, text: string, { confirmMultiline = false } = {}): any {
+  function writeSerialRaw(
+    s: any,
+    text: string,
+    { confirmMultiline = false, onSent }: { confirmMultiline?: boolean; onSent?: () => void } = {},
+  ): any {
     if (!s || !text) return;
     if (s.closeFailed) return notify("串口状态未确认，请重试断开", true);
     if (s.closed || s.closing || s.reconnecting) return notify("串口未连接", true);
@@ -386,11 +390,13 @@ export function createSerialManager(deps: SerialManagerDeps) {
           "确认发送",
           () => {
             enqueueSerial(s, normalized);
+            onSent?.();
             focusSerialSoon(s);
           },
         );
       }
       enqueueSerial(s, normalized);
+      onSent?.();
     };
     if (w && s.key !== currentKey && s.confirmedKey !== currentKey) {
       if (dialog.open) return;
@@ -466,7 +472,7 @@ export function createSerialManager(deps: SerialManagerDeps) {
     term.onRender(syncBottomBtn);
     if (!readyFont) {
       fonts
-        .load("15px " + terminalFont)
+        .load(termSize + "px " + terminalFont)
         .then(() => {
           if (getSerial() !== s || !s.term) return;
           term.options.fontFamily = terminalFont;

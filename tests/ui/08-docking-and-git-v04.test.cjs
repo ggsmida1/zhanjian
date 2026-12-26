@@ -2227,3 +2227,49 @@ test("wave-10 UI polish: item hover titles, clamped inline blame summary, termin
   assert.equal(wheelDelta.canScroll, true);
   assert.ok(wheelDelta.after > wheelDelta.before, `expected #bar horizontal wheel scroll, got ${JSON.stringify(wheelDelta)}`);
 });
+
+test("wave-11 UI fixes: full-diff honors wordWrap, cancelled cross-project runSerial skips TX echo, sidegrip hover, dialog pre styling", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await p.evaluate(() => {
+    localStorage.setItem("editorWordWrap", JSON.stringify(true));
+    localStorage.setItem("serialEcho", JSON.stringify(true));
+  });
+  await p.reload();
+  await open("/proj-a");
+
+  // 1. Full-file diff inherits saved editorWordWrap ("on") immediately on creation
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+    mock.gitDiff = "diff --git a/a.c b/a.c\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+    mock.gitFullDiff = { original: "old\n", modified: "new\n" };
+  });
+  await click("git");
+  await click("work");
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  const diffWrap = await p.evaluate(() => {
+    const editors = monaco.editor.getEditors();
+    const mod = editors.find((e) => e.getDomNode()?.closest("#diffEditorHost"));
+    return mod?.getRawOptions?.().wordWrap;
+  });
+  assert.equal(diffWrap, "on");
+
+  // 2. .sidegrip shows visible accent hover feedback
+  await p.locator("#sidebar > .sidegrip").hover({ force: true });
+  const gripBg = await p.evaluate(() => getComputedStyle(document.querySelector("#sidebar > .sidegrip")).backgroundColor);
+  assert.notEqual(gripBg, "rgba(0, 0, 0, 0)");
+
+  // 3. Cancelled cross-project runSerial quick command never echoes [TX] into serial log
+  await startSerial(ui);
+  await release("connect");
+  await open("/proj-b");
+  await scene(p, "serial").click();
+  await p.locator('#serialPane .serialCmdRow [data-action="runSerial"]').first().click();
+  await p.locator("#dialog[open]").waitFor({ state: "visible" });
+  await p.keyboard.press("Escape"); // Cancel cross-project confirm
+  await p.fill("#serialFilter", "[TX]");
+  await p.locator("#serialPane .logFilterEmpty").waitFor({ state: "visible" });
+  assert.match(await p.innerText("#serialPane .logFilterEmpty"), /未找到匹配/);
+});

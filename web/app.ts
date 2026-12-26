@@ -771,7 +771,8 @@ function renderCrumb(f) {
 }
 function remember(stack = back, navigating = false) {
   if (w) {
-    if (w.file?.m) w.file.view = ed.saveViewState();
+    if (w.file?.fullDiffActive && diffEd) w.file.fullDiffView = diffEd.getModifiedEditor().saveViewState();
+    else if (w.file?.m && ed.getModel() === w.file.m) w.file.view = ed.saveViewState();
     const droppedProjects = !navigating && forward.some(entry => entry.w !== w);
     if (!navigating) forward.length = 0;
     stack.push({
@@ -1782,7 +1783,7 @@ function displayTool(focusTerminal = false) {
     logs[kind].bind(kind === "serial" ? serial : active, dock.visible(kind), kind === "serial" ? [] : projectTasks());
   if (dock.visible("build")) buildPanel.bind(w);
   if (dock.visible("transfer")) transfers.bind(w);
-  sceneBadge("serial", serial ? (serial.closed || serial.closeFailed ? "!" : "●") : "", !!serial?.closed);
+  sceneBadge("serial", serial ? (serial.closed || serial.closeFailed ? "!" : "●") : "", !!(serial?.closed || serial?.closeFailed));
   for (const s of sessions) s.el.hidden = s !== shell;
   if (dock.visible("shell")) {
     bar();
@@ -2270,11 +2271,9 @@ async function action(a, v = "", trigger = null) {
     return;
   }
   if (a === "runSerial" && serial) {
-    if (!serial.locked && !serial.closed && !serial.closing && !serial.closeFailed && !serial.reconnecting) {
-      echoSerialTx(serial, v);
-    }
-    writeSerialRaw(serial, v + "\r");
-    if (!logs.serial.isFiltering()) serial.term?.focus();
+    const s = serial;
+    writeSerialRaw(s, v + "\r", { onSent: () => echoSerialTx(s, v) });
+    if (!logs.serial.isFiltering()) s.term?.focus();
     return;
   }
   if (a === "addSerialCmd") {
@@ -2398,7 +2397,7 @@ async function action(a, v = "", trigger = null) {
       nextTabRequest();
       f.preview = false;
       tabs();
-      if (w.file === f) ed.focus();
+      if (w.file === f) activeEditor().focus();
     }
     return;
   }

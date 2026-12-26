@@ -309,6 +309,15 @@ footer {
   background: var(--soft);
   z-index: 8;
 }
+.dark #readStatus {
+  background: #09141a;
+  border-color: var(--accent);
+  box-shadow: 0 6px 20px #000a;
+}
+.ocean #readStatus {
+  background: var(--soft);
+  border-color: var(--line);
+}
 footer button {
   padding: 3px 6px;
 }
@@ -830,6 +839,19 @@ dialog p code {
   border: 1px solid var(--line);
   color: var(--ink);
 }
+dialog pre {
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--ink);
+  font: 12px/1.6 var(--mono-font);
+  max-height: 28vh;
+  overflow: auto;
+  user-select: text;
+  scrollbar-width: thin;
+}
 .layoutActions button,
 .dialogActionBtn {
   border: 1px solid var(--line);
@@ -924,6 +946,11 @@ textarea {
   left: -3px;
   width: 6px;
   cursor: col-resize;
+  transition: background-color 120ms ease;
+}
+.sidegrip:hover,
+.sidegrip:active {
+  background: color-mix(in srgb, var(--accent) 68%, transparent);
 }
 .left .sidegrip {
   right: -3px;
