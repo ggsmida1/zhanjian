@@ -3276,3 +3276,75 @@ test("wave-30 Android BSP Monaco syntax highlighting (.dtso, Android.bp, *_defco
   });
   assert.equal(await p.locator("#terms .xterm").isVisible(), true);
 });
+
+test("wave-31 Ctrl+Tab works inside Terminal & Serial xterm, session aria-current syncs, cancelled paste restores focus, Windows local build jump matches drive case-insensitively", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await open("E:\\BoardA");
+
+  // Open two tabs (a.c and b.h)
+  await p.evaluate(() => {
+    mock.branchSwitches = 1;
+    mock.checkoutTree = { "": [["a.c", false], ["b.h", false]] };
+  });
+  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+  await p.locator('#list [data-action="file"][data-value="b.h"]').click();
+  assert.equal(await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("data-value"), "1");
+
+  // 1. Open Terminal, focus xterm textarea, press Ctrl+Tab -> cycles tab!
+  await scene(p, "shell").click();
+  await release("connect");
+  const termArea = p.locator("#terms .xterm-helper-textarea").first();
+  await termArea.focus();
+  await p.keyboard.press("Control+Tab");
+  assert.equal(await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("data-value"), "0", "Ctrl+Tab from terminal xterm must cycle editor tabs");
+  await p.keyboard.press("Control+Shift+Tab");
+  assert.equal(await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("data-value"), "1", "Ctrl+Shift+Tab from terminal xterm must cycle editor tabs back");
+
+  // 2. Active terminal session tab carries aria-current="true"
+  assert.equal(await p.locator('#bar [data-action="session"].on').getAttribute("aria-current"), "true");
+
+  // 3. Cancel multiline paste confirm in Terminal -> focus returns to xterm
+  await p.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText: async () => "echo one\necho two\n", writeText: async () => {} },
+    });
+  });
+  await termArea.focus();
+  await p.keyboard.press("Control+Shift+V");
+  await p.locator("dialog[open]").waitFor();
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(80);
+  const focusedInTerm = await p.evaluate(() => !!document.activeElement?.closest("#terms .xterm"));
+  assert.equal(focusedInTerm, true, "canceling terminal multiline paste dialog must restore xterm focus");
+
+  // 4. Serial xterm Ctrl+Tab also cycles editor tabs
+  await p.evaluate(() => { mock.portsList = ["COM7"]; });
+  await scene(p, "serial").click();
+  await p.locator("#serialPort").waitFor();
+  await p.locator('[data-action="serialRefreshPorts"]').click();
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  const serialArea = p.locator("#serialPane .xterm-helper-textarea").first();
+  await serialArea.focus();
+  await p.keyboard.press("Control+Tab");
+  assert.equal(await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("data-value"), "0", "Ctrl+Tab from serial xterm must cycle editor tabs");
+
+  // 5. Case-insensitive Windows local root prefix in build diagnostic jump
+  await scene(p, "build").click();
+  await p.evaluate(() => {
+    mock.buildResult = { chunk: btoa("e:\\boarda\\a.c:1:1: error: boom\n"), offset: 32, code: 1, more: false, active: false };
+  });
+  await p.locator('#buildPane .logBar [data-action="build"]').evaluate((b) => b.click());
+  await p.fill("dialog [name=command]", "make");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').waitFor();
+  await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').click();
+  await p.locator('#buildPane .issueRow').first().waitFor();
+  await p.locator('#buildPane .issueRow').first().click();
+  await p.locator('#tabs .tab.on [data-action="tab"]').waitFor();
+  const activeTabTitle = await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("title");
+  assert.equal(activeTabTitle, "a.c", "Windows local build jump should match root path case-insensitively");
+});

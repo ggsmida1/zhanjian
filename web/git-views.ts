@@ -216,7 +216,7 @@ export function createGitViews(deps: GitViewsDeps) {
   }
 
   function clearBlameDecorations(f: any): void {
-    if (f?.m && f.blameIds?.length) {
+    if (f?.m && !f.m.isDisposed?.() && f.blameIds?.length) {
       f.blameIds = f.m.deltaDecorations(f.blameIds, []);
     }
   }
@@ -483,6 +483,7 @@ export function createGitViews(deps: GitViewsDeps) {
         }
       }
     }
+    if (f.m?.isDisposed?.()) return;
     f.fullDiffActive = true;
     const curW = getWorkspace();
     if (curW === x && curW.file === f) {

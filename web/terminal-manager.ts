@@ -66,7 +66,7 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
 
   function shellLabel(s: any): string {
     const w = getWorkspace();
-    const here = s.key === identity(w);
+    const here = !!w && s.key === identity(w);
     const peers = sessions.filter((t) => t.key === s.key);
     const dir = s.cwd && shellPath(s.cwd, peers.map((t) => t.cwd), here ? 1 : 2);
     const root = here
@@ -138,6 +138,8 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
     const openBtn = node.querySelector<HTMLButtonElement>('[data-action="session"]')!;
     openBtn.dataset.value = String(i);
     openBtn.classList.toggle("on", s === currentShell);
+    if (s === currentShell) openBtn.setAttribute("aria-current", "true");
+    else openBtn.removeAttribute("aria-current");
     const title = shellTitle(s);
     openBtn.title = title;
     openBtn.setAttribute("aria-label", title);
@@ -160,6 +162,9 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
       '">' +
       ICONS.X +
       "</button>";
+    if (s === currentShell) {
+      wrap.querySelector<HTMLElement>('[data-action="session"]')?.setAttribute("aria-current", "true");
+    }
     return wrap;
   }
 
@@ -326,10 +331,11 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
           );
         });
     };
+    const shellClip = () => el.ownerDocument.defaultView?.navigator.clipboard || navigator.clipboard;
     const pasteToShell = async () => {
       if (!live()) return;
       try {
-        const text = await navigator.clipboard?.readText?.();
+        const text = await shellClip()?.readText?.();
         if (!text || !live()) return;
         const lines = text
           .replace(/\r\n/g, "\n")
@@ -338,7 +344,7 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
           .filter((l) => l.length > 0);
         if (lines.length > 1 && !dialog.open) {
           const preview = lines.slice(0, 4).join("\n") + (lines.length > 4 ? "\n…" : "");
-          return form(
+          form(
             "粘贴多行文本到终端？",
             "<p>即将向终端 " +
               s.no +
@@ -352,11 +358,18 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
             "确认发送",
             () => {
               sendShellText(text);
-              dialog.addEventListener("close", () => queueMicrotask(() => term.focus()), {
-                once: true,
-              });
             },
           );
+          dialog.addEventListener(
+            "close",
+            () => {
+              if (!s.removed && getShell() === s && getDock().visible("shell")) {
+                queueMicrotask(() => term.focus());
+              }
+            },
+            { once: true },
+          );
+          return;
         }
         sendShellText(text);
       } catch {
@@ -371,8 +384,9 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
         e.ctrlKey &&
         !e.altKey &&
         e.key === "Tab" &&
+        !dialog.open &&
         w?.tabs?.length > 1 &&
-        !target?.closest("input, select, textarea:not(.inputarea)")
+        !target?.closest("input, select, textarea:not(.inputarea):not(.xterm-helper-textarea)")
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -386,7 +400,7 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
         ((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) &&
         term.hasSelection()
       ) {
-        navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
+        shellClip()?.writeText?.(term.getSelection()).catch(() => {});
         return false;
       }
       if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && e.key === "Insert")) {
@@ -398,7 +412,7 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       if (term.hasSelection()) {
-        navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
+        shellClip()?.writeText?.(term.getSelection()).catch(() => {});
         term.clearSelection();
         notify("已复制选中文本");
       } else {

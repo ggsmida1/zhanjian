@@ -378,7 +378,7 @@ export function createSerialManager(deps: SerialManagerDeps) {
         if (dialog.open) return;
         const preview =
           nonEmptyLines.slice(0, 4).join("\n") + (nonEmptyLines.length > 4 ? "\n…" : "");
-        return form(
+        form(
           "粘贴多行文本到串口？",
           "<p>即将向 " +
             esc(s.port + " · " + s.name) +
@@ -391,27 +391,33 @@ export function createSerialManager(deps: SerialManagerDeps) {
           () => {
             enqueueSerial(s, normalized);
             onSent?.();
-            focusSerialSoon(s);
           },
         );
+        focusSerialSoon(s);
+        return;
       }
       enqueueSerial(s, normalized);
       onSent?.();
     };
     if (w && s.key !== currentKey && s.confirmedKey !== currentKey) {
       if (dialog.open) return;
-      return form(
+      form(
         "跨工程串口输入",
         "<p>当前串口关联 " + esc(s.name + " · " + s.port) + "，确认在当前工程向该设备输入？</p>",
         "允许输入",
         () => {
           s.confirmedKey = currentKey;
           proceed();
-          focusSerialSoon(s);
         },
       );
+      focusSerialSoon(s);
+      return;
     }
     proceed();
+  }
+
+  function serialClip(s: any): Clipboard | undefined {
+    return s?.el?.ownerDocument.defaultView?.navigator.clipboard || navigator.clipboard;
   }
 
   async function pasteSerial(s: any): Promise<void> {
@@ -421,7 +427,7 @@ export function createSerialManager(deps: SerialManagerDeps) {
       return;
     }
     try {
-      const text = await navigator.clipboard?.readText?.();
+      const text = await serialClip(s)?.readText?.();
       if (text) writeSerialRaw(s, text, { confirmMultiline: true });
     } catch {
       notify("无法读取剪贴板，请使用快捷键粘贴");
@@ -488,8 +494,9 @@ export function createSerialManager(deps: SerialManagerDeps) {
         e.ctrlKey &&
         !e.altKey &&
         e.key === "Tab" &&
+        !dialog.open &&
         w?.tabs?.length > 1 &&
-        !target?.closest("input, select, textarea:not(.inputarea)")
+        !target?.closest("input, select, textarea:not(.inputarea):not(.xterm-helper-textarea)")
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -503,7 +510,7 @@ export function createSerialManager(deps: SerialManagerDeps) {
         ((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) &&
         term.hasSelection()
       ) {
-        navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
+        serialClip(s)?.writeText?.(term.getSelection()).catch(() => {});
         return false;
       }
       if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && e.key === "Insert")) {
@@ -600,13 +607,13 @@ export function createSerialManager(deps: SerialManagerDeps) {
     );
     el.addEventListener("mouseup", () => {
       if (term.hasSelection()) {
-        navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
+        serialClip(s)?.writeText?.(term.getSelection()).catch(() => {});
       }
     });
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       if (term.hasSelection()) {
-        navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
+        serialClip(s)?.writeText?.(term.getSelection()).catch(() => {});
         term.clearSelection();
         notify("已复制选中文本");
       } else {

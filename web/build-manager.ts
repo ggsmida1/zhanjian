@@ -396,7 +396,10 @@ export function createBuildController(deps: BuildControllerDeps) {
     if (!m || !t) return false;
     let path = m.path.replaceAll("\\", "/");
     const root = t.root.replaceAll("\\", "/").replace(/\/$/, "");
-    if (path.startsWith(root + "/")) path = path.slice(root.length + 1);
+    const prefix = root + "/";
+    if (!t.host ? path.toLowerCase().startsWith(prefix.toLowerCase()) : path.startsWith(prefix)) {
+      path = path.slice(prefix.length);
+    }
     if (t.spec) {
       const seq = nextTabRequest();
       path = await api(t, "buildSource", m.path, { spec: t.spec });
