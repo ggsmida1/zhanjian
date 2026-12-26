@@ -3227,3 +3227,52 @@ test("wave-29 in-files Git alert badge & sidebarTab/dockStrip aria-pressed, and 
   await p.waitForTimeout(80);
   assert.deepEqual(errors, []);
 });
+
+test("wave-30 Android BSP Monaco syntax highlighting (.dtso, Android.bp, *_defconfig, .aidl, .hal, .rc) & stale session action guard", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await open();
+
+  // 1. Open Android BSP files and confirm Monaco assigns dedicated syntax languages (not plaintext)
+  await p.evaluate(() => {
+    mock.branchSwitches = 1;
+    mock.checkoutTree = {
+      "": [
+        ["overlay.dtso", false],
+        ["Android.bp", false],
+        ["rk3576_defconfig", false],
+        ["ICamera.aidl", false],
+        ["types.hal", false],
+        ["init.rk.rc", false],
+      ],
+    };
+  });
+  await p.locator('#panel [data-action="refresh"]').click();
+  const expectedLangs = [
+    ["overlay.dtso", "device-tree"],
+    ["Android.bp", "javascript"],
+    ["rk3576_defconfig", "ini"],
+    ["ICamera.aidl", "java"],
+    ["types.hal", "cpp"],
+    ["init.rk.rc", "shell"],
+  ];
+  for (const [fileName, wantLang] of expectedLangs) {
+    await p.locator(`#list [data-action="file"][data-value="${fileName}"]`).click();
+    const gotLang = await p.evaluate(() => monaco.editor.getEditors()[0].getModel()?.getLanguageId());
+    assert.equal(gotLang, wantLang, `expected ${fileName} to use ${wantLang}, got ${gotLang}`);
+  }
+
+  // 2. Stale out-of-bounds session action must not blank active terminal
+  await scene(p, "shell").click();
+  await release("connect");
+  await p.locator("#terms .xterm").waitFor({ state: "visible" });
+  await p.evaluate(() => {
+    const b = document.createElement("button");
+    b.dataset.action = "session";
+    b.dataset.value = "999";
+    document.body.append(b);
+    b.click();
+    b.remove();
+  });
+  assert.equal(await p.locator("#terms .xterm").isVisible(), true);
+});

@@ -2500,7 +2500,9 @@ async function action(a, v = "", trigger = null) {
     return shell.term.focus();
   }
   if (a === "session") {
-    shell = sessions[+v];
+    const next = sessions[+v];
+    if (!next) return;
+    shell = next;
     return tool("shell");
   }
   if (a === "endShell") return endShell(sessions.find(s => s.id === v));
@@ -2508,6 +2510,7 @@ async function action(a, v = "", trigger = null) {
     g = x.git;
   if (!g) return;
   if (a === "chooseRepo" || a === "gitOverview") {
+    if (a === "chooseRepo" && !g.repos[+v]) return;
     closeGitPopup();
     nextTabRequest();
     historySeq++;
@@ -2570,7 +2573,7 @@ async function action(a, v = "", trigger = null) {
       const repo = target.path;
       loading("提交历史 · " + (repo === "." ? project(x) : repo));
       const page = await gitPanel.loadHistory(x, g, target, append
-        ? { skip: h.rows.length, tip: h.rows[0][0] }
+        ? { skip: h.rows.length, tip: h.rows[0]?.[0] }
         : { refresh: a === "refreshHistory" });
       if (stale() || h !== g.history) return;
       if (target.historyNotice && target.historyNotice === toastTimer) $("toast").textContent = "";

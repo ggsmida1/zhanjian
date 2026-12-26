@@ -244,13 +244,19 @@ const LANG_BY_EXT: Record<string, string> = {
   c: "cpp",
   cc: "cpp",
   h: "cpp",
+  hh: "cpp",
   cpp: "cpp",
   hpp: "cpp",
   cxx: "cpp",
   hxx: "cpp",
+  inl: "cpp",
+  ipp: "cpp",
+  hal: "cpp",
   dts: "device-tree",
   dtsi: "device-tree",
+  dtso: "device-tree",
   java: "java",
+  aidl: "java",
   kt: "kotlin",
   kts: "kotlin",
   md: "markdown",
@@ -261,13 +267,18 @@ const LANG_BY_EXT: Record<string, string> = {
   yml: "yaml",
   ini: "ini",
   properties: "ini",
+  conf: "ini",
+  cfg: "ini",
+  defconfig: "ini",
   js: "javascript",
   mjs: "javascript",
   cjs: "javascript",
+  bp: "javascript",
   py: "python",
   sh: "shell",
   bash: "shell",
   zsh: "shell",
+  rc: "shell",
   ts: "typescript",
   mk: "makefile",
 };
@@ -275,10 +286,10 @@ const LANG_BY_EXT: Record<string, string> = {
 export function langForPath(path: string, baseFn: (p: string) => string): string {
   const filename = baseFn(path).toLowerCase();
   const extension = filename.includes(".") ? filename.split(".").pop() || "" : "";
-  return (
-    LANG_BY_EXT[extension] ||
-    (/(?:^|\/)(?:makefile|gnumakefile|kbuild)$/.test(filename) ? "makefile" : "plaintext")
-  );
+  if (LANG_BY_EXT[extension]) return LANG_BY_EXT[extension];
+  if (/(?:^|\/)(?:makefile|gnumakefile|kbuild)$/.test(filename)) return "makefile";
+  if (filename.endsWith("_defconfig")) return "ini";
+  return "plaintext";
 }
 
 export function patchDecorations(
