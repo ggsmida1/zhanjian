@@ -1292,7 +1292,7 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .gitClean svg { color: var(--git-add-fg); height: 23px; width: 23px; }
 .gitFile.changeRow { display: flex; min-width: 0; align-items: center; gap: 5px; padding: 1px 9px 1px 18px; }
 .gitPath { flex: 1; min-width: 0; padding: 6px 0 6px 5px; gap: 8px; min-height: 32px; }
-.gitFile.changeRow:hover, .gitLogRow:hover { background: var(--mist); color: var(--ink); }
+.gitFile.changeRow:not(.chosen):hover, .gitLogRow:not(.chosen):hover { background: var(--mist); color: var(--ink); }
 .gitPath:hover { background: transparent; color: inherit; }
 .gitPath .gitCodeCell { line-height: 18px; min-width: 18px; font: 600 12px var(--mono-font); }
 .changeRow:focus-within, .gitLogRow:focus-visible, .gitSplit .chosen { background: var(--pick); box-shadow: inset 3px 0 var(--accent); }

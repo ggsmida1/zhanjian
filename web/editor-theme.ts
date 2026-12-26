@@ -72,6 +72,7 @@ export function registerWorkbenchLanguages(): void {
         [/\/\*/, { token: "comment", next: "@comment" }],
         [/#.*$/, "comment"],
         [/"(?:[^"\\]|\\.)*"/, "string"],
+        [/&\{[^}]+\}/, "type.identifier"],
         [/&[A-Za-z_]\w*/, "type.identifier"],
         [/\b(?:true|false|okay|ok|disabled|fail)\b/, "keyword"],
         [/\b0[xX][0-9a-fA-F]+\b/, "number.hex"],
@@ -288,7 +289,7 @@ export function langForPath(path: string, baseFn: (p: string) => string): string
   const extension = filename.includes(".") ? filename.split(".").pop() || "" : "";
   if (LANG_BY_EXT[extension]) return LANG_BY_EXT[extension];
   if (/(?:^|\/)(?:makefile|gnumakefile|kbuild)$/.test(filename)) return "makefile";
-  if (filename.endsWith("_defconfig")) return "ini";
+  if (filename === "kconfig" || filename.startsWith("kconfig.") || filename.endsWith("_defconfig")) return "ini";
   return "plaintext";
 }
 

@@ -248,7 +248,7 @@ body.floating :is(#tabs, #panel) { border-radius:0; }
 .serialCmdRow { display:flex; align-items:center; gap:2px; }
 .serialCmdRow [data-action="runSerial"] { flex:1; min-width:0; font:13px var(--mono-font); }
 .serialCmdIcon { flex:none; padding:5px; color:var(--sub); opacity:0.75; }
-.serialCmdIcon:hover { opacity:1; color:var(--ink); }
+.serialCmdIcon:not(:disabled):hover { opacity:1; color:var(--ink); }
 .serialScratch { flex:1; min-height:0; width:100%; resize:none; border:0; border-radius:0; padding:8px 10px; background:var(--bg); color:var(--ink); font:13px/20px var(--log-font); font-variant-ligatures:none; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; scrollbar-width:thin; outline:0; transition:box-shadow 0.14s, background-color 0.14s; }
 .serialScratch::placeholder { color:var(--sub); font-family:var(--ui-font); font-size:12px; line-height:1.6; }
 .serialScratch.dropActive { box-shadow:inset 0 0 0 2px var(--accent); background:color-mix(in srgb,var(--accent) 10%,var(--bg)); }

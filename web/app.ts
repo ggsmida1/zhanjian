@@ -399,7 +399,7 @@ function footer() {
       btn(
         "dock",
         "",
-        "PanelRight",
+        left ? "PanelRight" : "PanelLeft",
         "",
         "侧栏移到" + (left ? "右" : "左") + "侧",
       ),
@@ -1104,6 +1104,10 @@ async function openFile(path, {
         f.wrapSearch = previous.wrapSearch;
         f.searchPosition = previous.searchPosition;
       }
+      if (previous.blameOn && m) {
+        f.blameOn = true;
+        if (previous.blame && previous.blame.hash === f.hash) f.blame = previous.blame;
+      }
       if (m && previous.m) f.view = ed.getModel() === previous.m ? ed.saveViewState() : previous.view;
       x.tabs.splice(x.tabs.indexOf(previous), 1, f);
       for (const entry of [...back, ...forward]) if (entry.file === previous) entry.file = f;
@@ -1150,6 +1154,7 @@ async function openFile(path, {
   } else if (!preview && !force) f.preview = false;
   if (!resuming && !dock.visible("source")) dock.show("source");
   showFile(f, line, column, result);
+  if (f.blameOn && !f.blame && x === w && x.file === f && !f.problem) loadFileBlame(x, f);
   if (f.problem) return false;
   if (previous && previous.hash !== f.hash) clearStaleSelection();
   return true;
@@ -1308,8 +1313,10 @@ function closeTab(i, discard = false) {
     const next = w.tabs[i] || w.tabs.at(-1);
     if (next?.lazy) showFile(null);
     showFile(next);
-  } else if (w.file?.fullDiffActive && diffEd) diffEd.getModifiedEditor().focus();
-  else ed.focus();
+  } else if (dock.visible("source") && w.file && !w.file.problem) {
+    if (w.file.fullDiffActive && diffEd) diffEd.getModifiedEditor().focus();
+    else ed.focus();
+  }
   disposeFullDiff(f);
   f.m?.dispose();
   tabs();
@@ -2208,7 +2215,8 @@ async function action(a, v = "", trigger = null) {
   if (a === "copySerialScratch") {
     const text = logs.serial.scratch?.value || "";
     if (!text) return notify("临时记事为空");
-    return navigator.clipboard?.writeText?.(text).then(
+    const clip = logs.serial.scratch?.ownerDocument.defaultView?.navigator.clipboard || navigator.clipboard;
+    return clip?.writeText?.(text).then(
       () => notify("已复制临时记事"),
       () => notify("无法写入剪贴板", true),
     );
@@ -2270,7 +2278,10 @@ async function action(a, v = "", trigger = null) {
         e.preventDefault();
         e.stopPropagation();
         const area = dialog.querySelector<HTMLTextAreaElement>("#serialHighlightInput");
-        if (area) area.value = presetText;
+        if (area) {
+          area.value = presetText;
+          area.focus();
+        }
       };
     }
     return;
@@ -2431,7 +2442,7 @@ async function action(a, v = "", trigger = null) {
       nextTabRequest();
       f.preview = false;
       tabs();
-      if (w.file === f) activeEditor().focus();
+      if (w.file === f && !f.problem) activeEditor().focus();
     }
     return;
   }
@@ -2665,25 +2676,31 @@ async function action(a, v = "", trigger = null) {
     clearReadStatus(seq);
   }
 }
+function eventEl(target: any): HTMLElement | null {
+  return target?.nodeType === 1 ? target : target?.parentElement?.nodeType === 1 ? target.parentElement : null;
+}
 function dispatchClick(e) {
-  if (dialog.open && e.target.ownerDocument !== document) return;
-  const b = e.target.closest("[data-action]");
+  const el = eventEl(e.target);
+  if (!el || (dialog.open && el.ownerDocument !== document)) return;
+  const b = el.closest<HTMLElement>("[data-action]");
   if (b) action(b.dataset.action, b.dataset.value, b).catch(notify);
 }
 function dispatchAuxClick(e) {
   if (e.button !== 1 || dialog.open || switchingBranch) return;
-  const tab = e.target.closest("#tabs .tab");
+  const el = eventEl(e.target);
+  if (!el) return;
+  const tab = el.closest("#tabs .tab");
   if (tab && w) {
-    const btnEl = tab.querySelector('[data-action="tab"]');
+    const btnEl = tab.querySelector<HTMLElement>('[data-action="tab"]');
     if (btnEl) {
       e.preventDefault();
       closeTab(Number(btnEl.dataset.value));
     }
     return;
   }
-  const sess = e.target.closest("#bar .sessionTab");
+  const sess = el.closest("#bar .sessionTab");
   if (sess) {
-    const btnEl = sess.querySelector('[data-action="session"]');
+    const btnEl = sess.querySelector<HTMLElement>('[data-action="session"]');
     if (btnEl) {
       e.preventDefault();
       endShell(sessions[Number(btnEl.dataset.value)]).catch(notify);
@@ -2691,7 +2708,7 @@ function dispatchAuxClick(e) {
   }
 }
 function preventMiddleAutoscroll(e) {
-  if (e.button === 1 && e.target.closest?.("#tabs .tab, #bar .sessionTab")) e.preventDefault();
+  if (e.button === 1 && eventEl(e.target)?.closest("#tabs .tab, #bar .sessionTab")) e.preventDefault();
 }
 document.addEventListener("mousedown", preventMiddleAutoscroll);
 document.addEventListener("click", dispatchClick);

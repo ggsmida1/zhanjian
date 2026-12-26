@@ -423,8 +423,8 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
   }
   function start(e) {
     if (e.button !== 0 || !e.isPrimary || gesture || !canChange()) return;
-    const el = e.target.closest(".dockDivider,[data-drag]");
-    if (!el || e.target.closest(".dockControl") || (!nav.contains(el) && !chrome.contains(el) && !shell.contains(el))) return;
+    const el = e.target?.closest?.(".dockDivider,[data-drag]");
+    if (!el || e.target?.closest?.(".dockControl") || (!nav.contains(el) && !chrome.contains(el) && !shell.contains(el))) return;
     skipClick = null;
     gesture = { el, pointer: e.pointerId, id: el.dataset.drag, x: e.clientX, y: e.clientY };
     el.setPointerCapture(e.pointerId);
@@ -523,7 +523,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
         e.stopImmediatePropagation();
         return;
       }
-      const b = e.target.closest("[data-dock]");
+      const b = e.target?.closest?.("[data-dock]");
       if (!b || !canChange()) return;
       e.stopPropagation();
       const id = b.closest("[data-drag]").dataset.drag;
@@ -552,21 +552,21 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     true,
   );
   chrome.ondblclick = (e) => {
-    const divider = e.target.closest(".dockDivider");
+    const divider = e.target?.closest?.(".dockDivider");
     if (divider?.split && canChange()) {
       divider.split.ratio = 0.5;
       persistSize(divider);
       draw();
       return;
     }
-    const title = e.target.closest(".dockStrip");
-    if (!title || e.target.closest(".dockControl") || !canChange()) return;
+    const title = e.target?.closest?.(".dockStrip");
+    if (!title || e.target?.closest?.(".dockControl") || !canChange()) return;
     maximize(title.dataset.drag);
   };
   chrome.addEventListener(
     "wheel",
     (e) => {
-      const stripTabs = e.target.closest(".dockTabs");
+      const stripTabs = e.target?.closest?.(".dockTabs");
       if (!stripTabs || stripTabs.scrollWidth <= stripTabs.clientWidth) return;
       if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
         e.preventDefault();

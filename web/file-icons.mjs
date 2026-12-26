@@ -20,7 +20,7 @@ const extensions = new Map(Object.entries({
 
 function fileType(name) {
   if (files.has(name)) return files.get(name);
-  if (name.endsWith("_defconfig")) return "settings";
+  if (name.endsWith("_defconfig") || name.startsWith("kconfig.")) return "settings";
   // Prefer compound extensions such as schema.json over json.
   for (let dot = name.indexOf("."); dot !== -1; dot = name.indexOf(".", dot + 1)) {
     const id = extensions.get(name.slice(dot + 1));

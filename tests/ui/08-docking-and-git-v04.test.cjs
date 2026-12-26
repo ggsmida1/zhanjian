@@ -3496,3 +3496,67 @@ test("wave-35 saved Alt+Z wordWrap persists on main editor across reload & corru
   });
   assert.equal(wrapOpt, "on", "main Monaco editor must boot with saved editorWordWrap='on'");
 });
+
+test("wave-36 Git Blame persists & refreshes on reload, Kconfig.* icon/lang, chosen Git row hover preserves --pick, serial preset focuses textarea", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.branchSwitches = 1;
+    mock.checkoutTree = { "": [["a.c", false], ["Kconfig.arm", false]] };
+  });
+  await p.locator('#panel [data-action="refresh"]').click();
+
+  // 1. Kconfig.arm gets mi-settings icon & ini syntax highlighting
+  const iconCls = await p.locator('#list [data-action="file"][data-value="Kconfig.arm"] .fileIcon').getAttribute("class");
+  assert.ok(iconCls.includes("mi-settings"), `expected mi-settings on Kconfig.arm, got ${iconCls}`);
+  await p.locator('#list [data-action="file"][data-value="Kconfig.arm"]').click();
+  const kLang = await p.evaluate(() => monaco.editor.getEditors()[0].getModel()?.getLanguageId());
+  assert.equal(kLang, "ini");
+
+  // 2. Blame stays active & reloads when file is reloaded with a new hash
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+  await p.locator('#crumb [data-action="fileBlame"]').click();
+  await p.locator("#blameBar:not([hidden])").waitFor();
+  const beforeCalls = await p.evaluate(() => mock.calls.filter((c) => c.op === "blame").length);
+  await p.evaluate(() => { mock.fileHash = "fixture-v2"; });
+  await p.locator('#crumb [data-action="reload"]').click();
+  await p.waitForFunction((n) => mock.calls.filter((c) => c.op === "blame").length > n, beforeCalls);
+  assert.equal(await p.locator("#blameBar").isHidden(), false, "blameBar must stay visible after file reload");
+  assert.equal(await p.locator('#crumb [data-action="fileBlame"]').getAttribute("aria-pressed"), "true");
+
+  // 3. Hovering a .chosen Git change row preserves --pick background
+  await click("git");
+  const workBtn = p.locator('#gitList [data-action="work"]').first();
+  await workBtn.waitFor();
+  await workBtn.click();
+  const chosenRow = p.locator("#gitList .gitFile.changeRow.chosen").first();
+  await chosenRow.waitFor();
+  await chosenRow.hover();
+  const { bg, pick } = await chosenRow.evaluate((el) => {
+    const probe = document.createElement("div");
+    probe.style.backgroundColor = "var(--pick)";
+    document.body.append(probe);
+    const pCol = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return { bg: getComputedStyle(el).backgroundColor, pick: pCol };
+  });
+  assert.equal(bg, pick, "hovered chosen Git row must keep --pick highlight");
+
+  // 4. Serial preset button focuses #serialHighlightInput + non-Element click does not throw
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  await p.evaluate(() => document.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+  await p.evaluate(() => { mock.portsList = ["COM7"]; });
+  await scene(p, "serial").click();
+  await p.locator('[data-action="serialRefreshPorts"]').click();
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await ui.release("connect");
+  await p.locator('#serialPane [data-action="serialHighlights"]').click();
+  await p.locator('[data-action="serialHighlightPreset"]').click();
+  const activeId = await p.evaluate(() => document.activeElement?.id);
+  assert.equal(activeId, "serialHighlightInput");
+  assert.deepEqual(errors, []);
+});
