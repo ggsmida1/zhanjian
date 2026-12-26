@@ -123,6 +123,7 @@ export function createGitViews(deps: GitViewsDeps) {
     const pop = openGitPopup(x, x.git, button, "筛选本文件提交历史", f);
     if (!pop) return;
     const { input, list, hint, valid } = pop;
+    hint.classList.add("info");
     hint.textContent = "正在读取文件提交历史…";
     let repoPath = "";
     let relFile = "";
@@ -174,7 +175,10 @@ export function createGitViews(deps: GitViewsDeps) {
             );
             hint.textContent = relFile + " · 已加载 " + rows.length + " 条提交";
           } catch (err: any) {
-            if (valid()) hint.textContent = "加载失败 · " + (err?.message || err);
+            if (valid()) {
+              hint.classList.remove("info");
+              hint.textContent = "加载失败 · " + (err?.message || err);
+            }
           } finally {
             loadingMore = false;
             render();
@@ -203,6 +207,7 @@ export function createGitViews(deps: GitViewsDeps) {
       render();
     } catch (err: any) {
       if (valid()) {
+        hint.classList.remove("info");
         hint.textContent = String(err?.message || err);
         list.innerHTML = cap("无法读取文件提交历史");
       }

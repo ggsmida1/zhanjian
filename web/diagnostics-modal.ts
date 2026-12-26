@@ -180,7 +180,8 @@ export function createDiagnostics(deps: DiagnosticsDeps) {
       "</li>" +
       "<li>操作耗时 · 读文件：" +
       esc(summarizePerf("read")) +
-      " · 搜索：" +
+      "</li>" +
+      "<li>操作耗时 · 搜索：" +
       esc(summarizePerf("search")) +
       "</li>" +
       "<li>操作耗时 · Git：" +

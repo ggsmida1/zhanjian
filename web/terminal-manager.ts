@@ -106,12 +106,32 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
     revealSession();
   }
 
-  function makeTrailingControls(shell: any): HTMLElement[] {
-    const tmp = document.createElement("div");
-    tmp.innerHTML =
-      btn("newShell", shell ? "" : "新建终端", "Plus", "", "新终端") +
-      (shell ? fill + btn("clearShell", "", "Eraser", "", "清空当前终端显示") : "");
-    return Array.from(tmp.children) as HTMLElement[];
+  function makeTrailingControls(barEl: HTMLElement, shell: any): HTMLElement[] {
+    const doc = barEl.ownerDocument;
+    const nodes: HTMLElement[] = [];
+    let newBtn = barEl.querySelector<HTMLElement>(':scope > [data-action="newShell"]');
+    const wantText = shell ? "" : "新建终端";
+    if (!newBtn || (newBtn.textContent || "") !== wantText) {
+      const tmp = doc.createElement("div");
+      tmp.innerHTML = btn("newShell", wantText, "Plus", "", "新终端");
+      newBtn = tmp.firstElementChild as HTMLElement;
+    }
+    nodes.push(newBtn);
+    if (shell) {
+      let spacer = barEl.querySelector<HTMLElement>(":scope > .grow");
+      if (!spacer) {
+        spacer = doc.createElement("div");
+        spacer.className = "grow";
+      }
+      let clearBtn = barEl.querySelector<HTMLElement>(':scope > [data-action="clearShell"]');
+      if (!clearBtn) {
+        const tmp = doc.createElement("div");
+        tmp.innerHTML = btn("clearShell", "", "Eraser", "", "清空当前终端显示");
+        clearBtn = tmp.firstElementChild as HTMLElement;
+      }
+      nodes.push(spacer, clearBtn);
+    }
+    return nodes;
   }
 
   function updateSessionTab(node: HTMLElement, s: any, i: number, currentShell: any): void {
@@ -125,9 +145,9 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
     if (span) span.textContent = shellLabel(s);
   }
 
-  function createSessionTab(s: any, i: number, currentShell: any): HTMLElement {
+  function createSessionTab(doc: Document, s: any, i: number, currentShell: any): HTMLElement {
     const title = esc("关闭终端 " + s.no + " · " + s.desc + "（前台程序可能中断）");
-    const wrap = document.createElement("div");
+    const wrap = doc.createElement("div");
     wrap.className = "sessionTab";
     wrap.innerHTML =
       btn("session", shellLabel(s), "Terminal", s === currentShell ? "on" : "", shellTitle(s), i) +
@@ -152,9 +172,9 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
       barEl,
       sessions,
       (s) => s.id,
-      (s, i) => createSessionTab(s, i, currentShell),
+      (s, i) => createSessionTab(barEl.ownerDocument, s, i, currentShell),
       (node, s, i) => updateSessionTab(node, s, i, currentShell),
-      makeTrailingControls(currentShell),
+      makeTrailingControls(barEl, currentShell),
     );
     revealSession();
   }
@@ -239,7 +259,7 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
       theme: ioTheme(),
     });
     const fit = new FitAddon();
-    const el = document.createElement("div");
+    const el = termsEl.ownerDocument.createElement("div");
     const id = uid();
     const ch = new Channel<string>();
     const s: any = {

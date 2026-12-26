@@ -372,6 +372,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
     const { input, list, hint } = pop;
     const symbols = extractOutline(f.m.getValue(), f.path || f.title || "");
     const cursorLine = ed.getPosition()?.lineNumber || 1;
+    hint.classList.add("info");
     hint.textContent = symbols.length
       ? base(f.path || f.title || "") + " · 共 " + symbols.length + " 个符号（回车跳转）"
       : "当前文件未识别到函数、结构体或节点";
@@ -393,7 +394,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
               "outlineJump",
               s.name,
               s.kind + (s.detail ? " · " + s.detail : "") + " · 第 " + s.line + " 行",
-              "FileCode2",
+              "ListFilter",
               String(s.line),
               i === activeIdx ? "chosen" : "",
             ),

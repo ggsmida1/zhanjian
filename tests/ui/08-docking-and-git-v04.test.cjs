@@ -1806,3 +1806,53 @@ test("wave-3 visual fixes: inline blame renders, gitSideHead aligns 36px, subtle
   });
   assert.ok(echoBoxWidth > 0 && echoBoxWidth <= 24, `expected compact checkbox width, got ${echoBoxWidth}`);
 });
+
+test("wave-4 UI polish: search select width, outline info hint & leading icon, transfer border, projectMenu contrast, terminal bar reuse", async (t) => {
+  const { p, open, click } = await app(t);
+  await open();
+  await click("file", "a.c");
+
+  // 1. Search type select is wide enough for "文件名或路径" without clipping
+  await click("search");
+  const selectW = await p.locator('#dialog select[name="type"]').evaluate((el) => el.getBoundingClientRect().width);
+  assert.ok(selectW >= 158, `expected search type select >= 158px, got ${selectW}`);
+  await p.keyboard.press("Escape");
+
+  // 2. Outline popup uses calm .info hint (not amber warning banner) and leading icon stays on the left
+  await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    ed.setValue("int main(void) {\n  return 0;\n}\n");
+  });
+  await click("outline");
+  await p.locator("#gitPopup .gitChoices button").first().waitFor({ state: "visible" });
+  const outlineCheck = await p.evaluate(() => {
+    const hint = document.querySelector("#gitPopup .gitHint");
+    const row = document.querySelector("#gitPopup .gitChoices button");
+    const svg = row?.querySelector("svg");
+    return {
+      isInfo: hint?.classList.contains("info"),
+      hintBg: hint ? getComputedStyle(hint).backgroundColor : "",
+      svgLeft: svg ? svg.getBoundingClientRect().left : -1,
+      rowLeft: row ? row.getBoundingClientRect().left : -1,
+    };
+  });
+  assert.equal(outlineCheck.isInfo, true);
+  assert.equal(outlineCheck.hintBg, "rgba(0, 0, 0, 0)");
+  assert.ok(outlineCheck.svgLeft >= outlineCheck.rowLeft && outlineCheck.svgLeft - outlineCheck.rowLeft < 24,
+    `expected leading SVG on left of outline row, got ${JSON.stringify(outlineCheck)}`);
+  await p.keyboard.press("Escape");
+
+  // 3. Transfer pane has consistent border matching build/serial panes
+  await scene(p, "transfer").click();
+  await pane(p, "transfer").waitFor({ state: "visible" });
+  const txBorder = await p.evaluate(() => getComputedStyle(document.querySelector("#transferPane")).borderLeftWidth);
+  assert.equal(txBorder, "1px");
+
+  // 4. Diagnostics modal separates 读文件 and 搜索 into distinct list items
+  await click("diagnostics");
+  await p.locator("#dialog .diagList").waitFor({ state: "visible" });
+  const diagLines = await p.locator("#dialog .diagList li").allTextContents();
+  assert.ok(diagLines.some((l) => l.includes("读文件") && !l.includes("搜索")), `expected separate read perf row: ${JSON.stringify(diagLines)}`);
+  assert.ok(diagLines.some((l) => l.includes("搜索") && !l.includes("读文件")), `expected separate search perf row: ${JSON.stringify(diagLines)}`);
+  await p.keyboard.press("Escape");
+});

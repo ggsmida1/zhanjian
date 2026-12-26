@@ -216,7 +216,7 @@ export function createSearchController(deps: SearchControllerDeps) {
             btn("clearScope", "整个工程", "X", "", "取消目录限制，搜索整个工程") +
             "</div>"
           : "") +
-        '<div class=line><select name=type aria-label="搜索类型" style="width:145px"><option value=name>文件名或路径</option><option value=body>内容</option></select>' +
+        '<div class=line><select name=type aria-label="搜索类型" style="width:162px;flex:none"><option value=name>文件名或路径</option><option value=body>内容</option></select>' +
         '<input name=term aria-label="搜索关键词" role=combobox aria-controls=results aria-expanded=false autocomplete=off spellcheck=false placeholder="输入关键词后回车" required></div>' +
         "<small>跳过 .git、.repo、out、target、node_modules、__pycache__ 和链接。内容限 4 MiB 内 UTF-8 文本。最多 200 条，扫描限时 10 秒。</small>" +
         '<div id=searchState role=status></div><div id=results role=listbox aria-label="匹配结果"></div>',
