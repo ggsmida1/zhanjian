@@ -391,6 +391,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
       for (let i = 0; i < visible.length; i++) {
         if (visible[i].line <= cursorLine) activeIdx = i;
       }
+      const highlightIdx = term ? 0 : activeIdx;
       const shown = visible.slice(0, 300);
       list.innerHTML =
         shown
@@ -401,7 +402,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
               s.kind + (s.detail ? " · " + s.detail : "") + " · 第 " + s.line + " 行",
               "ListFilter",
               String(s.line),
-              i === activeIdx ? "chosen" : "",
+              i === highlightIdx ? "chosen" : "",
             ),
           )
           .join("") +
@@ -474,7 +475,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
       list.innerHTML =
         g.repos
           .filter((r: any) => (r.path + " " + (r.branch || "")).toLowerCase().includes(q))
-          .map((r: any) => {
+          .map((r: any, idx: number) => {
             const name = r.path === "." ? project(x) : r.path;
             const status = r.error
               ? "查询失败"
@@ -489,7 +490,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
               (r.branch || "未读取分支") + " · " + status,
               g.selected === r ? "Check" : "FolderGit2",
               r.index,
-              g.selected === r ? "chosen" : "",
+              (q ? idx === 0 : g.selected === r) ? "chosen" : "",
             );
           })
           .join("") || cap("没有匹配的仓库");
@@ -542,13 +543,17 @@ export function createGitPopups(deps: GitPopupsDeps) {
       confirm.replaceChildren();
       let local = "";
       let remote = "";
+      let firstMatch = true;
       for (const [i, b] of options.entries()) {
         const label = b.ref ? b.ref.slice("refs/remotes/".length) : b.name;
         if (!label.toLowerCase().includes(q)) continue;
         const on = !b.ref && b.name === current;
+        const isChosen = q ? firstMatch : on;
+        firstMatch = false;
         const row =
           '<button type="button" class="row' +
-          (on ? " on chosen" : "") +
+          (on ? " on" : "") +
+          (isChosen ? " chosen" : "") +
           '"' +
           (on ? ' aria-current="true"' : "") +
           ' title="' +

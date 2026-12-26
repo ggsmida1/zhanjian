@@ -3680,3 +3680,47 @@ test("wave-39 pickBranch Enter with empty query keeps current branch (even when 
   await p.waitForTimeout(120);
   assert.equal(await p.locator("#gitPane").isHidden(), true, "Alt+Left Back after switching gitDock must not resurrect ghost #gitPane");
 });
+
+test("wave-40 filtering Outline, Repo Picker & Branch Picker moves .chosen highlight to the exact Enter target", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+  await p.evaluate(() => {
+    mock.longFile = "int alpha_init(void) {\n  return 1;\n}\nint beta_init(void) {\n  return 2;\n}\n";
+    mock.gitDirs = ["kernel", "vendor"];
+    mock.gitStatus = { kernel: [], vendor: [] };
+    mock.localBranches = {
+      kernel: [
+        { name: "main", revision: "a".repeat(40) },
+        { name: "feature/cam", revision: "b".repeat(40) },
+      ],
+    };
+  });
+
+  // 1. Outline: cursor at line 5 -> beta_init is .chosen when unfiltered, but typing 'init' highlights alpha_init (first match / Enter target)
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+  await p.evaluate(() => monaco.editor.getEditors()[0].setPosition({ lineNumber: 5, column: 1 }));
+  await p.locator('#crumb [data-action="outline"]').click();
+  await p.locator("#gitPopup .gitChoices .row.chosen").waitFor();
+  assert.ok((await p.locator("#gitPopup .gitChoices .row.chosen").innerText()).includes("beta_init"));
+  await p.fill("#gitPopup input", "init");
+  assert.ok((await p.locator("#gitPopup .gitChoices .row.chosen").innerText()).includes("alpha_init"), "filtered Outline .chosen must highlight first match");
+  await p.keyboard.press("Enter");
+  assert.equal(await p.evaluate(() => monaco.editor.getEditors()[0].getPosition()?.lineNumber), 1);
+
+  // 2. Branch Picker: typing 'cam' highlights 'feature/cam' as .chosen
+  await click("git");
+  await p.locator("#gitList .gitBranch").click();
+  await p.locator("#gitPopup .gitChoices button.chosen").waitFor();
+  assert.ok((await p.locator("#gitPopup .gitChoices button.chosen").innerText()).includes("main"));
+  await p.fill("#gitPopup input", "cam");
+  assert.ok((await p.locator("#gitPopup .gitChoices button.chosen").innerText()).includes("feature/cam"), "filtered Branch Picker .chosen must highlight first match");
+  await p.keyboard.press("Escape");
+
+  // 3. Repo Picker: typing 'ven' highlights 'vendor' as .chosen
+  await p.locator('#gitList [data-action="repoPicker"]').click();
+  await p.locator("#gitPopup .gitChoices .row.chosen").waitFor();
+  assert.ok((await p.locator("#gitPopup .gitChoices .row.chosen").innerText()).includes("kernel"));
+  await p.fill("#gitPopup input", "ven");
+  assert.ok((await p.locator("#gitPopup .gitChoices .row.chosen").innerText()).includes("vendor"), "filtered Repo Picker .chosen must highlight first match");
+});
