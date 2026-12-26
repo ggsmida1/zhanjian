@@ -1442,22 +1442,16 @@ $("tabs").addEventListener("contextmenu", (e) => {
   const tab = (e.target as HTMLElement).closest<HTMLElement>("[data-action=tab]");
   if (tab) showFileMenu(e, w.tabs[+tab.dataset.value]?.path);
 });
-$("tabs").addEventListener("wheel", (e) => {
-  const bar = $("tabs");
-  if (!bar || bar.scrollWidth <= bar.clientWidth) return;
-  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-    e.preventDefault();
-    bar.scrollLeft += e.deltaY;
-  }
-}, { passive: false });
-$("bar").addEventListener("wheel", (e) => {
-  const bar = $("bar");
-  if (!bar || bar.scrollWidth <= bar.clientWidth) return;
-  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-    e.preventDefault();
-    bar.scrollLeft += e.deltaY;
-  }
-}, { passive: false });
+for (const stripId of ["tabs", "bar", "crumb", "tools"]) {
+  $(stripId)?.addEventListener("wheel", (e) => {
+    const bar = $(stripId);
+    if (!bar || bar.scrollWidth <= bar.clientWidth) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      e.preventDefault();
+      bar.scrollLeft += e.deltaY;
+    }
+  }, { passive: false });
+}
 $("crumb").addEventListener("contextmenu", (e) => {
   if ((e.target as HTMLElement).closest(".ellipsis")) showFileMenu(e, w?.file?.path);
 });

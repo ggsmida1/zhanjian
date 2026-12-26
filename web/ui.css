@@ -531,7 +531,7 @@ mark.hl-green { background: rgba(34, 197, 94, 0.22); color: var(--ink); border-r
 mark.hl-cyan { background: rgba(6, 182, 212, 0.22); color: var(--accent); border-radius: 3px; padding: 0 2px; }
 .diagGrid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
   gap: 8px;
   margin-bottom: 10px;
 }
@@ -593,8 +593,11 @@ mark.hl-cyan { background: rgba(6, 182, 212, 0.22); color: var(--accent); border
   flex-direction: column;
   gap: 4px;
   margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
   max-height: 140px;
   overflow: auto;
+  scrollbar-width: thin;
 }
 .buildHistory button {
   justify-content: flex-start;
@@ -756,6 +759,9 @@ p {
   text-align: left;
   border-radius: 9px;
 }
+#hero button:hover {
+  border-color: var(--accent);
+}
 #hero svg {
   width: 22px;
   height: 22px;
@@ -805,6 +811,12 @@ dialog {
 }
 dialog::backdrop {
   background: #0e203447;
+}
+.dark dialog {
+  box-shadow: 0 22px 72px #000b;
+}
+.dark dialog::backdrop {
+  background: #00000088;
 }
 dialog form {
   display: flex;

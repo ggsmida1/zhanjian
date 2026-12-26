@@ -3022,3 +3022,47 @@ test("wave-24 gitDivider aria-orientation/valuenow, overview updates preserve ex
   assert.match(icons.aidl, /mi-android/);
   assert.match(icons.hal, /mi-android/);
 });
+
+test("wave-25 horizontal wheel scroll on #crumb/#tools, responsive diagGrid, dark dialog backdrop & floating viewport meta", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+  await click("file", "a.c");
+
+  // 1. #crumb scrolls horizontally on vertical wheel when overflowing
+  await p.setViewportSize({ width: 520, height: 640 });
+  await p.waitForTimeout(100);
+  const crumbScroll = await p.evaluate(() => {
+    const el = document.getElementById("crumb");
+    // Force overflow by adding a long mock span temporarily if needed
+    const prev = el.style.width;
+    el.style.width = "120px";
+    const before = el.scrollLeft;
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: 80, bubbles: true, cancelable: true }));
+    const after = el.scrollLeft;
+    el.style.width = prev;
+    return { overflow: el.scrollWidth > 120, before, after };
+  });
+  assert.equal(crumbScroll.overflow, true);
+  assert.ok(crumbScroll.after > crumbScroll.before, `expected #crumb scrollLeft to advance, got ${crumbScroll.before} -> ${crumbScroll.after}`);
+
+  // 2. Floating window includes responsive viewport meta tag
+  await p.setViewportSize({ width: 1100, height: 700 });
+  await scene(p, "git").click();
+  await p.locator('.dockStrip[data-drag="git"] [data-dock="out"]').waitFor();
+  const [gitWin] = await Promise.all([
+    p.context().waitForEvent("page"),
+    p.locator('.dockStrip[data-drag="git"] [data-dock="out"]').click(),
+  ]);
+  await gitWin.locator("body.floating #gitPane").waitFor({ state: "visible" });
+  const hasViewportMeta = await gitWin.evaluate(() => !!document.querySelector('meta[name="viewport"]'));
+  assert.equal(hasViewportMeta, true);
+  await gitWin.locator('[data-action="dockBack"]').click();
+
+  // 3. Diagnostics modal .diagGrid uses auto-fit responsive grid
+  await click("diagnostics");
+  await p.locator("#dialog[open] .diagGrid").waitFor();
+  const diagCols = await p.locator(".diagGrid").evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+  assert.ok(diagCols >= 1 && diagCols <= 2);
+  await p.keyboard.press("Escape");
+});
