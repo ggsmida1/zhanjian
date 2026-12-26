@@ -14,6 +14,8 @@
 .txEntries { padding:0 7px 6px; }
 .txEntry { display:flex; align-items:center; padding-left:7px; border-radius:5px; }
 .txEntry:hover { background:var(--soft); }
+.dark .txEntry:hover { background:#122028; }
+.ocean .txEntry:hover { background:#1a2c3b; }
 .txEntry.chosen { background:var(--pick); color:var(--accent); }
 .txEntry input { width:15px; height:15px; padding:0; margin:0 5px 0 0; accent-color:var(--accent); cursor:pointer; }
 .txEntry button { flex:1; min-width:0; gap:9px; text-align:left; height:33px; }
@@ -21,11 +23,11 @@
 .txEntry svg { width:13px; color:var(--sub); }
 .txEntry small, .txStat { font:12px var(--mono-font); }
 .txFoot { border-top:1px solid var(--line); padding:7px 14px; }
-.txFoot .primary { padding:6px 16px; font-size:13px; }
-.txFoot .primary:disabled { opacity:1; color:var(--sub); background:var(--soft); }
+.txFoot .primary { padding:6px 16px; font-size:13px; border:1px solid transparent; }
+.txFoot .primary:disabled { opacity:1; color:var(--sub); background:var(--soft); border-color:var(--line); }
 .txQueue { display:flex; flex-direction:column; border-top:1px solid var(--line); height:clamp(115px,24%,245px); }
 .txEmpty { display:flex; gap:10px; flex-direction:column; align-items:center; justify-content:center; min-height:100%; color:var(--sub); padding:12px; font-size:13px; overflow-wrap:anywhere; }
-.txEmpty button { color:var(--accent); }
+.txEmpty button { color:var(--accent); border:1px solid var(--line); background:var(--soft); }
 .txJob { display:flex; gap:10px; align-items:center; padding:7px 13px; font-size:13px; border-bottom:1px solid var(--line); }
 .txJob small { display:block; user-select:text; margin-top:3px; }
 .txStat { display:grid; gap:5px; color:var(--sub); max-width:55%; min-width:0; text-align:right; }

@@ -2998,7 +2998,21 @@ function attachWindow(win, id) {
   const unlisten = id === "git" || id === "source" ? gitPanel.listen(win) : null;
   const reg = id === "source" ? registerWindow(Object.assign(win,{vscodeWindowId:++windowNumber})) : null;
   const restoreEditor = id === "source" ? floatEditor(doc) : null;
+  const syncFloatSize = () => {
+    if (id === "shell" && shell) {
+      shell.fit.fit();
+      revealSession();
+    } else if (id === "serial") {
+      logs.serial.fit();
+    } else if (id === "source") {
+      ed.layout();
+      diffEd?.layout();
+    }
+  };
+  win.addEventListener("resize", syncFloatSize);
+  win.requestAnimationFrame(syncFloatSize);
   return () => {
+    win.removeEventListener("resize", syncFloatSize);
     doc.removeEventListener("mousedown", preventMiddleAutoscroll);
     doc.removeEventListener("click", dispatchClick);
     doc.removeEventListener("auxclick", dispatchAuxClick);

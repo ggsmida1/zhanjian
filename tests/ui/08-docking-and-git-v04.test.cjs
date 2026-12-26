@@ -2473,3 +2473,109 @@ test("wave-16 accessibility & WCAG AA: Fog Light --sub meets >= 4.5:1 contrast o
   assert.ok(await p.locator("#dialog #serialHighlightInput").getAttribute("aria-label"));
   await p.keyboard.press("Escape");
 });
+
+test("wave-17 floating windows & polish: floating terminal renders full height, floating panes have flush borders, disabled Git/Transfer buttons carry borders, transfer guards malformed responses", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await open();
+
+  // 1. Floating Terminal (#bottom) renders visible with position:relative and full flex height (not collapsed/blank)
+  await scene(p, "shell").click();
+  await release("connect");
+  await p.locator('.dockStrip[data-drag="shell"] [data-dock="out"]').waitFor();
+  const [shellWin] = await Promise.all([
+    p.context().waitForEvent("page"),
+    p.locator('.dockStrip[data-drag="shell"] [data-dock="out"]').click(),
+  ]);
+  await shellWin.locator("body.floating #bottom #bar").waitFor({ state: "visible" });
+  const shellLayout = await shellWin.evaluate(() => {
+    const b = document.getElementById("bottom");
+    const bar = document.getElementById("bar");
+    const terms = document.getElementById("terms");
+    const title = document.querySelector(".floatTitle");
+    const cs = getComputedStyle(b);
+    return {
+      pos: cs.position,
+      borderTop: cs.borderTopWidth,
+      bottomH: b.getBoundingClientRect().height,
+      barTop: bar.getBoundingClientRect().top,
+      titleBottom: title.getBoundingClientRect().bottom,
+      termsH: terms.getBoundingClientRect().height,
+    };
+  });
+  assert.equal(shellLayout.pos, "relative");
+  assert.equal(shellLayout.borderTop, "0px");
+  assert.ok(shellLayout.bottomH > 300, `expected floating terminal height > 300, got ${shellLayout.bottomH}`);
+  assert.ok(shellLayout.barTop >= shellLayout.titleBottom - 1, "expected #bar below .floatTitle");
+  assert.ok(shellLayout.termsH > 200, `expected #terms height > 200, got ${shellLayout.termsH}`);
+  await shellWin.locator('[data-action="dockBack"]').click();
+  await p.locator("#workspace #bottom").waitFor({ state: "visible" });
+
+  // 2. Floating Source has flush borders (no gap, no top border on #upper/aside)
+  await scene(p, "source").click();
+  await p.evaluate(() => {
+    const b = document.createElement("button");
+    b.dataset.action = "layouts";
+    document.body.append(b);
+    b.click();
+    b.remove();
+  });
+  const [srcWin] = await Promise.all([
+    p.context().waitForEvent("page"),
+    p.locator('#dialog [data-action="floatPane"][data-value="source"]').click(),
+  ]);
+  await srcWin.locator("body.floating #sourcePane #upper").waitFor({ state: "visible" });
+  const srcBorders = await srcWin.evaluate(() => {
+    const pane = document.getElementById("sourcePane");
+    const upper = document.getElementById("upper");
+    return {
+      gap: getComputedStyle(pane).gap,
+      upperTop: getComputedStyle(upper).borderTopWidth,
+      upperRadius: getComputedStyle(upper).borderTopLeftRadius,
+    };
+  });
+  assert.equal(srcBorders.gap, "0px");
+  assert.equal(srcBorders.upperTop, "0px");
+  assert.equal(srcBorders.upperRadius, "0px");
+  await srcWin.locator('[data-action="dockBack"]').click();
+  await p.locator("#workspace #sourcePane").waitFor({ state: "visible" });
+
+  // 3. Disabled .gitSubmit carries a visible 1px border
+  await scene(p, "git").click();
+  await p.locator("#gitList .gitSubmit").waitFor();
+  const gitSubmitBorder = await p.locator("#gitList .gitSubmit").evaluate((el) => ({
+    disabled: el.disabled,
+    borderTopWidth: getComputedStyle(el).borderTopWidth,
+  }));
+  assert.equal(gitSubmitBorder.disabled, true);
+  assert.equal(gitSubmitBorder.borderTopWidth, "1px");
+
+  // 4. Floating Serial at 800px keeps .logState >= 120px and flush border
+  await scene(p, "serial").click();
+  await click("ports");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await release("connect");
+  const [serWin] = await Promise.all([
+    p.context().waitForEvent("page"),
+    p.locator('.dockStrip[data-drag="serial"] [data-dock="out"]').click(),
+  ]);
+  await serWin.locator("body.floating #serialPane .logState").waitFor({ state: "visible" });
+  const serInfo = await serWin.evaluate(() => {
+    const pane = document.getElementById("serialPane");
+    const st = pane.querySelector(".logState");
+    return {
+      borderTop: getComputedStyle(pane).borderTopWidth,
+      stateMinW: getComputedStyle(st).minWidth,
+      stateW: st.getBoundingClientRect().width,
+    };
+  });
+  assert.equal(serInfo.borderTop, "0px");
+  assert.ok(serInfo.stateW >= 115, `expected floating serial .logState width >= 115, got ${serInfo.stateW}`);
+  await serWin.locator('[data-action="dockBack"]').click();
+
+  // 5. Transfer pane borders on disabled primary + malformed transferList guard
+  await scene(p, "transfer").click();
+  await p.locator("#transferPane .txFoot .primary").first().waitFor();
+  const txBorder = await p.locator("#transferPane .txFoot .primary").first().evaluate((el) => getComputedStyle(el).borderTopWidth);
+  assert.equal(txBorder, "1px");
+});

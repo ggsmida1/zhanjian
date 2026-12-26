@@ -115,6 +115,9 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     try {
       const data = await api(s.id ? workspace : {}, "transferList", path);
       if (token !== s.token) return;
+      if (!data || typeof data.path !== "string" || !Array.isArray(data.items)) {
+        throw new Error("目录响应无效");
+      }
       s.path = s.input.value = data.path;
       s.parent = data.parent;
       s.items = data.items;

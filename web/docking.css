@@ -68,7 +68,7 @@
   color: var(--accent);
 }
 .dark #workspaceShell > #gitSideHost { border: 1px solid var(--accent); border-radius: 8px; }
-body:not(.dark) #sourcePane.solo :is(#upper, aside),
+body:not(.dark) #workspace #sourcePane.solo :is(#upper, aside),
 body:not(.dark) #workspaceShell > aside { border:1px solid var(--line); border-radius:7px; }
 .brand { display:inline-flex; gap:8px; align-items:center; font-size:15px; font-weight:650; letter-spacing:1px; padding:0 14px 0 4px; border-right:1px solid var(--line); margin-right:4px; }
 .brand svg { width:20px; height:20px; color:var(--accent); }
@@ -152,9 +152,8 @@ body.ocean {
 #gitPane:has(#gitSidebar[hidden])::after { content:"打开工程后查看 Git 仓库"; margin:auto; color:var(--sub); }
 #workspace.emptyDock::after { content:"面板已在独立窗口打开，可点击顶部入口收回"; margin:auto; color:var(--sub); }
 #workspace [data-pane]:not(.solo) #upper, #workspace [data-pane]:not(.solo) aside,
-#workspace #bottom, #buildPane, #transferPane, #serialPane { border:1px solid var(--line); border-radius:0 0 7px 7px; }
+#workspace #bottom, #workspace #buildPane, #workspace #transferPane, #workspace #serialPane { border:1px solid var(--line); border-radius:0 0 7px 7px; }
 #workspace #bottom { flex:auto; }
-#bottom { position:absolute; }
 #terms { min-width:0; }
 #bar { border-top:0; }
 #tools, .dark #tools { margin:0; height:40px; background:var(--frame); gap:5px; padding:0 7px; border:0; border-radius:0; overflow-x:auto; scrollbar-width:none; }
@@ -187,7 +186,12 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
 .dockDivider::before { content:""; position:absolute; top:calc(50% - 15px); height:30px; left:2px; width:2px; background:var(--line); border-radius:3px; }
 .dockDivider[data-axis=y]::before { top:2px; left:calc(50% - 15px); height:2px; width:30px; }
 .dockDivider:is(:hover,:active,:focus-visible) { background:var(--accent); outline:0; }
-.floating [data-pane] { position:relative; inset:auto!important; width:100%!important; height:auto!important; flex:1!important; border-radius:0; }
+body.floating [data-pane] { position:relative!important; inset:auto!important; width:100%!important; height:auto!important; flex:1!important; border:0; border-radius:0; }
+body.floating #sourcePane { gap:0; }
+body.floating #sourcePane :is(#upper, aside) { border:0; border-radius:0; }
+body.floating #sourcePane aside { border-left:1px solid var(--line); }
+body.floating.left #sourcePane aside { border-left:0; border-right:1px solid var(--line); }
+body.floating :is(#tabs, #panel) { border-radius:0; }
 .floating .floatTitle { position:relative; height:36px; flex:none; padding:0 10px; gap:8px; border:0; border-bottom:1px solid var(--line); border-radius:0; }
 .logContent { display:flex; flex:1; min-height:0; min-width:0; container:logs / size; }
 .logMain,.logAside { display:flex; flex-direction:column; min-width:0; min-height:0; }
@@ -202,6 +206,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
 .logBar { overflow:auto; scrollbar-width:thin; }
 .logBar button { padding:4px 6px; }
 .logBar .logState { min-width:66px; }
+#serialPane .logBar .logState { min-width:120px; }
 .logBar input { width:136px; min-width:90px; padding:4px 7px; background:var(--bg); }
 .logOutput { flex:1; min-height:0; padding:0 12px; overflow:auto; font:15px/22px var(--log-font); font-variant-ligatures:none; white-space:pre; user-select:text; scrollbar-width:thin; }
 .logOutput > div > div { height:22px; min-width:max-content; }
@@ -251,7 +256,8 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
   #buildPane .logAside { display:none; }
   #serialPane .logAside { width:min(236px, 42%); }
   .logBar { gap:2px; }
-  .logBar .logFilter { width:100px; }
+  #serialPane .logBar button { padding:4px; }
+  .logBar .logFilter { width:88px; min-width:72px; }
   #serialPane .serialQuick select { max-width:150px; }
 }
 @container logs (max-width:580px) {
