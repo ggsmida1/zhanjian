@@ -1,19 +1,15 @@
 import { bufferLog } from "./log.mjs";
 import { fileIcon } from "./file-icons.mjs";
 import { createLogView } from "./log-view.mjs";
-import { createBuildPanel, taskLabel } from "./build-panel.mjs";
+import { createBuildPanel } from "./build-panel.mjs";
 import { createTransfers } from "./transfer.mjs";
 import { createDock, names as paneNames } from "./docking.mjs";
 import { registerWindow } from "monaco-editor/esm/vs/base/browser/dom.js";
 import { createGitPanel, matchAncestor, commitSources } from "./git.mjs";
-import { hunkHeader, newSideStart, sourceRanges } from "./git-gutter.mjs";
-import { extractOutline } from "./outline.mjs";
-import { BSP_HIGHLIGHT_PRESETS, buildMatcher, createSerialFormatter, normalizeRules } from "./serial-format.mjs";
-import { diagnostic as diag, fileQuery, directQuery } from "./diagnostic.mjs";
+import { hunkHeader } from "./git-gutter.mjs";
+import { BSP_HIGHLIGHT_PRESETS } from "./serial-format.mjs";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 import { CommonFindController } from "monaco-editor/esm/vs/editor/contrib/find/browser/findController.js";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import "./ui.css";
 import "./docking.css";
@@ -28,6 +24,11 @@ import {
 } from "./editor-theme.ts";
 import { createDiagnostics } from "./diagnostics-modal.ts";
 import { createProjectPicker, projectChildPath, projectParentPath } from "./project-menu.ts";
+import { createSearchController, matchOffsets, previewMatch } from "./search-panel.ts";
+import { createBuildController } from "./build-manager.ts";
+import { createTerminalManager } from "./terminal-manager.ts";
+import { createSerialManager } from "./serial-manager.ts";
+import { createGitPopups, patchTarget } from "./git-popups.ts";
 window.MonacoEnvironment = { getWorker: () => new Worker("worker.js") };
 const langForPath = (p) => resolveLangForPath(p, base);
 let toastTimer, resultToast, formHandler;
@@ -1214,24 +1215,6 @@ function gotoLineDialog() {
   const inp = dialog.querySelector('input[name="pos"]');
   inp?.select();
 }
-async function stepBuildIssue(delta) {
-  const listTasks = projectTasks();
-  const t = (active?.issues?.length ? active : listTasks.find((x) => x.issues?.length)) || null;
-  if (!t?.issues?.length) return notify("当前工程编译输出暂无可跳转的报错或警告");
-  const errOnly = logs.build.issuesFilter();
-  const errs = t.issues.filter((x) => x.error);
-  const pool = errOnly && errs.length ? errs : t.issues;
-  const next =
-    t.issueCursor == null
-      ? delta > 0
-        ? 0
-        : pool.length - 1
-      : (t.issueCursor + delta + pool.length) % pool.length;
-  t.issueCursor = next;
-  const item = pool[next];
-  await jump(item.line, t);
-  notify("编译诊断 " + (next + 1) + " / " + pool.length + " · " + item.path + ":" + item.row);
-}
 function closeTab(i, discard = false) {
   const owner = w,
     f = owner.tabs[i];
@@ -1270,226 +1253,40 @@ function forgetFile(f) {
   back = back.filter((entry) => entry.file !== f);
   forward = forward.filter((entry) => entry.file !== f);
 }
-function gitOverviewColors() {
-  const css = getComputedStyle(document.body);
-  return {
-    added: css.getPropertyValue("--git-add-edge").trim() || "#52d889",
-    deleted: css.getPropertyValue("--git-del-edge").trim() || "#ff6d7a",
-  };
-}
-function gitHunkLabel(f) {
-  const hunks = f?.gutterHunks;
-  if (!hunks?.length) return "";
-  const line = ed.getPosition()?.lineNumber || 0;
-  const idx = hunks.findIndex(h => line >= h.line && line <= h.end);
-  return (idx >= 0 ? (idx + 1) + "/" : "") + hunks.length + " 处修改";
-}
-function setSourceGutter(f, diff) {
-  const marks = [], hunks = [], model = f.m;
-  const stickiness = monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges;
-  const colors = gitOverviewColors();
-  const lanes = monaco.editor.OverviewRulerLane;
-  const prevCount = f.gutterHunks?.length || 0;
-  for (const {line, added, deleted} of sourceRanges(diff, model)) {
-    const clamped = Math.min(line, model.getLineCount());
-    const end = added ? line + added - 1 : clamped;
-    const prev = hunks.at(-1);
-    if (prev && clamped <= prev.end) {
-      prev.end = Math.max(prev.end, end);
-      prev.added += added;
-      prev.deleted += deleted;
-    } else {
-      hunks.push({ line: clamped, end, added, deleted });
-    }
-    if (added) {
-      marks.push({
-        range: new monaco.Range(line, 1, end, model.getLineMaxColumn(end)),
-        options: {
-          stickiness,
-          lineNumberClassName: "gitSourceNumber",
-          linesDecorationsClassName: "gitSourceAdded",
-          linesDecorationsTooltip: "工作区新增 " + added + " 行",
-          overviewRuler: {
-            color: colors.added,
-            position: deleted ? lanes.Left : lanes.Full,
-          },
-        },
-      });
-    }
-    if (deleted) {
-      const tail = clamped < line;
-      const column = tail ? model.getLineMaxColumn(clamped) : 1;
-      marks.push({
-        range: new monaco.Range(clamped, column, clamped, column),
-        options: {
-          stickiness,
-          linesDecorationsClassName: tail ? "gitSourceDeletedEnd" : "gitSourceDeleted",
-          linesDecorationsTooltip: "此处删除 " + deleted + " 行",
-          overviewRuler: {
-            color: colors.deleted,
-            position: added ? lanes.Right : lanes.Full,
-          },
-          zIndex: 2,
-        },
-      });
-    }
-  }
-  f.gutterIds = model.deltaDecorations(f.gutterIds || [], marks);
-  f.gutterDiff = marks.length ? diff : "";
-  f.gutterHunks = hunks;
-  if (w?.file === f && (prevCount !== hunks.length || hunks.length > 0)) renderCrumb(f);
-}
-function refreshSourceGutters() {
-  for (const x of workspaces.values()) {
-    for (const f of x.tabs) {
-      if (f.gutterDiff && f.m && !f.m.isDisposed()) setSourceGutter(f, f.gutterDiff);
-    }
-  }
-}
-function stepGitChange(step) {
-  const f = w?.file, hunks = f?.gutterHunks;
-  if (!f?.m || !hunks?.length) return;
-  const cur = ed.getPosition()?.lineNumber || 1;
-  let idx = hunks.findIndex(h => cur >= h.line && cur <= h.end);
-  if (idx >= 0) {
-    idx = (idx + step + hunks.length) % hunks.length;
-  } else if (step > 0) {
-    idx = hunks.findIndex(h => h.line > cur);
-    if (idx < 0) idx = 0;
-  } else {
-    for (idx = hunks.length - 1; idx >= 0; idx--) {
-      if (hunks[idx].line < cur) break;
-    }
-    if (idx < 0) idx = hunks.length - 1;
-  }
-  const target = hunks[idx];
-  rememberFile();
-  const pos = f.m.validatePosition({ lineNumber: target.line, column: 1 });
-  ed.setPosition(pos);
-  ed.revealPositionInCenter(pos);
-  ed.focus();
-  footer();
-}
-
-// Reuse the verified patch on a jump. Only re-read an opted-in file when
-// a subsequent complete status replaces its repository snapshot.
-async function syncSourceGutter(x, f, r = x.git?.repos.find(repo => repo.path === f.gutter.repo)) {
-  const state = f.gutter, g = x.git;
-  if (!r || r.path !== state.repo || g.stopped || r.loading || x.gitWrite || f.busy) return;
-  if (r.error || r.warning) return setSourceGutter(f, "");
-  if (!r.done || state.version === r.statusVersion) return;
-  setSourceGutter(f, "");
-  if (f.dirty) return;
-  const file = r.items.find(a => a.name === state.name);
-  const version = r.statusVersion;
-  state.version = version;
-  if (!file || !/[MRTC]/.test(file.state[1]) || file.state.includes("U")) return;
-  const opts = {stage:false, name:file.name, old:file.old, state:file.state};
-  const saved = f.saved;
-  try {
-    const diff = await g.reads.diff(r.path, opts, () => api(x, "diff", r.path, {...opts, prefetch:true})).fresh;
-    if (x.git !== g || g.stopped || f.m.isDisposed() || state !== f.gutter || state.version !== version ||
-        r.statusVersion !== version || f.saved !== saved) return;
-    if (f.dirty || f.busy || r.error || r.warning) {
-      state.version = null;
-      return;
-    }
-    setSourceGutter(f, diff);
-  } catch {
-    // The file stays editable even when a background refresh fails.
-    if (state.version === version) state.version = null;
-  }
-}
-// A commit can contain multiple patches with independent line numbering.
-function patchTarget(model, cursor, block = null) {
-  let line = 0, first = true, lastTarget = null;
-  const totalLines = block?.end ?? model.getLineCount();
-  for (let i = block?.hunk ?? 1; i <= totalLines; i++) {
-    const text = model.getLineContent(i);
-    const header = hunkHeader.exec(text);
-    if (header) {
-      line = newSideStart(header);
-      first = cursor <= i;
-    } else if (line) {
-      // Unified diffs usually end with a trailing newline, leaving an empty final line.
-      if (i === totalLines && !text) break;
-      const sign = text[0];
-      if (sign === "\\") continue; // Git's missing-newline marker.
-      if (text && ![" ", "+", "-"].includes(sign)) break;
-      const changed = sign === "+" || sign === "-";
-      // Only look ahead from the chosen deletion, not every line of a large removed block.
-      const selected = first ? changed : i >= cursor;
-      const candidate = { line, expected: sign === "-" ? null : text.slice(1) };
-      if (changed) lastTarget = candidate;
-      if (selected) {
-        if (sign === "-") {
-          let next = i + 1;
-          while (next <= totalLines && /^[-\\]/.test(model.getLineContent(next))) next++;
-          if (next <= totalLines && model.getLineContent(next).startsWith("+"))
-            candidate.expected = model.getLineContent(next).slice(1);
-        }
-        return candidate;
-      }
-      if (sign !== "-") line++;
-    }
-  }
-  return lastTarget;
-}
-function openOutline(x, f, button) {
-  if (!x || !f?.m || f.problem || f.m.getLanguageId() === "git-patch") return;
-  const pop = openGitPopup(x, x.git, button, "筛选函数 / 结构体 / DTS 节点…", f, () => ed.focus());
-  if (!pop) return;
-  const { input, list, hint } = pop;
-  const symbols = extractOutline(f.m.getValue(), f.path || f.title || "");
-  const cursorLine = ed.getPosition()?.lineNumber || 1;
-  hint.textContent = symbols.length
-    ? base(f.path || f.title || "") + " · 共 " + symbols.length + " 个符号（回车跳转）"
-    : "当前文件未识别到函数、结构体或节点";
-  function render() {
-    const term = input.value.trim().toLowerCase();
-    const visible = symbols.filter(
-      (s) => !term || s.name.toLowerCase().includes(term) || s.kind.toLowerCase().includes(term),
-    );
-    let activeIdx = -1;
-    for (let i = 0; i < visible.length; i++) {
-      if (visible[i].line <= cursorLine) activeIdx = i;
-    }
-    const shown = visible.slice(0, 300);
-    list.innerHTML =
-      shown
-        .map((s, i) =>
-          item(
-            "outlineJump",
-            s.name,
-            s.kind + (s.detail ? " · " + s.detail : "") + " · 第 " + s.line + " 行",
-            "FileCode2",
-            String(s.line),
-            i === activeIdx ? "chosen" : "",
-          ),
-        )
-        .join("") +
-      (visible.length > shown.length ? cap("仅显示前 " + shown.length + " 项（共 " + visible.length + " 项），请输入关键词筛选") : "") ||
-      cap(symbols.length ? "没有匹配的符号" : "暂无可跳转的大纲项");
-    if (!term) list.querySelector(".chosen")?.scrollIntoView({ block: "nearest" });
-  }
-  input.oninput = render;
-  render();
-}
-
-function pickCommitFile(f) {
-  const pop = openGitPopup(w, w.git, $("crumb").querySelector('[data-action="gitSource"]'), "查找本次提交中的源码", f);
-  if (!pop) return;
-  const {input, list} = pop;
-  function render() {
-    const term = input.value.trim().toLowerCase();
-    list.innerHTML = f.source.files.map(({path}, i) => {
-      if (!path.toLowerCase().includes(term)) return "";
-      return item("commitFile", base(path), path, "FileCode2", i);
-    }).join("") || cap("没有匹配的源码文件");
-  }
-  input.oninput = render;
-  render();
-}
+let switchingBranch = false;
+const gitPopups = createGitPopups({
+  ed,
+  workspaces,
+  getWorkspace: () => w,
+  getGitPanel: () => gitPanel,
+  isGitShown: () => isGitShown(),
+  isSwitchingBranch: () => switchingBranch,
+  setSwitchingBranch: (v) => { switchingBranch = v; },
+  nextTabRequest,
+  project,
+  renderCrumb,
+  rememberFile,
+  footer,
+  directory,
+  openFile,
+  closeTab,
+  showFile,
+  notify,
+});
+const {
+  gitHunkLabel,
+  setSourceGutter,
+  refreshSourceGutters,
+  stepGitChange,
+  syncSourceGutter,
+  closeGitPopup,
+  openGitPopup,
+  openOutline,
+  pickCommitFile,
+  refreshCheckoutTree,
+  pickRepo,
+  pickBranch,
+} = gitPopups;
 
 async function resolveFileRepo(x, filePath) {
   const known = x.git?.repos?.length ? new Set(x.git.repos.map(r => r.path)) : null;
@@ -2468,386 +2265,24 @@ async function revealPath(path, folder = false) {
   const target = $("list").querySelector(rowSelector(kind, path));
   target?.scrollIntoView({ block: "center", inline: "nearest" });
 }
-// Only one host scan at a time. Re-check intent after any earlier scan finishes.
-let activeSearch = null;
-function cancelActiveSearch() {
-  const job = activeSearch;
-  if (!job || job.cancelled) return;
-  job.cancelled = true;
-  clearTimeout(job.timer);
-  // The scan still owns its slot until its worker returns, even if cancellation fails.
-  invoke("api", { q: { op: "cancelSearch", searchId: job.id } }).catch(() => {
-    if (activeSearch === job && job.state.isConnected && dialog.open)
-      job.state.textContent = "取消请求未送达，等待上次搜索结束…";
-  });
-}
-dialog.addEventListener("close", () => {
-  // A queued close may run after a new dialog has opened.
-  if (dialog.open) return;
-  cancelActiveSearch();
-  const results = $("results");
-  if (results) {
-    // Removing the input on close can move Chromium's selection away from
-    // the focused editor. Release only the result data and rendered rows.
-    formHandler = null;
-    results.snapshot = null;
-    results.replaceChildren();
-    $("queries").replaceChildren();
-  }
+const searchCtrl = createSearchController({
+  dialog,
+  workspaces,
+  directReads,
+  getWorkspace: () => w,
+  getPendingRead: () => pendingRead,
+  clearFormHandler: () => { formHandler = null; },
+  setResultToast: () => { resultToast = toastTimer; },
+  project,
+  address,
+  form,
+  notify,
+  projects,
+  openFile,
+  readChoice,
+  action,
 });
-function matchOffsets(text, term) {
-  const folded = text.toLowerCase(), query = term.toLowerCase();
-  const at = folded.indexOf(query);
-  if (at < 0) return null;
-  let left = at, right = at + query.length;
-  // Map both edges back to the original UTF-16 offsets when folding expands a letter.
-  if (folded.length !== text.length) {
-    let offset = 0, index = 0;
-    for (const c of text) {
-      const next = offset + c.toLowerCase().length;
-      if (offset <= at && at < next) left = index;
-      index += c.length;
-      if (next >= at + query.length) { right = index; break; }
-      offset = next;
-    }
-  }
-  return { left, right };
-}
-function previewMatch(text, term) {
-  const hit = matchOffsets(text, term);
-  if (!hit) return esc(text);
-  const { left, right } = hit;
-  const prefix = Array.from(text.slice(0, left));
-  const before = prefix.length <= 24 ? prefix.join("") : "…" + prefix.slice(-12).join("");
-  return esc(before) + "<mark>" + esc(text.slice(left, right)) + "</mark>" + esc(text.slice(right));
-}
-async function openResult(snapshot, index, preview, notice = "") {
-  w.searchAccess = ++searchAccess;
-  const [path, line] = snapshot.response.items[index];
-  const location = snapshot.location;
-  const result = { term: snapshot.content ? snapshot.term : "", notice, location,
-    position: { id: snapshot.id, index } };
-  try {
-    const opened = await openFile(path, { line: location?.line ?? line, column: location?.column, track: true, preview, result });
-    // A notice also occupies a tab. F4 must advance past it.
-    if (opened !== undefined) snapshot.selected = index;
-    return opened;
-  } catch (error) {
-    // An actual failure is skippable. Superseded reads return without opening.
-    snapshot.selected = index;
-    throw error;
-  }
-}
-async function stepResult(delta) {
-  const snapshot = w?.lastSearch;
-  const items = snapshot?.response.items;
-  if (!items?.length) return;
-  const pending = pendingRead?.position;
-  const index = (pending?.id === snapshot.id ? pending.index : snapshot.selected) + delta;
-  if (index < 0 || index >= items.length) {
-    notify(index < 0 ? "已到首个搜索结果" : "已到最后一个搜索结果");
-    resultToast = toastTimer;
-    return;
-  }
-  return openResult(snapshot, index, true, "上次搜索 · " + (index + 1) + " / " + items.length);
-}
-// Navigation and open tabs may retain many workspaces. Limit cached result
-// bodies separately without holding extra references to released workspaces.
-let searchAccess = 0;
-const searchWorkspaceLimit = 12;
-function rememberSearch(x, snapshot) {
-  x.searchAccess = ++searchAccess;
-  if (!x.lastSearch) {
-    const cached = [...workspaces.values()].filter(y => y.lastSearch);
-    if (cached.length >= searchWorkspaceLimit) {
-      const oldest = cached.reduce((a,b) => a.searchAccess < b.searchAccess ? a : b);
-      oldest.lastSearch = null;
-      oldest.recentSearches = [];
-    }
-  }
-  const others = (x.recentSearches || []).filter(s =>
-    s.term !== snapshot.term || s.scope !== snapshot.scope || s.content !== snapshot.content);
-  x.recentSearches = [snapshot, ...others.slice(0, 3)];
-  x.lastSearch = snapshot;
-}
-function search(scope = "", resume = false) {
-  const x = w;
-  if (!x) return projects();
-  const previous = resume && x.lastSearch;
-  if (previous) {
-    x.searchAccess = ++searchAccess;
-    scope = previous.scope;
-  }
-  let generation = 0, selected = -1, refreshing = null;
-  form(
-    "查找 · " + project(x),
-    '<div id=searchHeader><div class=line><small class=ellipsis title="' + esc(address(x)) + '">' + esc(address(x)) + '</small>' + fill +
-      btn("resumeSearch", "上次结果", "History", "", "恢复本工程上次搜索结果 Ctrl+Shift+F") +
-      btn("recentSearches", "最近搜索", "ChevronDown", "", "查看本工程最近搜索 Alt+↓") + '</div>' +
-      '<div id=queries role=group aria-label="本次运行中的最近搜索" hidden></div></div>' +
-      (scope ? '<div class=line id=scope><span class=ellipsis title="' + esc(scope) + '">仅搜索　' + esc(scope) + '</span>' + fill +
-        btn("clearScope", "整个工程", "X", "", "取消目录限制，搜索整个工程") + '</div>' : '') +
-      '<div class=line><select name=type aria-label="搜索类型" style="width:145px"><option value=name>文件名或路径</option><option value=body>内容</option></select>' +
-      '<input name=term aria-label="搜索关键词" role=combobox aria-controls=results aria-expanded=false autocomplete=off spellcheck=false placeholder="输入关键词后回车" required></div>' +
-      '<small>跳过 .git、.repo、out、target、node_modules、__pycache__ 和链接。内容限 4 MiB 内 UTF-8 文本。最多 200 条，扫描限时 10 秒。</small>' +
-      '<div id=searchState role=status></div><div id=results role=listbox aria-label="匹配结果"></div>',
-    "搜索",
-    async (d) => {
-      const before = box.snapshot ?? refreshing;
-      reset();
-      refreshing = before;
-      // Disabling the clicked submit button drops focus. Restore it before
-      // waiting so a late response never overrides a subsequent Tab or click.
-      input.focus();
-      const token = generation;
-      const current = () => token === generation && box.isConnected && dialog.open && x === w;
-      try {
-        if (activeSearch) {
-          state.textContent = "等待上一次搜索结束…";
-          await activeSearch.done;
-          if (!current()) return false;
-        }
-        state.textContent = "正在搜索…";
-        const content = d.type === "body";
-        const id = uid();
-        const query = content ? { term: d.term } : fileQuery(d.term, x.root, scope);
-        const request = api(x, "search", "", { searchId: id, term: query.term, content, scope });
-        const finished = () => {
-          clearTimeout(job.timer);
-          if (activeSearch === job) activeSearch = null;
-        };
-        const job = { id, state, done: request.then(finished, finished), cancelled: false, timer: undefined };
-        activeSearch = job;
-        if (x.host) {
-          const start = performance.now();
-          const host = x.host.length > 24 ? x.host.slice(0, 21) + "…" : x.host;
-          const progress = () => {
-            if (activeSearch !== job || job.cancelled || !current()) return;
-            const seconds = Math.round((performance.now() - start) / 1000);
-            state.textContent = "正在搜索 " + host + " · 已等待 " + seconds + " 秒";
-            job.timer = setTimeout(progress, 1000);
-          };
-          job.timer = setTimeout(progress, 800);
-        }
-        const r = await request;
-        if (!current()) return false;
-        if (r.reason === "cancelled") {
-          state.textContent = "搜索已取消";
-          return false;
-        }
-        // A refresh can reorder the list. Follow the exact result, never its old row number.
-        const hit = before?.response.items[before.selected];
-        const index = hit ? r.items.findIndex(([path,line]) => path === hit[0] && line === hit[1]) : -1;
-        rememberSearch(x, { id: Symbol(), term: d.term, content, scope, response: r, selected: Math.max(0, index),
-          location: query.line ? { line: query.line, column: query.column } : null });
-        render(x.lastSearch, false, !!hit && index < 0);
-      } catch (e) {
-        if (current()) {
-          state.textContent = "";
-          throw e;
-        }
-      }
-      return false;
-    },
-  );
-  const box = $("results"), state = $("searchState"), input = dialog.querySelector("[name=term]");
-  const resumeButton = dialog.querySelector("[data-action=resumeSearch]");
-  const submit = dialog.querySelector("[type=submit]");
-  resumeButton.hidden = !x.lastSearch;
-  const recents = dialog.querySelector("[data-action=recentSearches]"), queries = $("queries");
-  recents.setAttribute("aria-controls", "queries");
-  function hideQueries() {
-    queries.hidden = true;
-    queries.replaceChildren();
-    recents.hidden = !(x.recentSearches?.length > 1);
-    recents.setAttribute("aria-expanded", "false");
-  }
-  hideQueries();
-  recents.onclick = () => {
-    if (!queries.hidden) { hideQueries(); input.focus(); return; }
-    // Opening history supersedes a pending scan or direct open. Preserve the
-    // text and any completed results so Esc can return to the same query.
-    if (submit.disabled || direct.disabled) {
-      const before = refreshing;
-      changed();
-      if (before) render(before, true);
-    }
-    const entries = x.recentSearches;
-    queries.innerHTML = entries.map((s,i) => item("restoreSearch", s.term,
-      (s.content ? "内容" : "文件名或路径") + " · " + (s.scope || "整个工程") + " · " +
-      s.response.items.length + " 条" + (s.response.partial ? " · 未完成" : ""), "History", i)).join("");
-    for (const [i, row] of Array.from(queries.children).entries()) {
-      row.title = entries[i].term + " · " + (entries[i].scope || "整个工程");
-      row.onclick = () => {
-        if (w !== x || !dialog.open || !row.isConnected || queries.hidden) return;
-        rememberSearch(x, entries[i]);
-        search("", true);
-      };
-    }
-    queries.hidden = false;
-    recents.setAttribute("aria-expanded", "true");
-    queries.firstElementChild.focus();
-  };
-  $("searchHeader").onkeydown = e => {
-    if (queries.hidden) return;
-    if (e.isComposing || e.keyCode === 229) return;
-    const i = Number(e.target.closest("button")?.dataset.value);
-    if (e.key === "Escape" || (e.key === "Tab" && !e.shiftKey && e.target === queries.lastElementChild)) {
-      hideQueries();
-      input.focus();
-    }
-    else if (queries.contains(e.target) && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-      const rows = queries.children;
-      rows[(i + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length].focus();
-    } else return;
-    e.preventDefault();
-  };
-  $("searchHeader").onfocusout = e => {
-    if (!queries.hidden && !queries.contains(e.relatedTarget) && e.relatedTarget !== recents) hideQueries();
-  };
-  const direct = document.createElement("button");
-  direct.type = "button";
-  direct.dataset.action = "directFile";
-  direct.textContent = "按路径打开　Alt+回车";
-  direct.title = "按完整路径打开文件，无需搜索。限定目录时可输入相对该目录的路径";
-  submit.parentElement.prepend(direct);
-  direct.onclick = async () => {
-    if (direct.disabled || direct.hidden || w !== x || !dialog.open) return;
-    input.focus();
-    let target;
-    try { target = directQuery(input.value, x.root, scope); }
-    catch (error) { notify(error); return; }
-    reset();
-    submit.disabled = false;
-    direct.disabled = true;
-    const token = generation;
-    const current = () => token === generation && box.isConnected && dialog.open && x === w;
-    const { path, line, column } = target;
-    state.textContent = "正在打开 · " + path;
-    let loaded;
-    try {
-      // Preserve an existing draft. A new read only commits while this exact
-      // dialog and query are current, even if Esc is followed by another Ctrl+P.
-      if (!x.tabs.some(f => f.path === path && !f.lazy)) {
-        loaded = x.host ? await readChoice(directReads, x, path, current, { exactPath: true, scope })
-          : await api(x, "read", path, { exactPath: true, scope });
-      }
-    } catch (error) {
-      if (current()) {
-        state.textContent = "";
-        direct.disabled = false;
-        notify(error);
-      }
-      return;
-    }
-    if (!current()) return;
-    dialog.close();
-    await openFile(path, { line, column, track: true, loaded, result: { location: !!line } }).catch(notify);
-  };
-  function render(snapshot, restored, missing = false) {
-    refreshing = null;
-    hideQueries();
-    const {term, content, response: r, location} = snapshot;
-    const destination = location ? " · " + location.line + ":" + location.column : "";
-    resumeButton.hidden = true;
-    submit.textContent = "重新搜索";
-    const notes = [];
-    if (r.partial) {
-      if (r.reason === "timeout") notes.push("搜索超时，请缩小范围重试");
-      if (r.reason === "limit") notes.push("达到结果上限");
-      if (r.skipped) notes.push(r.skipped + " 个路径不可读");
-      if (!notes.length) notes.push("搜索未完成");
-    }
-    const count = r.items.length ? r.items.length + " 个结果" : r.partial ? "已查范围内暂无匹配" : "未找到匹配项";
-    if (restored) notes.unshift("上次结果 · 文件可能已变化");
-    if (missing) notes.unshift(r.items.length ? "原选中项不在本次结果中，已选首项" : "原选中项不在本次结果中");
-    state.textContent = [...notes, count].join(" · ") +
-      (r.items.length ? "　↑↓ 选择　回车打开　Ctrl+回车预览　打开后 F4 下一条，Shift+F4 上一条" : "");
-    box.innerHTML = r.items.map(([path, line, snippet], i) =>
-      '<button type=button class=row role=option aria-selected=false tabindex=-1 id="hit' + i +
-      '" data-action=result data-value="' + i + '" title="' + esc(path) + '">' + fileIcon(base(path)) +
-      '<span class=double><strong>' + esc(base(path)) + (content ? " · " + line : destination) + '</strong>' +
-      (content ? '<code>' + previewMatch(snippet, term) + '</code>' : '') + '<small>' + esc(path) + '</small></span></button>'
-    ).join("");
-    box.scrollTop = 0;
-    box.snapshot = snapshot;
-    if (r.items.length) select(snapshot.selected);
-  }
-  function reset() {
-    refreshing = null;
-    cancelActiveSearch();
-    generation++;
-    direct.disabled = false;
-    selected = -1;
-    box.snapshot = null;
-    resumeButton.hidden = !x.lastSearch;
-    submit.textContent = "搜索";
-    box.replaceChildren();
-    state.textContent = "";
-    $("message").textContent = "";
-    input.setAttribute("aria-expanded", "false");
-    input.removeAttribute("aria-activedescendant");
-  }
-  function select(index) {
-    const previous = box.children[selected];
-    previous?.classList.remove("on");
-    previous?.setAttribute("aria-selected", "false");
-    selected = index;
-    box.snapshot.selected = index;
-    const row = box.children[index];
-    row.classList.add("on");
-    row.setAttribute("aria-selected", "true");
-    input.setAttribute("aria-expanded", "true");
-    input.setAttribute("aria-activedescendant", row.id);
-    row.scrollIntoView({ block: "nearest" });
-  }
-  const changed = () => {
-    reset();
-    dialog.querySelector("[type=submit]").disabled = false;
-  };
-  input.oninput = changed;
-  const searchType = dialog.querySelector("[name=type]");
-  function updateHint() {
-    direct.hidden = searchType.value !== "name";
-    input.placeholder = searchType.value === "body" ? "输入关键词后回车" : "输入文件名或路径，如 src/main.c:42:5";
-  }
-  searchType.onchange = () => { changed(); updateHint(); };
-  if (scope) $("scope").querySelector("button").onclick = () => {
-    scope = "";
-    $("scope").remove();
-    changed();
-    input.focus();
-  };
-  input.onkeydown = (e) => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (!recents.hidden && e.key === "ArrowDown" && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
-      e.preventDefault();
-      if (!e.repeat) recents.click();
-      return;
-    }
-    if (e.key === "Enter" && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && !direct.hidden) {
-      e.preventDefault();
-      if (!e.repeat) direct.click();
-      return;
-    }
-    if (selected < 0) return;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      select(Math.max(0, Math.min(box.children.length - 1, selected + (e.key === "ArrowDown" ? 1 : -1))));
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      if (e.ctrlKey) action("previewResult", String(selected)).catch(notify);
-      else box.children[selected].click();
-    }
-  };
-  if (previous) {
-    input.value = previous.term;
-    dialog.querySelector("[name=type]").value = previous.content ? "body" : "name";
-    render(previous, true);
-  } else if (resume) searchType.value = "body";
-  updateHint();
-  input.focus();
-}
+const { cancelActiveSearch, openResult, stepResult, rememberSearch, search } = searchCtrl;
 function updateGitBadge(x) {
   if (x !== w) return;
   const tab = $("tools").querySelector('[data-drag="git"]');
@@ -2877,7 +2312,7 @@ const gitPanel = createGitPanel({
     if (x !== w) return;
     if (repo && x.file?.gutter) syncSourceGutter(x, x.file, repo);
     updateGitBadge(x);
-    gitPopup?.updateHint?.();
+    gitPopups.getGitPopup()?.updateHint?.();
     const button = $("status").querySelector('[data-action="git"]');
     if (!button) return;
     lastFooterKey = "";
@@ -2886,288 +2321,51 @@ const gitPanel = createGitPanel({
     button.querySelector("span").textContent = status;
   },
 });
-function persist() {
-  put(
-    "tasks",
-    tasks.map(({ host, root, id, name, state, code, stopped, time, seen, spec, label, started, ended, outputs }) => ({
-      host,
-      root,
-      id,
-      name,
-      state,
-      code,
-      stopped,
-      time,
-      seen,
-      spec, label, started, ended, outputs,
-    })),
-  );
-}
-function projectTasks() {
-  return w ? tasks.filter(t => identity(t) === identity(w)) : [];
-}
-const starting = new Set();
-function buildBusy(x, spec) {
-  if (starting.has(JSON.stringify([x.host,spec.folder]))) return true;
-  return tasks.find(t =>
-    t.host === x.host && t.spec?.folder === spec.folder && !t.stored && !t.finished && !t.error && t.state !== "状态未知") || false;
-}
-async function startBuild(x, spec = null, command = "") {
-  if (x !== w) throw Error("工程已切换，请重新选择");
-  if (x.tabs.some(f => f.busy || f.dirty)) throw Error("请先保存当前工程的修改");
-  if (spec) {
-    for (const other of workspaces.values()) {
-      if (other.host === x.host && other.tabs.some(f => (f.busy || f.dirty) &&
-        (other.root + "/" + f.path).startsWith(spec.folder + "/")))
-        throw Error("请先保存 " + project(other) + " 中的修改");
-    }
-  }
-  const key = spec && JSON.stringify([x.host,spec.folder]);
-  if (spec && buildBusy(x,spec)) throw Error("该配置正在编译");
-  const origin = dialog.open ? dialog.querySelector("form") : null;
-  const previous = active;
-  const started = Date.now();
-  if (key) starting.add(key);
-  try {
-    buildPanel.update();
-    const id = await api(x, "start", "", spec ? {spec} : {command});
-    const t = {
-      host:x.host, root:x.root, name:x.name, id, spec, started,
-      label:spec ? taskLabel(spec) : "", time:new Date(started).toLocaleString(),
-      lines:[], decoder:new TextDecoder(), offset:0, carry:"", state:"启动中",
-    };
-    tasks.unshift(t);
-    persist();
-    if (w === x && active === previous && (!origin || (origin.isConnected && dialog.open))) {
-      active = t;
-      if (origin && !spec) tool("build");
-    }
-    if (dock.visible("build")) logs.build.bind(active, true, projectTasks());
-    updateTaskBadge();
-    poll(t);
-  } finally {
-    if (key) starting.delete(key);
-    buildPanel.update();
-  }
-}
-const buildHistoryKey = "buildCustomHistory.v1";
-function getBuildHistory(x) {
-  const all = read(buildHistoryKey, {});
-  const list = all[identity(x)];
-  return Array.isArray(list) ? list.filter((s) => typeof s === "string" && s.trim()) : [];
-}
-function recordBuildHistory(x, cmd) {
-  const clean = String(cmd || "").trim();
-  if (!clean) return;
-  const all = read(buildHistoryKey, {});
-  const k = identity(x);
-  const prev = Array.isArray(all[k]) ? all[k] : [];
-  all[k] = [clean, ...prev.filter((s) => s !== clean)].slice(0, 8);
-  put(buildHistoryKey, all);
-}
-function build() {
-  if (!w) return projects();
-  const x = w;
-  const hist = getBuildHistory(x);
-  form(
-    "启动编译",
-    "<p>" +
-      esc(address(x)) +
-      "<br>" +
-      (x.host ? "独立 bash -lc" : "本地 PowerShell") +
-      ' · 先保存改动。关闭输出不会终止任务。</p><textarea name=command rows=5 required placeholder="输入完整构建命令，包括所需的环境初始化"></textarea>' +
-      (hist.length
-        ? '<div class="buildHistory"><small class="dim">本工程近期自定义命令（点击填入）</small>' +
-          hist.map((c, i) => btn("pickBuildCmd", c, "History", "row", c, String(i))).join("") +
-          "</div>"
-        : ""),
-    "在 " + project(x) + " 运行",
-    async (d) => {
-      if (!d.command.trim()) return false;
-      recordBuildHistory(x, d.command);
-      return startBuild(x, null, d.command);
-    },
-  );
-  for (const el of dialog.querySelectorAll('[data-action="pickBuildCmd"]')) {
-    el.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const area = dialog.querySelector("textarea[name=command]");
-      if (area) {
-        area.value = hist[+el.dataset.value] || "";
-        area.focus();
-      }
-    };
-  }
-}
-function cleanProjectBuilds() {
-  if (!w) return;
-  const x = w;
-  const finished = projectTasks().filter((t) => (t.finished || (t.stored && t.code != null)) && !t.busy);
-  if (!finished.length) return notify("当前工程没有可清理的已结束构建日志");
-  form(
-    "清理已结束构建日志",
-    "<p>将删除本工程 " + finished.length + " 条已结束构建记录及其主机日志目录（运行中的任务不受影响）。</p>",
-    "清理 " + finished.length + " 条日志",
-    async () => {
-      let removed = 0, failed = 0;
-      for (const t of finished) {
-        if (t.busy || (!t.finished && !(t.stored && t.code != null))) continue;
-        clearTimeout(t.timer);
-        t.timer = 0;
-        try {
-          await api(t, "cleanBuild", "", { id: t.id });
-          const idx = tasks.indexOf(t);
-          if (idx >= 0) tasks.splice(idx, 1);
-          if (active === t) active = projectTasks()[0] || null;
-          removed++;
-        } catch {
-          failed++;
-        }
-      }
-      persist();
-      updateTaskBadge();
-      if (dock.visible("build")) logs.build.bind(active, true, projectTasks());
-      buildPanel.update();
-      dialog.close();
-      notify(
-        failed
-          ? "已清理 " + removed + " 条已结束构建日志，" + failed + " 条未能删除"
-          : "已清理 " + removed + " 条已结束构建日志",
-        failed > 0,
-      );
-    },
-  );
-}
 function append(t, text, flush = false) {
   const trimmed = t.trimmed;
   bufferLog(t, text, flush);
   logs[t.serial ? "serial" : "build"].append(t, !trimmed && t.trimmed);
 }
-function confirmStopBuild(t) {
-  if (!t || t.finished || t.stopping || t.stored || t.code != null) return;
-  const title = t.label || project(t);
-  form(
-    "停止编译任务",
-    "<p>将终止该构建及其子进程，已输出的日志会保留。</p><code class=buildPath>" +
-      esc(title) +
-      "<br>" +
-      esc(address(t)) +
-      "</code>",
-    "停止编译",
-    () => stopBuild(t),
-  );
-}
-async function stopBuild(t) {
-  if (!t || t.finished || t.stopping || t.code != null) return;
-  const prevState = t.state;
-  t.stopping = true;
-  t.state = "正在停止";
-  t.error = "";
-  clearTimeout(t.timer);
-  logs.build.status(t);
-  buildPanel.update();
-  updateTaskBadge();
-  try {
-    const res = await api(t, "stop", "", { id: t.id });
-    if (res?.stopped) t.stopped = true;
-    t.stopping = false;
-    if (t.busy) {
-      t.repoll = true;
-    } else if (!t.finished) {
-      poll(t);
-    }
-    logs.build.status(t);
-    buildPanel.update();
-    updateTaskBadge();
-  } catch (e) {
-    t.stopping = false;
-    if (!t.finished) {
-      t.state = prevState;
-      t.error = String(e);
-      if (!t.busy) t.timer = setTimeout(() => poll(t), 1500);
-    }
-    logs.build.status(t);
-    buildPanel.update();
-    updateTaskBadge();
-    throw e;
-  }
-}
-async function poll(t) {
-  if (t.busy || t.finished) return;
-  const restored = t.stored;
-  t.busy = true;
-  t.repoll = false;
-  t.stored = false;
-  logs.build.status(t);
-  clearTimeout(t.timer);
-  let delay = 2000;
-  try {
-    const d = await api(t, "poll", "", { id: t.id, offset: t.offset });
-    t.offset = d.offset;
-    t.finished = !d.more && d.code != null;
-    if (d.stopped) t.stopped = true;
-    append(
-      t,
-      t.decoder.decode(bytes(d.chunk), { stream: !t.finished }),
-      t.finished,
-    );
-    t.code = d.code;
-    if (t.finished) t.stopping = false;
-    t.state = d.more
-      ? "补读中"
-      : d.code == null
-        ? t.stopping
-          ? "正在停止"
-          : d.active
-            ? "运行中"
-            : "状态未知"
-        : t.stopped
-          ? "已停止"
-          : d.code === 0
-            ? "成功"
-            : "失败";
-    t.error = "";
-    if (t.finished && !t.ended && !restored) {
-      t.ended = Date.now();
-      if (!dialog.open && (t.spec || t.stopped))
-        notify((t.label || project(t)) + " · " + (t.stopped ? "编译已停止" : "编译" + t.state));
-    }
-    delay = d.more || t.repoll ? 50 : (d.active || t.stopping || Date.now() - t.started < 15000) ? 2000 : 0;
-  } catch (e) {
-    t.state = t.stopping ? "正在停止" : "状态未知";
-    t.error = String(e);
-    delay = t.repoll ? 50 : 0;
-  }
-  t.busy = false;
-  persist();
-  updateTaskBadge();
-  logs.build.status(t);
-  buildPanel.update();
-  if (!t.finished && delay) t.timer = setTimeout(() => poll(t), delay);
-}
-async function jump(line, t = active) {
-  let m = diag(line);
-  if (!m) return;
-  if (!t) return;
-  let path = m.path.replaceAll("\\", "/"),
-    root = t.root.replaceAll("\\", "/").replace(/\/$/, "");
-  if (path.startsWith(root + "/")) path = path.slice(root.length + 1);
-  if (t.spec) {
-    const seq = nextTabRequest();
-    path = await api(t, "buildSource", m.path, {spec:t.spec});
-    if (seq !== tabSeq) return;
-  }
-  let x = workspaces.get(identity(t));
-  if (!x || x !== w) {
-    if (x) switchTo(x);
-    else if (!(await enter(t))) return;
-  } else rememberFile();
-  if (!dock.visible("source")) dock.select("source");
-  if (!(await openFile(path, { line: m.line, column: m.column }))) return;
-  head();
-  notify("显示当前工作树 · " + path + " 第 " + m.line + " 行");
-}
+const buildCtrl = createBuildController({
+  dialog,
+  workspaces,
+  tasks,
+  getWorkspace: () => w,
+  getActive: () => active,
+  setActive: (t) => { active = t; },
+  getTabSeq: () => tabSeq,
+  nextTabRequest,
+  identity,
+  project,
+  address,
+  getDock: () => dock,
+  getBuildLog: () => logs.build,
+  getBuildPanel: () => buildPanel,
+  appendLog: append,
+  updateTaskBadge,
+  form,
+  notify,
+  projects,
+  tool,
+  switchTo,
+  enter,
+  rememberFile,
+  openFile,
+  head,
+});
+const {
+  persist,
+  projectTasks,
+  buildBusy,
+  startBuild,
+  build,
+  cleanProjectBuilds,
+  confirmStopBuild,
+  stopBuild,
+  poll,
+  jump,
+  stepBuildIssue,
+} = buildCtrl;
 function tool(next) {
   if (next) {
     dock.show(next, true);
@@ -3248,1168 +2446,90 @@ function displayTool(focusTerminal = false) {
     }
   }
 }
-// Keep a distinguishing parent when multiple shells share a directory name.
-function shellPath(path, peers, depth) {
-  const parts = path.split("/");
-  while (depth < parts.length) {
-    const suffix = parts.slice(-depth).join("/");
-    if (!peers.some(p => p !== path && (p === suffix || p.endsWith("/" + suffix)))) break;
-    depth++;
-  }
-  return depth >= parts.length ? path : (depth === 1 ? "" : "…/") + parts.slice(-depth).join("/");
-}
-const shellPrefix = s => s.no + (s.status ? " · " + s.status : "") + " · ";
-const shellTitle = s => "终端 " + shellPrefix(s) + s.desc;
-function shellLabel(s) {
-  const here = s.key === identity(w);
-  const peers = sessions.filter(t => t.key === s.key);
-  const dir = s.cwd && shellPath(s.cwd, peers.map(t => t.cwd), here ? 1 : 2);
-  const root = here ? s.name : "其他工程 · " + s.host + " " +
-    shellPath(s.root, sessions.filter(t => t.host === s.host).map(t => t.root), 2);
-  return shellPrefix(s) + root + (dir ? " · " + dir : "");
-}
-function shellStatus(s, status) {
-  s.status = status;
-  if (!dock.visible("shell") || s.removed) return;
-  // Keep the original button and its keyboard focus when a background session exits.
-  const tab = $("bar").querySelector('[data-action="session"][data-value="' + sessions.indexOf(s) + '"]');
-  if (!tab) return;
-  tab.title = shellTitle(s);
-  tab.setAttribute("aria-label", tab.title);
-  tab.querySelector("span").textContent = shellLabel(s);
-  revealSession();
-}
-function bar() {
-  html("bar", sessions.map((s,i) => {
-    const title = esc("关闭终端 " + s.no + " · " + s.desc + "（前台程序可能中断）");
-    return '<div class="sessionTab">' +
-      btn("session",shellLabel(s),"Terminal",s===shell?"on":"",shellTitle(s),i) +
-      '<button type="button" tabindex="-1" data-action="endShell" data-value="' + s.id +
-      '" title="' + title + '" aria-label="' + title + '">' + ICONS.X + '</button></div>';
-  }).join("") + btn("newShell",shell?"":"新建终端","Plus","","新终端") +
-    (shell ? fill + btn("clearShell", "", "Eraser", "", "清空当前终端显示") : ""));
-  revealSession();
-}
-async function endShell(s) {
-  if (!s || s.removed || s.closing) return;
-  // Invalidate pending input, including commands typed before registration.
-  s.inputEpoch++;
-  s.closing = io(s.id, "close");
-  try {
-    await s.closing;
-  } catch (error) {
-    notify("终端 " + s.no + " 关闭失败 · " + (error?.message || error), true);
-    return;
-  } finally {
-    s.closing = null;
-  }
-  const bar = $("bar");
-  const tab = bar.querySelector(rowSelector("endShell", s.id))?.closest(".sessionTab");
-  const focus = bar.ownerDocument.activeElement;
-  const refocus = !dialog.open && (tab?.contains(focus) || s.el.contains(focus));
-  const index = disposeShell(s);
-  if (index < 0) return;
-  if (shell !== s) {
-    // Preserve the other buttons and their focus even if their indices change.
-    if (dock.visible("shell")) {
-      tab?.remove();
-      bar.querySelectorAll('[data-action="session"]').forEach((button, i) => {
-        button.dataset.value = String(i);
-        button.querySelector("span").textContent = shellLabel(sessions[i]);
-      });
-      revealSession();
-      if (refocus) shell?.term.focus();
-    }
-    return;
-  }
-  tab?.remove();
-  shell = null;
-  if (!dock.visible("shell")) return;
-  if (w && s.key === identity(w)) shell = projectShell();
-  if (shell) displayTool(refocus);
-  else tool("");
-}
-function projectShell() {
-  if (!w) return null;
-  const key = identity(w);
-  const usable = (s) => s.key === key && !s.closed && !s.closing;
-  return sessions.find((s) => s.id === w.lastShellId && usable(s)) ?? sessions.findLast(usable);
-}
-function disposeShell(s) {
-  const index = sessions.indexOf(s);
-  if (index < 0) return -1;
-  s.removed = true;
-  s.closed = true;
-  sessions.splice(index, 1);
-  // xterm 5.5 does not register its screen DPR monitor for disposal.
-  // Recheck this private compatibility hook when upgrading xterm.
-  s.term._core?._coreBrowserService?._screenDprMonitor?.dispose?.();
-  s.ch.onmessage = () => {};
-  s.term.dispose();
-  s.el.remove();
-  return index;
-}
-async function newShell(cwd = "") {
-  if (!w) return projects();
-  const fonts = $("terms").ownerDocument.fonts;
-  const termSize = Math.max(11, editorFontSize - 1);
-  const readyFont = fonts.check(termSize + "px " + terminalFont);
-  const x = w,
-    term = new Terminal({
-      fontSize: termSize,
-      fontFamily: readyFont ? terminalFont : monoFont,
-      scrollback: 10000,
-      minimumContrastRatio: 4.5,
-      theme: ioTheme(),
-    }),
-    fit = new FitAddon(),
-    el = document.createElement("div"),
-    id = uid(),
-    ch = new Channel();
-  const s = {
-    id,
-    term,
-    el,
-    fit,
-    ch,
-    name: project(x),
-    cwd,
-    host: x.host || "本机",
-    root: x.host ? x.root : x.root.replaceAll("\\", "/"),
-    key: identity(x),
-    desc: cwd ? address(x) + " · 启动目录 " + cwd : address(x),
-    no: ++shellCount,
-    status: "连接中",
-    inputEpoch: 0,
-  };
-  // Retry only empty startup failures. Preserve any actual terminal output.
-  for (const previous of sessions.filter(t =>
-    t.retryable && !t.closing && t.key === s.key && t.cwd === cwd
-  )) disposeShell(previous);
-  sessions.push(s);
-  shell = s;
-  $("terms").append(el);
-  term.loadAddon(fit);
-  term.open(el);
-  tool("shell");
-  // Updating fontFamily after decoding makes xterm measure the real cell width.
-  if (!readyFont) fonts.load("15px " + terminalFont).then(() => {
-    if (s.removed) return;
-    term.options.fontFamily = terminalFont;
-    if (dock.visible("shell") && shell === s) fit.fit();
-  }).catch(console.warn);
-  const live = () => !s.closed && !s.closing && !s.removed;
-  const report = (e) => { if (live()) notify(e, true); };
-  let ready;
-  let writes = new Promise((resolve) => { ready = resolve; });
-  const sendShellText = (text) => {
-    if (!live() || !text) return;
-    const epoch = s.inputEpoch;
-    writes = writes.then(() => {
-      if (live() && epoch === s.inputEpoch) return io(id, "write", { text });
-    }).catch(e => {
-      // A missing prefix can change a command. Discard its queued tail, including Enter.
-      if (!live() || epoch !== s.inputEpoch) return;
-      s.inputEpoch++;
-      notify("终端 " + s.no + " 输入失败，已取消待发输入，请核对命令行。" + (e?.message || e), true);
-    });
-  };
-  const pasteToShell = async () => {
-    if (!live()) return;
-    try {
-      const text = await navigator.clipboard?.readText?.();
-      if (!text || !live()) return;
-      const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").filter((l) => l.length > 0);
-      if (lines.length > 1 && !dialog.open) {
-        const preview = lines.slice(0, 4).join("\n") + (lines.length > 4 ? "\n…" : "");
-        return form(
-          "粘贴多行文本到终端？",
-          "<p>即将向终端 " + s.no + "（" + esc(s.host) + "）连续发送 " + lines.length + " 行内容：</p><pre>" +
-            esc(preview) + "</pre>",
-          "确认发送",
-          () => {
-            sendShellText(text);
-            dialog.addEventListener("close", () => queueMicrotask(() => term.focus()), { once: true });
-          },
-        );
-      }
-      sendShellText(text);
-    } catch {
-      notify("无法读取剪贴板，请使用快捷键粘贴");
-    }
-  };
-  term.attachCustomKeyEventHandler((e) => {
-    if (e.type !== "keydown") return true;
-    if (e.ctrlKey && !e.altKey && e.key === "Tab" && w?.tabs?.length > 1 &&
-        !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
-      e.preventDefault();
-      e.stopPropagation();
-      const idx = w.tabs.indexOf(w.file);
-      const next = (idx + (e.shiftKey ? -1 : 1) + w.tabs.length) % w.tabs.length;
-      showFile(w.tabs[next]);
-      return;
-    }
-    const key = e.key.toLowerCase();
-    if (((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) && term.hasSelection()) {
-      navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
-      return false;
-    }
-    if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && e.key === "Insert")) {
-      pasteToShell();
-      return false;
-    }
-    return true;
-  });
-  el.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    if (term.hasSelection()) {
-      navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
-      term.clearSelection();
-      notify("已复制选中文本");
-    } else {
-      pasteToShell();
-    }
-  });
-  term.onData(sendShellText);
-  let emptyStartup = true;
-  ch.onmessage = (data) => {
-    if (s.removed || s.closed) return;
-    if (!data) {
-      s.closed = true;
-      shellStatus(s, "已结束");
-      term.writeln("\r\n[会话已结束]");
-      return;
-    }
-    emptyStartup = false;
-    term.write(bytes(data));
-  };
-  try {
-    const { cols, rows } = term;
-    await invoke("connect", {
-      q: { id, host: x.host, root: x.root, cwd, cols, rows },
-      ch,
-    });
-    // A close sent before registration can miss the session. Wait for its
-    // outcome before cleaning up a late registration or resuming a failed close.
-    if (s.closing) await s.closing.catch(() => {});
-    if (s.removed) return io(id, "close").catch(e => notify(e, true));
-    if (s.closed) return;
-    emptyStartup = false;
-    shellStatus(s, "");
-    if (dock.visible("shell") && shell === s) fit.fit();
-    // The visible terminal can resize while the host is still registering it.
-    const resize = ({ cols, rows }) => {
-      if (live()) return io(id, "resize", { cols, rows }).catch(report);
-    };
-    term.onResize(resize);
-    if (cols !== term.cols || rows !== term.rows) await resize(term);
-  } catch (e) {
-    if (s.closed) return;
-    s.retryable = emptyStartup;
-    s.closed = true;
-    shellStatus(s, "连接失败");
-    if (!s.removed) term.writeln(String(e));
-  } finally {
-    ready();
-  }
-}
-let shellCount = 0, portRequest = 0;
-const pendingSerial = new Map();
-const defaultSerialCommands = [
-  "dmesg | grep -i camera",
-  "ls /dev/video*",
-  "uname -a",
-  "getprop ro.product.board",
-];
-let serialPortsBusy = false;
-let serialConnecting = false;
-async function refreshSerialPorts({ quiet = true } = {}) {
-  if (serialPortsBusy || serial) return;
-  serialPortsBusy = true;
-  try {
-    const [list, labels] = await Promise.all([
-      io("", "ports"),
-      io("", "portLabels").catch(() => ({})),
-    ]);
-    if (!serial) logs.serial.setPorts(list, read("serialPort", ""), read("serialBaud", "115200"), labels || {});
-  } catch (e) {
-    if (!quiet) notify(e, true);
-  } finally {
-    serialPortsBusy = false;
-  }
-}
-let serialEchoOn = read("serialEcho", false) === true;
-function renderSerialSendBar(s) {
-  html(
-    "send",
-    "<small>" +
-      esc(s.port) +
-      " · " +
-      esc(s.name) +
-      '</small><input class=grow id=line placeholder="输入整行串口文本"><select id=eol style="width:90px"><option>CRLF</option><option>LF</option><option>CR</option><option>无</option></select>' +
-      '<label class="serialEcho" title="本地回显已发送指令（适合 U-Boot 或无远程回显的原始串口）"><input type="checkbox" id="serialEcho"' +
-      (serialEchoOn ? " checked" : "") +
-      ">回显</label>" +
-      btn("send", "发送", "Send"),
-  );
-}
-function echoSerialTx(s, text) {
-  if (!serialEchoOn || !s || !text) return;
-  const clean = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
-  if (!clean) return;
-  s.term?.writeln("\r\n\x1b[36m[TX] " + clean.replace(/\n/g, "\r\n[TX] ") + "\x1b[0m");
-  append(s, "[TX] " + clean + "\n");
-}
-async function connectSerialInline() {
-  if (serial || serialConnecting) return;
-  const { port, baud } = logs.serial.quickSelection();
-  if (!port) {
-    await refreshSerialPorts({ quiet: false });
-    return notify("未发现可用串口，请插入设备后刷新", true);
-  }
-  if (!Number.isFinite(baud) || baud <= 0) return notify("请输入有效的波特率", true);
-  serialConnecting = true;
-  const ch = new Channel(),
-    id = uid();
-  const s = {
-    id,
-    ch,
-    lines: [],
-    carry: "",
-    earlyBytes: [],
-    serial: true,
-    port,
-    baud,
-    key: w ? identity(w) : "",
-    name: w ? project(w) : "本机",
-    inputEpoch: 0,
-    writes: Promise.resolve(),
-    locked: false,
-    confirmedKey: "",
-  };
-  attachSerialChannel(s, ch);
-  const previous = pendingSerial.get(s.port);
-  logs.serial.setConnecting(true);
-  const connecting = (async () => {
-    if (previous) await previous.catch(() => {});
-    if (serial) return false;
-    await invoke("connect", { q: { id, port: s.port, baud: s.baud }, ch });
-    if (!serial) return true;
-    await io(id, "close").catch((e) => notify(e, true));
-    return false;
-  })();
-  pendingSerial.set(s.port, connecting);
-  try {
-    if (!(await connecting)) return;
-  } catch (e) {
-    notify("串口连接失败 · " + (e?.message || e), true);
-    return;
-  } finally {
-    if (pendingSerial.get(s.port) === connecting) pendingSerial.delete(s.port);
-    serialConnecting = false;
-    logs.serial.setConnecting(false);
-  }
-  put("serialPort", s.port);
-  put("serialBaud", String(s.baud));
-  serial = s;
-  logs.serial.resetConnection();
-  mountSerialTerm(s);
-  renderSerialSendBar(s);
-  tool("serial");
-  head();
-}
-function getSerialCommands() {
-  const saved = read("serialCommands", null);
-  return Array.isArray(saved) ? saved.filter((s) => typeof s === "string" && s.trim()) : defaultSerialCommands;
-}
-function saveSerialCommands(list) {
-  put("serialCommands", list);
-  logs.serial.renderCommands();
-}
-function focusSerialSoon(s) {
-  const focus = () => {
-    if (serial === s && !dialog.open && dock.visible("serial") && !logs.serial.isFiltering())
-      s.term?.focus();
-  };
-  if (dialog.open) dialog.addEventListener("close", () => queueMicrotask(focus), { once: true });
-  else focus();
-}
-function disposeSerialTerm(s) {
-  if (!s) return;
-  if (s.ch) s.ch.onmessage = () => {};
-  if (!s.term) return;
-  // xterm 5.5 does not register its screen DPR monitor for disposal.
-  s.term._core?._coreBrowserService?._screenDprMonitor?.dispose?.();
-  s.term.dispose();
-  s.el?.remove();
-  s.term = null;
-  s.fit = null;
-  s.el = null;
-}
-let serialTimestampOn = read("serialTimestamp", false) === true;
-let serialAutoReconnectOn = read("serialAutoReconnect", false) === true;
-let serialHighlightRules = normalizeRules(read("serialHighlights", []));
-let serialHighlightMatcher = buildMatcher(serialHighlightRules);
-function cancelSerialReconnect(s) {
-  if (!s) return;
-  if (s.reconnectTimer) {
-    clearTimeout(s.reconnectTimer);
-    s.reconnectTimer = 0;
-  }
-  s.autoWaiting = false;
-}
-function scheduleSerialReconnect(s, delay = 1500) {
-  if (!s || serial !== s || !s.closed || s.closing || s.closeFailed || s.reconnecting || !serialAutoReconnectOn) return;
-  cancelSerialReconnect(s);
-  s.autoWaiting = true;
-  logs.serial.status(s);
-  s.reconnectTimer = setTimeout(async () => {
-    s.reconnectTimer = 0;
-    if (serial !== s || !s.closed || s.closing || s.closeFailed || s.reconnecting || !serialAutoReconnectOn) {
-      s.autoWaiting = false;
-      if (serial === s) logs.serial.status(s);
-      return;
-    }
-    try {
-      const list = await io("", "ports").catch(() => []);
-      if (serial !== s || !s.closed || s.closing || s.reconnecting || !serialAutoReconnectOn) return;
-      if (Array.isArray(list) && list.includes(s.port)) {
-        const ok = await reconnectSerial({ silent: true });
-        if (ok) return;
-      }
-    } catch {}
-    if (serial === s && s.closed && !s.closing && !s.closeFailed && !s.reconnecting && serialAutoReconnectOn) {
-      scheduleSerialReconnect(s, Math.min(4000, Math.round(delay * 1.4)));
-    } else {
-      s.autoWaiting = false;
-      if (serial === s) logs.serial.status(s);
-    }
-  }, delay);
-}
-async function toggleSerialRecord() {
-  const s = serial;
-  if (!s || s.closing || s.closeFailed || s.pickingRecord) return;
-  if (s.recordPath) {
-    const prev = s.recordPath;
-    s.recordPath = "";
-    try {
-      if (!s.closed) await io(s.id, "recordStop");
-    } catch (e) {
-      notify("停止录制失败 · " + (e?.message || e), true);
-    }
-    logs.serial.status(s);
-    notify("已停止录制：" + prev);
-    return;
-  }
-  if (s.closed) return notify("串口已断开，重连后可开始录制", true);
-  const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
-  const defaultName = "serial-" + s.port.replace(/[^\w.-]+/g, "_") + "-" + stamp + ".log";
-  s.pickingRecord = true;
-  let picked = "";
-  try {
-    picked = await invoke("api", { q: { op: "pickSaveLog", name: defaultName } });
-  } finally {
-    s.pickingRecord = false;
-  }
-  if (!picked || serial !== s || s.closed || s.closing) return;
-  await io(s.id, "recordStart", { path: picked, append: false });
-  if (serial !== s || s.closed || s.closing) {
-    io(s.id, "recordStop").catch(() => {});
-    return;
-  }
-  s.recordPath = picked;
-  logs.serial.status(s);
-  notify("已开始实时落盘录制：" + picked);
-}
-function setSerialHighlights(rules) {
-  serialHighlightRules = normalizeRules(rules);
-  serialHighlightMatcher = buildMatcher(serialHighlightRules);
-  put("serialHighlights", serialHighlightRules);
-  serial?.formatter?.setRules(serialHighlightRules);
-  logs.serial.redraw();
-}
-function attachSerialChannel(s, ch) {
-  s.ch = ch;
-  s.dec = new TextDecoder();
-  s.formatter = createSerialFormatter({ timestamps: serialTimestampOn, rules: serialHighlightRules });
-  ch.onmessage = (data) => {
-    if (s.ch !== ch) return;
-    if (!data) {
-      append(s, s.dec.decode(), true);
-      s.closed = true;
-      s.inputEpoch++;
-      s.term?.writeln(
-        serialAutoReconnectOn
-          ? "\r\n\x1b[33m[串口已断开 · 正在等待端口恢复自动重连…]\x1b[0m"
-          : "\r\n\x1b[33m[串口已断开 · 可点顶部「重连」恢复连接]\x1b[0m",
-      );
-      if (serial === s) {
-        notify(
-          serialAutoReconnectOn ? "串口已断开，正在等待端口恢复自动重连" : "串口已断开，历史数据仍可导出",
-          true,
-        );
-        logs.serial.status(s);
-        sceneBadge("serial", "!", true);
-        if (serialAutoReconnectOn) scheduleSerialReconnect(s, 1200);
-      }
-      return;
-    }
-    const raw = bytes(data);
-    s.rxBytes = (s.rxBytes || 0) + raw.byteLength;
-    const now = Date.now();
-    if (serial === s && now - (s.rxStamp || 0) >= 500) {
-      s.rxStamp = now;
-      logs.serial.status(s);
-    }
-    const decoded = s.dec.decode(raw, { stream: true });
-    if (s.formatter.timestamps || s.formatter.matcher) {
-      const formatted = s.formatter.transform(decoded);
-      if (s.term) s.term.write(formatted.term);
-      else s.earlyBytes.push(new TextEncoder().encode(formatted.term));
-    } else {
-      if (s.term) s.term.write(raw);
-      else s.earlyBytes.push(raw);
-    }
-    append(s, decoded);
-  };
-}
-function enqueueSerial(s, text) {
-  const live = () => serial === s && !s.closed && !s.closing && !s.closeFailed && !s.reconnecting;
-  if (!live()) return;
-  const epoch = s.inputEpoch;
-  s.writes = s.writes
-    .then(() => {
-      if (live() && epoch === s.inputEpoch) return io(s.id, "write", { text });
-    })
-    .catch((e) => {
-      if (!live() || epoch !== s.inputEpoch) return;
-      s.inputEpoch++;
-      notify("串口发送失败，已取消待发输入。" + (e?.message || e), true);
-    });
-}
-function writeSerialRaw(s, text, { confirmMultiline = false } = {}) {
-  if (!s || !text) return;
-  if (s.closeFailed) return notify("串口状态未确认，请重试断开", true);
-  if (s.closed || s.closing || s.reconnecting) return notify("串口未连接", true);
-  if (s.locked) return notify("串口已锁定为只读，点击顶部锁图标解锁");
-  const currentKey = w ? identity(w) : "";
-  const proceed = () => {
-    if (serial !== s || s.closed || s.closing || s.closeFailed || s.locked) return;
-    const normalized = confirmMultiline ? text.replace(/\r\n/g, "\r").replace(/\n/g, "\r") : text;
-    const nonEmptyLines = confirmMultiline
-      ? normalized.split("\r").filter((line) => line.length > 0)
-      : [];
-    if (confirmMultiline && nonEmptyLines.length > 1) {
-      if (dialog.open) return;
-      const preview = nonEmptyLines.slice(0, 4).join("\n") + (nonEmptyLines.length > 4 ? "\n…" : "");
-      return form(
-        "粘贴多行文本到串口？",
-        "<p>即将向 " +
-          esc(s.port + " · " + s.name) +
-          " 连续发送 " +
-          nonEmptyLines.length +
-          " 行内容：</p><pre>" +
-          esc(preview) +
-          "</pre>",
-        "确认发送",
-        () => {
-          enqueueSerial(s, normalized);
-          focusSerialSoon(s);
-        },
-      );
-    }
-    enqueueSerial(s, normalized);
-  };
-  if (w && s.key !== currentKey && s.confirmedKey !== currentKey) {
-    if (dialog.open) return;
-    return form(
-      "跨工程串口输入",
-      "<p>当前串口关联 " + esc(s.name + " · " + s.port) + "，确认在当前工程向该设备输入？</p>",
-      "允许输入",
-      () => {
-        s.confirmedKey = currentKey;
-        proceed();
-        focusSerialSoon(s);
-      },
-    );
-  }
-  proceed();
-}
-async function pasteSerial(s) {
-  if (!s || s.closed || s.closing || s.closeFailed) return;
-  if (s.locked) return notify("串口已锁定为只读，点击顶部锁图标解锁");
-  try {
-    const text = await navigator.clipboard?.readText?.();
-    if (text) writeSerialRaw(s, text, { confirmMultiline: true });
-  } catch {
-    notify("无法读取剪贴板，请使用快捷键粘贴");
-  }
-}
-function mountSerialTerm(s) {
-  const host = logs.serial.termHost;
-  const fonts = host.ownerDocument.fonts;
-  const termSize = Math.max(11, editorFontSize - 1);
-  const readyFont = fonts.check(termSize + "px " + terminalFont);
-  const term = new Terminal({
-    fontSize: termSize,
-    fontFamily: readyFont ? terminalFont : monoFont,
-    scrollback: 10000,
-    minimumContrastRatio: 4.5,
-    convertEol: true,
-    cursorBlink: true,
-    theme: ioTheme(),
-  });
-  const fit = new FitAddon();
-  const el = document.createElement("div");
-  const bottomBtn = document.createElement("button");
-  bottomBtn.type = "button";
-  bottomBtn.className = "serialBottomBtn";
-  bottomBtn.textContent = "↓ 回到底部";
-  bottomBtn.hidden = true;
-  bottomBtn.onclick = () => {
-    term.scrollToBottom();
-    bottomBtn.hidden = true;
-    term.focus();
-  };
-  s.term = term;
-  s.fit = fit;
-  s.el = el;
-  host.replaceChildren(el, bottomBtn);
-  term.loadAddon(fit);
-  term.open(el);
-  const syncBottomBtn = () => {
-    const buf = term.buffer?.active;
-    if (!buf) return;
-    const away = buf.baseY - buf.viewportY > 2;
-    if (bottomBtn.hidden === away) bottomBtn.hidden = !away;
-  };
-  term.onScroll(syncBottomBtn);
-  term.onRender(syncBottomBtn);
-  if (!readyFont)
-    fonts
-      .load("15px " + terminalFont)
-      .then(() => {
-        if (serial !== s || !s.term) return;
-        term.options.fontFamily = terminalFont;
-        logs.serial.fit();
-      })
-      .catch(console.warn);
-  term.attachCustomKeyEventHandler((e) => {
-    if (e.type !== "keydown") return true;
-    if (e.ctrlKey && !e.altKey && e.key === "Tab" && w?.tabs?.length > 1 &&
-        !inputTarget.closest("input, select, textarea:not(.inputarea)")) {
-      e.preventDefault();
-      e.stopPropagation();
-      const idx = w.tabs.indexOf(w.file);
-      const next = (idx + (e.shiftKey ? -1 : 1) + w.tabs.length) % w.tabs.length;
-      showFile(w.tabs[next]);
-      return;
-    }
-    const key = e.key.toLowerCase();
-    if (((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) && term.hasSelection()) {
-      navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
-      return false;
-    }
-    if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && e.key === "Insert")) {
-      pasteSerial(s);
-      return false;
-    }
-    return true;
-  });
-  el.addEventListener("mousedown", (e) => {
-    // Allow dragging an existing selection (e.g. double-clicked word or triple-clicked line)
-    // straight into the bottom-right scratchpad notepad.
-    if (e.button !== 0 || e.detail !== 1 || !term.hasSelection()) return;
-    const screen = el.querySelector(".xterm-screen");
-    const pos = term.getSelectionPosition();
-    if (!screen || !pos) return;
-    const rect = screen.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const col = Math.max(0, Math.min(term.cols - 1, Math.floor(((e.clientX - rect.left) / rect.width) * term.cols)));
-    const row = Math.max(0, Math.min(term.rows - 1, Math.floor(((e.clientY - rect.top) / rect.height) * term.rows)));
-    const bufRow = term.buffer.active.viewportY + row;
-    const afterStart = bufRow > pos.start.y || (bufRow === pos.start.y && col >= pos.start.x);
-    const beforeEnd = bufRow < pos.end.y || (bufRow === pos.end.y && col <= pos.end.x);
-    if (!afterStart || !beforeEnd) return;
-    const selected = term.getSelection();
-    if (!selected) return;
-    e.stopImmediatePropagation();
-    e.preventDefault();
-    const doc = el.ownerDocument,
-      win = doc.defaultView;
-    const startX = e.clientX,
-      startY = e.clientY;
-    let dragging = false,
-      ghost = null;
-    const finish = (dropEvent, cancelled = false) => {
-      win.removeEventListener("mousemove", move, true);
-      win.removeEventListener("mouseup", up, true);
-      win.removeEventListener("keydown", key, true);
-      win.removeEventListener("blur", cancel, true);
-      ghost?.remove();
-      ghost = null;
-      logs.serial.scratch?.classList.remove("dropActive");
-      if (dragging && !cancelled && dropEvent) {
-        const hit = doc.elementFromPoint(dropEvent.clientX, dropEvent.clientY);
-        if (hit?.closest("#serialPane .serialNoteSection, #serialScratch")) {
-          logs.serial.appendScratch(selected);
-        }
-      } else if (!dragging && !cancelled) {
-        term.clearSelection();
-        term.focus();
-      }
-    };
-    const cancel = () => finish(null, true);
-    const move = (ev) => {
-      if (!(ev.buttons & 1)) return finish(ev, !dragging);
-      if (!dragging && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
-      if (!dragging) {
-        dragging = true;
-        ghost = doc.createElement("div");
-        ghost.className = "serialDragGhost";
-        const preview = selected.replace(/\s+/g, " ").trim();
-        ghost.textContent = preview.length > 48 ? preview.slice(0, 48) + "…" : preview;
-        doc.body.append(ghost);
-      }
-      ghost.style.left = ev.clientX + 12 + "px";
-      ghost.style.top = ev.clientY + 12 + "px";
-      const hit = doc.elementFromPoint(ev.clientX, ev.clientY);
-      logs.serial.scratch?.classList.toggle("dropActive", !!hit?.closest("#serialPane .serialNoteSection, #serialScratch"));
-    };
-    const up = (ev) => finish(ev, false);
-    const key = (ev) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        finish(null, true);
-      }
-    };
-    win.addEventListener("mousemove", move, true);
-    win.addEventListener("mouseup", up, true);
-    win.addEventListener("keydown", key, true);
-    win.addEventListener("blur", cancel, true);
-  }, true);
-  el.addEventListener("mouseup", () => {
-    if (term.hasSelection()) navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
-  });
-  el.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    if (term.hasSelection()) {
-      navigator.clipboard?.writeText?.(term.getSelection()).catch(() => {});
-      term.clearSelection();
-      notify("已复制选中文本");
-    } else {
-      pasteSerial(s);
-    }
-  });
-  term.onData((data) => {
-    const multiline = data.length > 1 && /[\r\n]/.test(data.slice(0, -1));
-    writeSerialRaw(s, data, { confirmMultiline: multiline });
-  });
-  for (const chunk of s.earlyBytes) term.write(chunk);
-  s.earlyBytes = [];
-}
-async function reconnectSerial({ silent = false } = {}) {
-  const s = serial;
-  if (!s || !s.closed || s.closing || s.closeFailed || s.reconnecting) return false;
-  cancelSerialReconnect(s);
-  const previous = pendingSerial.get(s.port);
-  s.reconnecting = true;
-  logs.serial.status(s);
-  const id = uid();
-  const ch = new Channel();
-  const earlyMessages = [];
-  ch.onmessage = (data) => earlyMessages.push(data);
-  const task = (async () => {
-    if (previous) await previous.catch(() => {});
-    if (serial !== s || s.closing) return false;
-    await invoke("connect", { q: { id, port: s.port, baud: s.baud }, ch });
-    if (serial === s && !s.closing) return true;
-    await io(id, "close").catch((e) => notify(e, true));
-    return false;
-  })();
-  pendingSerial.set(s.port, task);
-  try {
-    if (!(await task)) return false;
-    s.id = id;
-    s.closed = false;
-    s.autoWaiting = false;
-    s.inputEpoch++;
-    s.writes = Promise.resolve();
-    attachSerialChannel(s, ch);
-    s.term?.writeln("\r\n\x1b[32m[已重新连接 " + s.port + " · " + s.baud + "]\x1b[0m");
-    sceneBadge("serial", "●", false);
-    for (const msg of earlyMessages) ch.onmessage(msg);
-    if (s.recordPath && !s.closed && !s.closing) {
-      await io(s.id, "recordStart", { path: s.recordPath, append: true }).catch((e) => {
-        s.recordPath = "";
-        notify("重连后恢复录制失败 · " + (e?.message || e), true);
-      });
-    }
-    if (!s.closed && dock.visible("serial") && !logs.serial.isFiltering()) s.term?.focus();
-    return !s.closed;
-  } catch (e) {
-    if (!silent) notify("串口重连失败 · " + (e?.message || e), true);
-    return false;
-  } finally {
-    if (pendingSerial.get(s.port) === task) pendingSerial.delete(s.port);
-    s.reconnecting = false;
-    if (serial === s) logs.serial.status(s);
-  }
-}
-async function ports() {
-  const token = ++portRequest, tab = tabSeq, origin = dialog.querySelector("form");
-  const current = () => token === portRequest && tab === tabSeq && !serial &&
-    !dialog.open && origin === dialog.querySelector("form");
-  let list;
-  try {
-    list = await io("", "ports");
-  } catch (e) {
-    if (current()) throw e;
-    return;
-  }
-  if (!current()) return;
-  form(
-    "连接本机串口",
-    "<p>8N1 · UTF-8　手动关联 " +
-      esc(w ? project(w) : "本机") +
-      "</p><label>端口<select name=port required>" +
-      list.map((p) => "<option>" + esc(p) + "</option>").join("") +
-      "</select></label>" +
-      (!list.length
-        ? "<small>未发现可用端口，请插入设备后重新打开。</small>"
-        : "") +
-      field("baud", "波特率", "", "115200"),
-    "连接",
-    async (d) => {
-      const ch = new Channel(),
-        id = uid();
-      const s = {
-        id,
-        ch,
-        lines: [],
-        carry: "",
-        earlyBytes: [],
-        serial: true,
-        port: d.port,
-        baud: Number(d.baud),
-        key: w ? identity(w) : "",
-        name: w ? project(w) : "本机",
-        inputEpoch: 0,
-        writes: Promise.resolve(),
-        locked: false,
-        confirmedKey: "",
-      };
-      attachSerialChannel(s, ch);
-      const origin = dialog.querySelector("form");
-      // A dismissed connection may still own this port. Wait only for this
-      // port and skip any intervening forms that have since been dismissed.
-      const current = () => origin.isConnected && dialog.open && !serial;
-      const previous = pendingSerial.get(s.port);
-      const connecting = (async () => {
-        if (previous) {
-          notify("正在等待上一次连接释放串口…");
-          await previous.catch(() => {});
-          if (!current()) return false;
-          $("message").textContent = "";
-        }
-        await invoke("connect", { q: { id, port: s.port, baud: s.baud }, ch });
-        if (current()) return true;
-        await io(id, "close").catch((e) => notify(e, true));
-        return false;
-      })();
-      pendingSerial.set(s.port, connecting);
-      try {
-        if (!(await connecting)) return false;
-      } finally {
-        if (pendingSerial.get(s.port) === connecting) pendingSerial.delete(s.port);
-      }
-      put("serialPort", s.port);
-      put("serialBaud", String(s.baud));
-      serial = s;
-      logs.serial.resetConnection();
-      mountSerialTerm(s);
-      // Keep the draft, selection and line ending for this connection only.
-      renderSerialSendBar(s);
-      tool("serial");
-      head();
-    },
-  );
-}
-let serialDraft = 0;
-$("send").addEventListener("keydown", e => {
-  if (e.key === "Enter" && e.repeat && e.target.closest('[data-action="send"]'))
-    e.preventDefault();
+const terminalMgr = createTerminalManager({
+  dialog,
+  sessions,
+  getShell: () => shell,
+  setShell: (s) => { shell = s; },
+  getWorkspace: () => w,
+  getDock: () => dock,
+  getEditorFontSize: () => editorFontSize,
+  monoFont,
+  terminalFont,
+  ioTheme: () => ioTheme(),
+  identity,
+  project,
+  address,
+  form,
+  notify,
+  projects,
+  tool,
+  displayTool,
+  showFile,
 });
-$("send").addEventListener("input", (event) => {
-  if (event.target.id === "line") serialDraft++;
+const {
+  shellLabel,
+  shellStatus,
+  bar,
+  endShell,
+  projectShell,
+  disposeShell,
+  newShell,
+  revealSession,
+} = terminalMgr;
+
+const serialMgr = createSerialManager({
+  dialog,
+  getSerial: () => serial,
+  setSerial: (s) => { serial = s; },
+  getWorkspace: () => w,
+  getDock: () => dock,
+  getSerialLog: () => logs.serial,
+  getTabSeq: () => tabSeq,
+  getEditorFontSize: () => editorFontSize,
+  monoFont,
+  terminalFont,
+  ioTheme: () => ioTheme(),
+  identity,
+  project,
+  appendLog: append,
+  sceneBadge,
+  form,
+  notify,
+  tool,
+  head,
+  showFile,
 });
-$("send").addEventListener("change", (event) => {
-  if (event.target.id === "serialEcho") {
-    serialEchoOn = !!event.target.checked;
-    put("serialEcho", serialEchoOn);
-  }
-});
-async function send() {
-  if (serial?.closeFailed) throw Error("串口状态未确认，请重试断开");
-  if (!serial || serial.closed || serial.closing) throw Error("串口未连接");
-  if (serial.locked) throw Error("串口已锁定为只读，请先解锁");
-  // Do not create a second confirmation holding a copy of an in-flight draft.
-  if (serial.sending) throw Error("上一条仍在发送，请稍后重试");
-  const s = serial,
-    input = $("line"),
-    draft = serialDraft,
-    value = input.value,
-    data =
-      value +
-      { CRLF: "\r\n", LF: "\n", CR: "\r", 无: "" }[$("eol").value];
-  const act = async () => {
-    if (serial !== s || s.closed || s.closing || s.closeFailed) throw Error("串口未连接");
-    if (s.locked) throw Error("串口已锁定为只读，请先解锁");
-    if (s.sending) throw Error("上一条仍在发送，请稍后重试");
-    s.sending = true;
-    try {
-      await io(s.id, "write", { text: data });
-      echoSerialTx(s, value);
-      if (serial === s && draft === serialDraft && input.value === value) input.value = "";
-    } finally {
-      s.sending = false;
-    }
-  };
-  if (w && s.key !== identity(w))
-    return form(
-      "跨工程发送",
-      "<p>发送到 " + esc(s.name + " · " + s.port) + "，确认目标设备正确？</p>",
-      "确认发送",
-      act,
-    );
-  await act().catch(e => notify(e, true));
-}
-function revealSession() {
-  const bar = $("bar");
-  const target = bar.contains(bar.ownerDocument.activeElement) ? bar.ownerDocument.activeElement : bar.querySelector('[data-action="session"].on');
-  target?.scrollIntoView({ block: "nearest", inline: "nearest" });
-}
+const {
+  pendingSerial,
+  refreshSerialPorts,
+  renderSerialSendBar,
+  echoSerialTx,
+  connectSerialInline,
+  getSerialCommands,
+  saveSerialCommands,
+  focusSerialSoon,
+  disposeSerialTerm,
+  cancelSerialReconnect,
+  scheduleSerialReconnect,
+  toggleSerialRecord,
+  setSerialHighlights,
+  attachSerialChannel,
+  enqueueSerial,
+  writeSerialRaw,
+  pasteSerial,
+  mountSerialTerm,
+  reconnectSerial,
+  ports,
+  send,
+} = serialMgr;
+
 new ResizeObserver(() => {
   if (dock?.visible("shell") && shell) {
     shell.fit.fit();
     revealSession();
   }
-
 }).observe($("bottom"));
-async function refreshCheckoutTree(x, belongs) {
-  // Invalidate reads started on the previous branch, including collapsed
-  // folders whose cached listings would otherwise be reused for 30 seconds.
-  for (const cache of [x.pending, x.ages, x.dirs, x.pages, x.errors]) {
-    for (const path of cache.keys()) {
-      if (belongs(path, true)) cache.delete(path);
-    }
-  }
-  const visible = [...x.expanded].filter(path => belongs(path, true));
-  for (const path of visible.sort((a, b) => a.length - b.length)) {
-    if (!x.expanded.has(path) || x.dirs.has(path)) continue;
-    await directory(path, true, x);
-  }
-}
-let switchingBranch = false;
-// The popup lives outside the scrolling list. Keep the anchor and the originating
-// scan together so a late response cannot open a menu on another repository.
-let gitPopup = null;
-function closeGitPopup(restore = false) {
-  if (!gitPopup) return;
-  const { button, box, controller, restoreFocus } = gitPopup;
-  gitPopup = null;
-  controller.abort();
-  box.remove();
-  button.setAttribute("aria-expanded", "false");
-  if (restore) {
-    if (restoreFocus) restoreFocus();
-    else if (button.isConnected) button.focus({ preventScroll: true });
-  }
-}
-function openGitPopup(x, g, button, placeholder, file = null, restoreFocus = null) {
-  if (!button || (!file && x.gitWrite)) return;
-  if (gitPopup?.button === button) return closeGitPopup(true);
-  closeGitPopup();
-  nextTabRequest();
-  const document = button.ownerDocument, window = document.defaultView;
-  const { innerWidth, innerHeight } = window;
-  const box = document.createElement("div"), controller = new AbortController();
-  const { signal } = controller;
-  const rect = button.getBoundingClientRect();
-  box.id = "gitPopup";
-  box.innerHTML = '<label>' + ICONS.Search + '<input type="search" aria-label="' + esc(placeholder) +
-    '" placeholder="' + esc(placeholder) + '" spellcheck="false"></label>' +
-    '<div class="gitHint"></div><div class="gitChoices"></div><div class="gitConfirm"></div>';
-  document.body.append(box);
-  box.style.left = Math.max(6, Math.min(rect.right - box.offsetWidth, innerWidth - box.offsetWidth - 6)) + "px";
-  const above = rect.bottom > innerHeight * 0.6;
-  if (above) box.style.bottom = (innerHeight - rect.top + 4) + "px";
-  else box.style.top = (rect.bottom + 4) + "px";
-  box.style.maxHeight = (above ? rect.top - 12 : innerHeight - rect.bottom - 12) + "px";
-  button.setAttribute("aria-expanded", "true");
-  const input = box.querySelector("input"), list = box.querySelector(".gitChoices");
-  const hint = box.querySelector(".gitHint"), confirm = box.querySelector(".gitConfirm");
-  const valid = () => !signal.aborted && button.isConnected && w === x &&
-    (file ? x.file === file : x.git === g && isGitShown());
-  gitPopup = {button, box, controller, restoreFocus};
-  const dismiss = e => {
-    if (!box.contains(e.target) && !button.contains(e.target)) closeGitPopup();
-  };
-  document.addEventListener("pointerdown", dismiss, {capture: true, signal});
-  document.addEventListener("focusin", dismiss, {signal});
-  window.addEventListener("resize", () => closeGitPopup(), {signal});
-  window.addEventListener("blur", () => closeGitPopup(), {signal});
-  document.addEventListener("scroll", e => {
-    if (e.target !== document && e.target.contains(button)) closeGitPopup();
-  }, {capture: true, signal});
-  box.onkeydown = e => {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closeGitPopup(true);
-      return;
-    }
-    const entries = [...list.querySelectorAll("button:enabled")];
-    if (e.key === "Enter" && e.target === input) {
-      e.preventDefault();
-      const chosen = !input.value.trim() ? list.querySelector("button.chosen:enabled") : null;
-      (chosen || entries[0])?.click();
-    }
-    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-    e.preventDefault();
-    const pos = entries.indexOf(document.activeElement);
-    const next = pos + (e.key === "ArrowDown" ? 1 : -1);
-    (pos < 0 && next < 0 ? entries.at(-1) : entries[next] || input)?.focus();
-  };
-  input.focus({preventScroll: true});
-  return { box, list, hint, input, confirm, valid };
-}
-
-function pickRepo(x, g) {
-  const pop = openGitPopup(x, g, $("gitList").querySelector('[data-action="repoPicker"]'), "查找仓库或分支");
-  if (!pop) return;
-  const { list, input } = pop;
-  function render() {
-    const q = input.value.trim().toLowerCase();
-    list.innerHTML = g.repos.filter(r => (r.path + " " + (r.branch || "")).toLowerCase().includes(q)).map(r => {
-      const name = r.path === "." ? project(x) : r.path;
-      const status = r.error ? "查询失败" : r.warning ? "不完整" : !r.done ? "未查完" : r.items.length + " 项";
-      return item("chooseRepo", name, (r.branch || "未读取分支") + " · " + status,
-        g.selected === r ? "Check" : "FolderGit2", r.index);
-    }).join("") || cap("没有匹配的仓库");
-  }
-  input.oninput = render;
-  render();
-}
-
-async function pickBranch(x, g, r) {
-  if (!r || !isGitShown()) return;
-  const repos = new Set(g.repos.map(repo => repo.path));
-  const belongs = (path, folder = false) =>
-    typeof path === "string" && matchAncestor(repos, path, folder) === r.path;
-  const blocked = () => {
-    const dirty = x.tabs.filter(f => belongs(f.path) && (f.dirty || f.busy));
-    if (dirty.length) return "先保存或关闭此仓库中未保存的文件 · " + dirty.map(f => f.path).join("、");
-    if (x.unconfirmedGit?.has(r.path)) return "请先核对上次 Git 写入的结果";
-    if (r.items?.length) return "工作区有未提交的改动，处理后才能切换。";
-    if (!r.done || r.checkingFile) return "工作区尚未查完，暂时只能查看分支。";
-    return "";
-  };
-  const button = $("repo-" + r.index)?.querySelector(".gitBranch");
-  const pop = openGitPopup(x, g, button, "查找分支");
-  if (!pop) return;
-  const { list, input, hint, confirm, valid } = pop;
-  list.innerHTML = cap("正在读取分支…");
-  let listing;
-  try {
-    listing = await g.reads.branches(r.path, r.branch, () =>
-      api(x, "branches", r.path, {interactive:true}));
-  } catch (err) {
-    if (valid()) list.innerHTML = cap("读取失败 · " + (err?.message || err));
-    return;
-  }
-  if (!valid()) return;
-  const { branches, current, tracking = [] } = listing;
-  gitPopup.updateHint = () => { if (valid()) hint.textContent = blocked(); };
-  gitPopup.updateHint();
-  const options = [...branches, ...tracking];
-  function render() {
-    const q = input.value.toLowerCase().trim();
-    confirm.replaceChildren();
-    let local = "", remote = "";
-    for (const [i, b] of options.entries()) {
-      const label = b.ref ? b.ref.slice("refs/remotes/".length) : b.name;
-      if (!label.toLowerCase().includes(q)) continue;
-      const on = !b.ref && b.name === current;
-      const row = '<button type="button" class="row' + (on ? ' on' : '') + '" title="' + esc(label) +
-        '" data-branch="' + i + '"><span class="branchMark">' + (on ? ICONS.Check : "") +
-        '</span><span class="ellipsis">' + esc(label) + '</span>' +
-        (on ? '<small>当前</small>' : b.ref ? ICONS.ChevronRight : "") + '</button>';
-      if (b.ref) remote += row;
-      else local += row;
-    }
-    list.innerHTML = (local ? cap("本地分支") + local : "") + (remote ? cap("已获取的远程分支") + remote : "") +
-      (!local && !remote && q ? cap("没有匹配的分支") : "") +
-      (!q && !tracking.length && !branches.some(b => b.name !== current)
-        ? cap("没有其他可切换的分支。可在终端运行 git fetch 后再打开列表。") : "");
-  }
-  input.oninput = render;
-  list.onclick = event => {
-    const row = event.target.closest("[data-branch]");
-    if (!row || !valid()) return;
-    const target = options[+row.dataset.branch];
-    if (!target.ref && target.name === current) return closeGitPopup(true);
-    hint.textContent = blocked();
-    if (hint.textContent) return;
-    if (!target.ref) return checkout(target).catch(notify);
-    confirm.innerHTML = '<p>创建本地分支 <b>' + esc(target.name) + '</b> 并跟踪 ' +
-      esc(target.ref.slice("refs/remotes/".length)) + '。</p><div class="line">' + fill +
-      '<button type="button">取消</button><button type="button" class="primary">创建并切换</button></div>';
-    const [cancel, accept] = confirm.querySelectorAll("button");
-    cancel.onclick = () => { confirm.replaceChildren(); input.focus(); };
-    accept.onclick = () => checkout(target).catch(notify);
-    accept.focus();
-  };
-  render();
-  async function checkout(target) {
-    if (!valid() || switchingBranch || x.gitWrite) return;
-    hint.textContent = blocked();
-    if (hint.textContent) return;
-    switchingBranch = true;
-    closeGitPopup();
-    ed.updateOptions({readOnly: true});
-    notify("正在切换到 " + target.name);
-    try {
-      const result = await api(x, "switch", r.path, { branch: target.name, remoteRef: target.ref, interactive: true });
-      if (w !== x || x.git !== g) return;
-      const previous = x.file;
-      refreshCheckoutTree(x, belongs).catch(error => notify(error, true));
-      for (const file of x.tabs.filter(f => f.repo === r.path)) closeTab(x.tabs.indexOf(file), true);
-      const unavailable = [];
-      for (const file of x.tabs.filter(f => !f.lazy && belongs(f.path))) {
-        try {
-          await openFile(file.path, { force: true });
-        } catch {
-          if (x.tabs.includes(file) && !file.dirty && !file.busy) {
-            unavailable.push(file.path);
-            closeTab(x.tabs.indexOf(file), true);
-          }
-        }
-      }
-      const active = previous?.path ? x.tabs.find(f => f.path === previous.path) : previous;
-      if (active && x.tabs.includes(active) && active !== x.file) showFile(active);
-      gitPanel.scan(x);
-      notify((result.changed ? "已切换到分支 · " : "已在分支 · ") + result.branch +
-        (unavailable.length ? " · 已关闭无法重新读取的文件 " + unavailable.join("、") : ""), true);
-    } catch (error) {
-      if (x.git === g && w === x) gitPanel.scan(x);
-      throw error;
-    } finally {
-      switchingBranch = false;
-      ed.updateOptions({readOnly: !!w?.file?.ro});
-    }
-  }
-}
 
 async function action(a, v = "", trigger = null) {
   if (switchingBranch) return;
@@ -4721,30 +2841,22 @@ async function action(a, v = "", trigger = null) {
   }
   if (a === "serialReconnect") return reconnectSerial();
   if (a === "serialAutoReconnect") {
-    serialAutoReconnectOn = !serialAutoReconnectOn;
-    put("serialAutoReconnect", serialAutoReconnectOn);
-    if (serial) {
-      if (serialAutoReconnectOn && serial.closed && !serial.closing && !serial.closeFailed) {
-        scheduleSerialReconnect(serial, 600);
-      } else if (!serialAutoReconnectOn) {
-        cancelSerialReconnect(serial);
-      }
-      logs.serial.status(serial);
-    }
-    notify(serialAutoReconnectOn ? "已开启串口掉线自动重连" : "已关闭串口掉线自动重连");
+    const next = !serialMgr.getAutoReconnectOn();
+    serialMgr.setAutoReconnectOn(next);
+    if (serial) logs.serial.status(serial);
+    notify(next ? "已开启串口掉线自动重连" : "已关闭串口掉线自动重连");
     return;
   }
   if (a === "serialRecord") return toggleSerialRecord();
   if (a === "serialTimestamp") {
-    serialTimestampOn = !serialTimestampOn;
-    put("serialTimestamp", serialTimestampOn);
-    serial?.formatter?.setTimestamps(serialTimestampOn);
+    const next = !serialMgr.getTimestampOn();
+    serialMgr.setTimestampOn(next);
     logs.serial.redraw();
-    notify(serialTimestampOn ? "已开启串口接收时间戳" : "已关闭串口接收时间戳");
+    notify(next ? "已开启串口接收时间戳" : "已关闭串口接收时间戳");
     return;
   }
   if (a === "serialHighlights") {
-    const initial = serialHighlightRules.map((r) => r.color + ":" + r.keyword).join("\n");
+    const initial = serialMgr.getHighlightRules().map((r) => r.color + ":" + r.keyword).join("\n");
     const presetText = BSP_HIGHLIGHT_PRESETS.map((r) => r.color + ":" + r.keyword).join("\n");
     form(
       "串口关键词高亮规则",
@@ -4766,7 +2878,8 @@ async function action(a, v = "", trigger = null) {
             return m ? { color: m[1].toLowerCase(), keyword: m[2] } : { color: "amber", keyword: line };
           });
         setSerialHighlights(parsed);
-        notify(serialHighlightRules.length ? "已启用 " + serialHighlightRules.length + " 条串口高亮规则" : "已清空串口高亮规则");
+        const count = serialMgr.getHighlightRules().length;
+        notify(count ? "已启用 " + count + " 条串口高亮规则" : "已清空串口高亮规则");
       },
     );
     const presetBtn = dialog.querySelector('[data-action="serialHighlightPreset"]');
@@ -4880,7 +2993,7 @@ async function action(a, v = "", trigger = null) {
     const input = $("line");
     if (input.value && input.value !== v) return notify("请先处理未发送的串口草稿");
     input.value = v;
-    serialDraft++;
+    serialMgr.bumpSerialDraft();
     input.focus();
     return;
   }
@@ -5435,9 +3548,9 @@ window.requestExit = async () => {
 const logs = Object.fromEntries(["build", "serial"].map(kind => [kind, createLogView(kind, {
   root: $(kind + "Pane"), btn, esc, icons: ICONS, project, address, jump, notify, invalidate: nextTabRequest,
   commands: kind === "serial" ? getSerialCommands : undefined,
-  highlights: kind === "serial" ? () => serialHighlightMatcher : undefined,
-  timestamps: kind === "serial" ? () => serialTimestampOn : undefined,
-  autoReconnect: kind === "serial" ? () => serialAutoReconnectOn : undefined,
+  highlights: kind === "serial" ? () => serialMgr.getHighlightMatcher() : undefined,
+  timestamps: kind === "serial" ? () => serialMgr.getTimestampOn() : undefined,
+  autoReconnect: kind === "serial" ? () => serialMgr.getAutoReconnectOn() : undefined,
   formatBytes: fileSize,
   asideDefault: kind === "serial" ? read("serialAside", true) !== false : true,
 })]));
