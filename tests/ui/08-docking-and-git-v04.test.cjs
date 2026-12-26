@@ -3387,3 +3387,48 @@ test("wave-32 Android .rc Outline jumps to service/on triggers & GNU Make Makefi
   const mkLine = await p.evaluate(() => monaco.editor.getEditors()[0].getPosition()?.lineNumber);
   assert.equal(mkLine, 2);
 });
+
+test("wave-33 build log diagnostic styling matches diag.error (warning containing 'error'), divider double-click resets 50/50, transfer local-switch footers", async (t) => {
+  const ui = await app(t);
+  const { p, open } = ui;
+  await open();
+
+  // 1. Build log row styling uses diag.error: 'error.c:4: warning: error code' -> hit hitWarn, 'Makefile:2: *** missing' -> hit only
+  await scene(p, "build").click();
+  await p.evaluate(() => {
+    mock.buildResult = {
+      chunk: btoa("error.c:4: warning: error code\nMakefile:2: *** missing separator\n"),
+      offset: 66,
+      code: 2,
+      more: false,
+      active: false,
+    };
+  });
+  await p.locator('#buildPane .logBar [data-action="build"]').evaluate((b) => b.click());
+  await p.fill("dialog [name=command]", "make");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator('#buildPane .logOutput [data-row="0"]').waitFor();
+  const warnClass = await p.locator('#buildPane .logOutput [data-row="0"]').getAttribute("class");
+  const errClass = await p.locator('#buildPane .logOutput [data-row="1"]').getAttribute("class");
+  assert.equal(warnClass, "hit hitWarn", "warning mentioning 'error' must use hit hitWarn");
+  assert.equal(errClass, "hit", "GNU Make *** error must use hit without hitWarn");
+
+  // 2. Double-clicking .dockDivider resets split ratio to 50%
+  await scene(p, "source").click();
+  await dragPane(p, scene(p, "git"), pane(p, "source"), 0.88, 0.5);
+  const divider = p.locator("#dockChrome .dockDivider").first();
+  await divider.waitFor();
+  await divider.focus();
+  await p.keyboard.press("ArrowLeft");
+  await p.keyboard.press("ArrowLeft");
+  const beforeReset = Number(await divider.getAttribute("aria-valuenow"));
+  assert.notEqual(beforeReset, 50);
+  await divider.dblclick();
+  assert.equal(Number(await divider.getAttribute("aria-valuenow")), 50, "double-clicking divider must reset split to 50%");
+
+  // 3. Transfer pane in local workspace updates footers cleanly (primary upload button & remote Up disabled)
+  await scene(p, "transfer").click();
+  await p.locator('.txSide[data-side="1"] .txEmpty').waitFor();
+  assert.equal(await p.locator('.txSide[data-side="1"] [data-action="transferUp"]').isDisabled(), true);
+  assert.equal(await p.locator('.txSide[data-side="0"] .primary').isDisabled(), true);
+});

@@ -401,6 +401,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     const ox = rect.left - shellRect.left,
       oy = rect.top - shellRect.top;
     for (const [target, r] of regions) {
+      if (r.width <= 0 || r.height <= 0) continue;
       const rx = (x - r.x) / r.width,
         ry = (y - r.y) / r.height;
       if (rx < 0 || rx > 1 || ry < 0 || ry > 1) continue;
@@ -435,8 +436,10 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     if (!id) {
       const rect = area.getBoundingClientRect(),
         h = el.axis === "x";
+      const span = h ? el.rect.width : el.rect.height;
+      if (span <= 0) return;
       const pos = h ? e.clientX - rect.left - el.rect.x : e.clientY - rect.top - el.rect.y;
-      el.split.ratio = Math.max(0.08, Math.min(0.92, pos / (h ? el.rect.width : el.rect.height)));
+      el.split.ratio = Math.max(0.08, Math.min(0.92, pos / span));
       if (!dragFrame) {
         dragFrame = requestAnimationFrame(() => {
           dragFrame = 0;
@@ -549,6 +552,13 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     true,
   );
   chrome.ondblclick = (e) => {
+    const divider = e.target.closest(".dockDivider");
+    if (divider?.split && canChange()) {
+      divider.split.ratio = 0.5;
+      persistSize(divider);
+      draw();
+      return;
+    }
     const title = e.target.closest(".dockStrip");
     if (!title || e.target.closest(".dockControl") || !canChange()) return;
     maximize(title.dataset.drag);

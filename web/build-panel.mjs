@@ -177,9 +177,11 @@ export function createBuildPanel({pane, api, btn, esc, icons, form, download, fi
   }
   function action(a,v) {
     if (a === "bspRefresh") return load(current());
-    if (a === "bspUp") return browse(location, location.path.slice(0,location.path.lastIndexOf("/")));
+    if (a === "bspUp") return location && browse(location, location.path.slice(0,location.path.lastIndexOf("/")));
     if (a === "bspEntry") {
-      const [name,dir,size] = files[+v];
+      const entry = files[+v];
+      if (!location || !entry) return;
+      const [name,dir,size] = entry;
       return dir ? browse(location, location.path + "/" + name) : transfer(location,name,size);
     }
     if (!selected || x !== current()) return;

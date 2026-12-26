@@ -60,16 +60,19 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
       const row = e.target.closest("button[data-index]");
       if (!row) return;
       const i = +row.dataset.index;
-      const [name, folder] = side.items[i];
+      const entry = side.items[i];
+      if (!entry) return;
+      const [name, folder] = entry;
       if (folder) load(side, join(side.path, name));
       else select(side, i, !side.selected.has(i));
     };
   }
 
   function select(side, i, value) {
+    const row = side.box.children[i];
+    if (!row) return;
     if (value) side.selected.add(i);
     else side.selected.delete(i);
-    const row = side.box.children[i];
     row.classList.toggle("chosen", value);
     row.querySelector("input").checked = value;
     footers();
@@ -108,6 +111,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
       s.box.innerHTML = '<div class="txEmpty">选择远程工程后即可传输' +
         btn("projects", "选择工程", "FolderOpen") + '</div>';
       s.loading = false;
+      footers();
       return;
     }
     s.input.disabled = false;
@@ -397,9 +401,9 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
         if (workspace === x && x?.host && s.path)
           confirm(x.host, [...s.selected].map(i => join(s.path, s.items[i][0])), sides[1-s.id].path, !s.id, null, s);
         return;
-      case "transferQuick": return confirm(x.host, [join(x.root,v)], lastFolder(), false);
-      case "transferSave": return download(x, join(x.root,v));
-      case "transferPick": return pick(x,v);
+      case "transferQuick": return x?.host && confirm(x.host, [join(x.root,v)], lastFolder(), false);
+      case "transferSave": return x?.host && download(x, join(x.root,v));
+      case "transferPick": return x?.host && pick(x,v);
       case "transferFolder":
       case "transferFiles": {
         const paths = a === "transferFolder" ? [await browse()].filter(Boolean) : await api({},"pickUploads");
@@ -417,7 +421,8 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     if (!j) return;
     if (a === "transferCopyHash" && j.result?.sha256) {
       try {
-        await navigator.clipboard.writeText(j.result.sha256);
+        const clip = pane.ownerDocument.defaultView?.navigator.clipboard || navigator.clipboard;
+        await clip.writeText(j.result.sha256);
         notify("已复制 SHA-256 · " + j.result.sha256.slice(0, 16) + "…");
       } catch {
         notify("SHA-256 · " + j.result.sha256);
@@ -431,8 +436,10 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     if (a === "transferCancel" && j.state === "waiting") { j.state = "canceled"; return render(); }
     if (j !== active) return;
     const control = a.slice("transfer".length).toLowerCase();
+    const nextState = {pause:"paused", resume:"running", cancel:"canceling"}[control];
+    if (!nextState) return;
     const previous = j.state;
-    j.state = {pause:"paused", resume:"running", cancel:"canceling"}[control];
+    j.state = nextState;
     j.sample = null;
     j.speed = 0;
     render();

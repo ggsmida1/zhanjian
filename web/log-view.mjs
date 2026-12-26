@@ -523,7 +523,7 @@ export function createLogView(
       parts.push(
         "<div " +
           (diag
-            ? 'class="' + (/\b(?:warning|note)\b/i.test(s) && !/\b(?:error|fatal)\b/i.test(s) ? "hit hitWarn" : "hit") + '" data-row="' + i + '"'
+            ? 'class="' + (diag.error ? "hit" : "hit hitWarn") + '" data-row="' + i + '"'
             : serial && /\b(?:error|panic|fatal)\b/i.test(s)
               ? 'class="logError"'
               : serial && /\bwarn(?:ing)?\b/i.test(s)
@@ -671,11 +671,12 @@ export function createLogView(
   }
   function download() {
     if (!target) return;
+    const urlApi = root.ownerDocument.defaultView?.URL || URL;
     const a = root.ownerDocument.createElement("a");
-    a.href = URL.createObjectURL(new Blob([exportLog(target)], { type: "text/plain" }));
+    a.href = urlApi.createObjectURL(new Blob([exportLog(target)], { type: "text/plain" }));
     a.download = (target.trimmed ? "log-partial-" : "log-") + Date.now() + ".txt";
     a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    setTimeout(() => urlApi.revokeObjectURL(a.href), 5000);
   }
   output.addEventListener("scroll", () => draw(false));
   output.addEventListener("wheel", (e) => {
