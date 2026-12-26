@@ -205,7 +205,7 @@ button {
   cursor: pointer;
   flex: none;
 }
-button:not(:disabled):hover,
+:where(button:not(:disabled)):hover,
 .on {
   color: var(--accent);
   background: var(--pick);
@@ -1561,6 +1561,8 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 .serialBottomBtn:hover {
+  background: var(--accent);
+  color: var(--bg);
   filter: brightness(1.08);
 }
 #send .serialEcho {

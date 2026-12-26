@@ -97,6 +97,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       ["close", "X", "隐藏面板"],
     ]) {
       const b = node("button", "dockControl");
+      b.type = "button";
       b.dataset.dock = act;
       b.title = label;
       b.setAttribute("aria-label", label + " · " + names[id]);

@@ -551,7 +551,7 @@ export function createGitPanel({
       '<small class="gitState' + (r.staged ? " isStaged" : "") + '">' + label(r, g) + '</small></div>' +
       '<div class="gitMeta">' + esc(r.source) + (r.source ? " · " : "") +
       btn("repoHistory", "提交历史", "History", "", "查看近期提交 · " + name, r.index) +
-      btn("toggleRepoRecent", r.recentOpen ? "收起近期" : "近期 3 条", "", "gitPill", "在卡片内展开或收起最近 3 条提交 · " + name, r.index) +
+      btn("toggleRepoRecent", r.recentOpen ? "收起近期" : "近期 3 条", "", "gitPill" + (r.recentOpen ? " on" : ""), "在卡片内展开或收起最近 3 条提交 · " + name, r.index).replace("<button ", '<button aria-expanded="' + Boolean(r.recentOpen) + '" ') +
       btn("chooseRepo", "进入仓库", "", "gitPill", "查看改动与提交 · " + name, r.index) +
       '</div>' +
       '<div class="gitHead">' + branch(r) + '</div>' +
@@ -643,7 +643,7 @@ export function createGitPanel({
     const state = blockWrite(x, r);
     const name = staged ? "全部取消" : "全部暂存";
     return '<section class="gitLayerGroup" data-layer="' + layer + '"><div class="groupHeading">' +
-      btn("toggleGroup", title, folded ? "ChevronRight" : "ChevronDown", "groupName", title, r.index + "," + layer) +
+      btn("toggleGroup", title, folded ? "ChevronRight" : "ChevronDown", "groupName", title, r.index + "," + layer).replace("<button ", '<button aria-expanded="' + (!folded) + '" ') +
       '<span class="gitCount">' + rows.length + '</span><span class="grow"></span>' +
       (staged && rows.length ? btn("repoStage", "", "FileDiff", "", "查看本仓全部已暂存差异", r.index) : "") +
       (batch ? disabled(btn(staged ? "unstageFiles" : "stageFiles", name, staged ? "Minus" : "Plus", "batchOp",
@@ -1164,6 +1164,8 @@ export function createGitPanel({
     }
     const toggle = row.querySelector('[data-action="toggleRepoRecent"]');
     if (toggle) {
+      toggle.classList.toggle("on", !!r.recentOpen);
+      toggle.setAttribute("aria-expanded", String(!!r.recentOpen));
       const span = toggle.querySelector("span");
       if (span) span.textContent = r.recentOpen ? "收起近期" : "近期 3 条";
       else toggle.textContent = r.recentOpen ? "收起近期" : "近期 3 条";

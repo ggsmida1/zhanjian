@@ -2351,3 +2351,44 @@ test("wave-13 UI fixes: revealPath in in-files hides gitSidebar, buildFilter cle
   assert.ok(copyStyle.marginBottom >= 4);
   await p.keyboard.press("Escape");
 });
+
+test("wave-14 UI polish: :where button hover preserves Git/serialBottomBtn hovers, aria-expanded on Git groups & recent toggle, dockControl type=button", async (t) => {
+  const { p, open, click } = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = [".", "sub"];
+    mock.gitStatus = {
+      ".": [{ state: " M", name: "a.c" }],
+      sub: [{ state: " M", name: "x.c" }],
+    };
+  });
+  await click("git");
+  await p.locator("#gitList .gitPath").first().waitFor({ state: "visible" });
+
+  // 1. Hovering .gitPath keeps transparent background (base :where(button:not(:disabled)):hover never overrides it)
+  const gitPath = p.locator("#gitList .gitPath").first();
+  await gitPath.hover();
+  const gitPathBg = await gitPath.evaluate((el) => getComputedStyle(el).backgroundColor);
+  assert.equal(gitPathBg, "rgba(0, 0, 0, 0)");
+
+  // 2. toggleGroup exposes aria-expanded="true" -> "false" on fold
+  const groupBtn = p.locator('#gitList [data-action="toggleGroup"]').first();
+  assert.equal(await groupBtn.getAttribute("aria-expanded"), "true");
+  await groupBtn.click();
+  assert.equal(await p.locator('#gitList [data-action="toggleGroup"]').first().getAttribute("aria-expanded"), "false");
+
+  // 3. Multi-repo overview toggleRepoRecent toggles .on + aria-expanded
+  await click("gitOverview");
+  const recentBtn = p.locator('#gitList [data-action="toggleRepoRecent"]').first();
+  await recentBtn.waitFor({ state: "visible" });
+  assert.equal(await recentBtn.getAttribute("aria-expanded"), "false");
+  await recentBtn.click();
+  assert.equal(await recentBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(await recentBtn.evaluate((el) => el.classList.contains("on")), true);
+
+  // 4. All .dockStrip .dockControl buttons explicitly set type="button"
+  const badTypes = await p.evaluate(() =>
+    [...document.querySelectorAll(".dockStrip .dockControl")].filter((b) => b.getAttribute("type") !== "button").length,
+  );
+  assert.equal(badTypes, 0);
+});
