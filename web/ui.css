@@ -545,7 +545,7 @@ mark.hl-cyan { background: rgba(6, 182, 212, 0.22); color: var(--accent); border
 .issueList {
   border-top: 1px solid var(--line);
   background: var(--soft);
-  max-height: 210px;
+  max-height: min(210px, 42%);
   display: flex;
   flex-direction: column;
   flex: none;

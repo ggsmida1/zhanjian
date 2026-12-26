@@ -205,6 +205,7 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
 .logBar input { width:136px; min-width:90px; padding:4px 7px; background:var(--bg); }
 .logOutput { flex:1; min-height:0; padding:0 12px; overflow:auto; font:15px/22px var(--log-font); font-variant-ligatures:none; white-space:pre; user-select:text; scrollbar-width:thin; }
 .logOutput > div > div { height:22px; min-width:max-content; }
+.logFilterEmpty { padding:24px 12px; color:var(--sub); font:13px/1.6 MiSans,sans-serif; white-space:normal; text-align:center; }
 .logOutput .hit { cursor:pointer; color:var(--bad); text-decoration:underline; }
 .logOutput .hitWarn { cursor:pointer; color:var(--git-mod-fg); text-decoration:underline; }
 .logError { color:var(--bad); background:var(--warn); }

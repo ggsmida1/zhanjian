@@ -475,6 +475,8 @@ export function createLogView(
       label(pause, title);
       pause.innerHTML = icons[follow ? "Pause" : "Play"];
     }
+    pause.classList.toggle("on", !follow);
+    pause.setAttribute("aria-pressed", String(!follow));
     pause.hidden = !t || t.stored || (serial && !isFiltering);
     if (!serial) input.hidden = !t || t.stored;
     button("export").hidden = !t || t.stored;
@@ -488,9 +490,15 @@ export function createLogView(
     const end = Math.min(total, first + Math.ceil(output.clientHeight / 22) + 20);
     const matcher = serial ? highlights?.() : null;
     const matcherKey = matcher ? matcher.rules.map((r) => r.color + ":" + r.keyword).join("|") : "";
-    const key = `${first}:${end}:${total}:${entriesVersion}:${matcherKey}`;
+    const filterText = input.value;
+    const key = `${first}:${end}:${total}:${entriesVersion}:${matcherKey}:${total === 0 ? filterText : ""}`;
     if (!force && key === lastDrawKey) return;
     lastDrawKey = key;
+    if (total === 0 && filterText) {
+      output.innerHTML =
+        '<div class="logFilterEmpty">未找到匹配「' + esc(filterText) + "」的日志行</div>";
+      return;
+    }
     const parts = [];
     for (let i = first; i < end; i++) {
       const s = i < entries.length ? entries[i] : carryLine;

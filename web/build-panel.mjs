@@ -46,6 +46,7 @@ export function createBuildPanel({pane, api, btn, esc, icons, form, download, fi
     const pending = busy(x, s);
     const preview = find(".buildCommand");
     preview.textContent = invalid ? "并行数应为 1 到 99 的整数" : missing ? "请填写单个模块名" : command(s);
+    preview.classList.toggle("bad", invalid || missing);
     preview.title = selected.folder + "\n" + preview.textContent;
     for (const b of box.querySelectorAll("[data-action=bspRun]")) {
       b.disabled = invalid || missing || pending;

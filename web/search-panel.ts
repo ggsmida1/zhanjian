@@ -385,6 +385,7 @@ export function createSearchController(deps: SearchControllerDeps) {
 
     const direct = document.createElement("button");
     direct.type = "button";
+    direct.className = "dialogActionBtn";
     direct.dataset.action = "directFile";
     direct.textContent = "按路径打开　Alt+回车";
     direct.title = "按完整路径打开文件，无需搜索。限定目录时可输入相对该目录的路径";

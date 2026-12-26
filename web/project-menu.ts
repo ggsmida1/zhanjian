@@ -51,8 +51,10 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
       form(
         "打开文件夹",
         field("root", "文件夹路径", "E:\\projects", preset?.root || "") +
-          btn("browse", "浏览目录", "Folder") +
-          btn("remote", "显示远程", "Server"),
+          '<div class="line">' +
+          btn("browse", "浏览目录", "Folder", "dialogActionBtn") +
+          btn("remote", "显示远程", "Server", "dialogActionBtn") +
+          "</div>",
         "打开",
         (d) => enter({ host: "", root: d.root.trim() }),
       );
@@ -486,9 +488,11 @@ export function createProjectPicker(deps: ProjectPickerDeps) {
         if (projectMenu !== state || seq !== state.seq) return;
         state.content.innerHTML =
           '<div class="projectMenuRows">' +
-          aliases
-            .map((name) => btn("projectHost", name, "Server", "projectChoice", name, name))
-            .join("") +
+          (aliases.length
+            ? aliases
+                .map((name) => btn("projectHost", name, "Server", "projectChoice", name, name))
+                .join("")
+            : cap("未发现 SSH 主机别名，可直接输入 user@host 后按回车连接")) +
           "</div>";
       } catch (error: any) {
         if (projectMenu === state && seq === state.seq) {
