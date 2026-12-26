@@ -410,6 +410,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
               )
             : "") || cap(symbols.length ? "没有匹配的符号" : "暂无可跳转的大纲项");
       if (!term) list.querySelector(".chosen")?.scrollIntoView({ block: "nearest" });
+      list.querySelector(".chosen")?.setAttribute("aria-current", "true");
     }
     input.oninput = render;
     render();
@@ -491,6 +492,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
             );
           })
           .join("") || cap("没有匹配的仓库");
+      list.querySelector(".chosen")?.setAttribute("aria-current", "true");
     }
     input.oninput = render;
     render();

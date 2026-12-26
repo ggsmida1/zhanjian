@@ -3601,3 +3601,39 @@ test("wave-37 reloading in right-outer/left-outer/in-files gitDock never opens a
   }));
   assert.equal(svgColor, btnColor, "Ocean inactive nav icon color must match its muted label color");
 });
+
+test("wave-38 #gitPopup .chosen highlights current Outline symbol & active Repo with aria-current, and inline dialog labels align vertically", async (t) => {
+  const ui = await remoteFileTree(t, ["/boardA"]);
+  const { p } = ui;
+
+  // 1. Outline .chosen item gets --pick background & aria-current="true"
+  await p.evaluate(() => {
+    mock.longFile = "int first_fn(void) {\n  return 1;\n}\nint second_fn(void) {\n  return 2;\n}\n";
+  });
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+  await p.locator('#crumb [data-action="outline"]').click();
+  const chosen = p.locator("#gitPopup .gitChoices .row.chosen");
+  await chosen.waitFor();
+  assert.equal(await chosen.getAttribute("aria-current"), "true");
+  const { bg, pick } = await chosen.evaluate((el) => {
+    const probe = document.createElement("div");
+    probe.style.backgroundColor = "var(--pick)";
+    document.body.append(probe);
+    const pick = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return { bg: getComputedStyle(el).backgroundColor, pick };
+  });
+  assert.equal(bg, pick, "#gitPopup .chosen row must visibly highlight with --pick");
+  await p.keyboard.press("Escape");
+
+  // 2. Inline dialog label (.txPolicy) aligns select with zero margin-top
+  await scene(p, "transfer").click();
+  const entry = p.locator('.txSide[data-side="1"] .txEntry').nth(1);
+  await entry.waitFor();
+  await entry.locator('input[type="checkbox"]').check();
+  await p.locator('.txSide[data-side="1"] .primary').click();
+  const sel = p.locator("dialog[open] label.txPolicy select");
+  await sel.waitFor();
+  const marginTop = await sel.evaluate((el) => getComputedStyle(el).marginTop);
+  assert.equal(marginTop, "0px", "inline dialog label.line > select must have 0px margin-top");
+});

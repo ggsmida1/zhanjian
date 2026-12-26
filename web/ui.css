@@ -843,6 +843,9 @@ dialog label > * {
   margin-top: 5px;
   font-size: 13px;
 }
+dialog label.line > * {
+  margin-top: 0;
+}
 dialog p code {
   font: 12px var(--mono-font);
   padding: 1px 5px;
@@ -1405,6 +1408,11 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 #gitPopup input { padding: 6px 8px 6px 31px; height: 34px; }
 .gitChoices { min-height: 48px; }
 .gitChoices .row { min-height: 31px; }
+#gitPopup .gitChoices .row.chosen {
+  background: var(--pick);
+  color: var(--accent);
+  box-shadow: inset 3px 0 var(--accent);
+}
 .gitChoices .row > svg:last-child:not(:first-child) { margin-left: auto; }
 .gitChoices .caption { font-weight: 550; padding-block: 8px 4px; }
 .gitChoices .branchMark { width: 16px; color: var(--accent); }
