@@ -855,7 +855,18 @@ function switchTo(x, save = true) {
   // Older versions stored Git as a file-tree tab. Restore it in its own scene.
   w.side ??= savedSide === "" ? "" : "tree";
   side = w.side;
-  if (switching && savedSide === "git") dock.select("git");
+  if (switching && savedSide === "git") {
+    if (gitDock === "workspace") dock.select("git");
+    else if (gitDock === "in-files") {
+      side = "tree";
+      sidebarTab = "git";
+    } else {
+      gitSideOpen = true;
+    }
+  }
+  if (gitDock !== "workspace" && !dock.floating("git") && dock.visible("git")) {
+    dock.hide("git", true);
+  }
   displayTool(false);
   head();
   showFile(w.file);

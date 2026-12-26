@@ -3560,3 +3560,44 @@ test("wave-36 Git Blame persists & refreshes on reload, Kconfig.* icon/lang, cho
   assert.equal(activeId, "serialHighlightInput");
   assert.deepEqual(errors, []);
 });
+
+test("wave-37 reloading in right-outer/left-outer/in-files gitDock never opens a blank ghost #gitPane & Ocean inactive nav icons use --sub", async (t) => {
+  const ui = await app(t);
+  const { p, open } = ui;
+  await open();
+  await p.evaluate(() => { mock.gitDirs = ["."]; });
+
+  // Switch to right-outer gitDock with saved workspaceSides='git', reload, and verify NO ghost #gitPane in #workspace
+  await p.evaluate(() => {
+    localStorage.setItem("gitDock", JSON.stringify("right-outer"));
+    localStorage.setItem("gitSideOpen", JSON.stringify(true));
+    localStorage.setItem("workspaceSides", JSON.stringify({ [JSON.stringify(["", "/boardA"])]: "git" }));
+  });
+  await p.reload();
+  await p.locator("#gitSideHost:not([hidden])").waitFor();
+  await p.locator("#gitList .gitBranch, #gitList .gitSummary").first().waitFor();
+  assert.equal(await p.locator("#gitPane").isHidden(), true, "workspace #gitPane must stay hidden when gitDock is right-outer");
+  assert.equal(await p.locator('#dockChrome .dockStrip[data-drag="git"]').count(), 0, "no blank ghost Git strip in #dockChrome");
+
+  // Also test left-outer & in-files on reload
+  for (const mode of ["left-outer", "in-files"]) {
+    await p.evaluate((m) => {
+      localStorage.setItem("gitDock", JSON.stringify(m));
+      localStorage.setItem("sidebarTab", JSON.stringify("git"));
+      localStorage.setItem("gitSideOpen", JSON.stringify(true));
+    }, mode);
+    await p.reload();
+    await p.locator("#gitList .gitBranch, #gitList .gitSummary").first().waitFor();
+    assert.equal(await p.locator("#gitPane").isHidden(), true, `workspace #gitPane must stay hidden in ${mode}`);
+  }
+
+  // Ocean inactive nav icons should match muted --sub (not bright white --ink)
+  await p.evaluate(() => {
+    if (!document.body.classList.contains("ocean")) document.querySelector('[data-action="palette"]').click();
+  });
+  const { svgColor, btnColor } = await p.locator('#tools [data-drag="build"]').evaluate((b) => ({
+    svgColor: getComputedStyle(b.querySelector("svg")).color,
+    btnColor: getComputedStyle(b).color,
+  }));
+  assert.equal(svgColor, btnColor, "Ocean inactive nav icon color must match its muted label color");
+});

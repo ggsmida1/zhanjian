@@ -1508,11 +1508,15 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   font-size: 13px;
 }
 .dark :is(.gitLayer, .gitPill, .gitRef) { font-size: 12px; }
-.dark :is(footer, #tools, #panel, .folderRow .row) svg { color: var(--ink); }
+.dark:not(.ocean) :is(footer, #tools, #panel, .folderRow .row) svg { color: var(--ink); }
 .dark #toast {
   color: var(--ink);
   background: #091319;
   box-shadow: 0 0 0 1px var(--accent);
+}
+.ocean #toast {
+  background: var(--soft);
+  box-shadow: 0 8px 24px #0006, 0 0 0 1px var(--line);
 }
 #crumb .crumbGitNav {
   display: inline-flex;
