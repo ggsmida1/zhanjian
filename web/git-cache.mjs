@@ -86,9 +86,11 @@ export function scanReads() {
     if (hit !== undefined) return Promise.resolve(json ? JSON.parse(hit) : hit);
     if (pending.has(key)) return pending.get(key);
     const request = fetch().then(value => {
-      if (!closed) cache.put(key, json ? JSON.stringify(value) : value, id);
+      if (!closed && pending.get(key) === request) cache.put(key, json ? JSON.stringify(value) : value, id);
       return value;
-    }).finally(() => pending.delete(key));
+    }).finally(() => {
+      if (pending.get(key) === request) pending.delete(key);
+    });
     pending.set(key, request);
     return request;
   }
@@ -121,6 +123,15 @@ export function scanReads() {
       work.release(id, matches);
       staged.release(id, matches);
       for (const key of pendingDiffs.keys()) if (matches(key)) pendingDiffs.delete(key);
+      if (!path) {
+        branches.release(id, key => JSON.parse(key)[1] === repo);
+        for (const key of pending.keys()) {
+          const parsed = JSON.parse(key);
+          if (parsed[1] === repo && Array.isArray(parsed[2]) && parsed[2][0] === "branches") {
+            pending.delete(key);
+          }
+        }
+      }
     },
     close() {
       closed = true;

@@ -117,3 +117,26 @@ test("cacheStats tracks shared Git cache usage and clearAllCaches resets bytes",
   assert.equal(cacheStats().totalBytes, 0);
   scan.close();
 });
+
+test("whole-repo invalidate evicts cached and in-flight branches while single-file invalidate keeps them", async () => {
+  const scan = scanReads();
+  let calls = 0;
+  const first = await scan.branches(".", "main", async () => ({ current: "main", branches: [{ name: "main" }], n: ++calls }));
+  assert.equal(first.n, 1);
+  // Single-file invalidation keeps branch list cached
+  scan.invalidate(".", "a.c");
+  const stillCached = await scan.branches(".", "main", assert.fail);
+  assert.equal(stillCached.n, 1);
+  // Whole-repo invalidation evicts cached branches
+  scan.invalidate(".");
+  let resolveStale;
+  const inflight = scan.branches(".", "main", () => new Promise(ok => { resolveStale = ok; }));
+  scan.invalidate(".");
+  const fresh = await scan.branches(".", "main", async () => ({ current: "main", branches: [{ name: "main" }, { name: "hotfix" }], n: ++calls }));
+  assert.equal(fresh.n, 2);
+  resolveStale({ current: "main", branches: [{ name: "stale" }], n: 99 });
+  await inflight;
+  const afterStale = await scan.branches(".", "main", assert.fail);
+  assert.equal(afterStale.n, 2);
+  scan.close();
+});

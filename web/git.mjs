@@ -778,7 +778,9 @@ export function createGitPanel({
     const { layer, name, commit } = mark;
     if (commit) {
       const i = r.historyCache?.rows.findIndex(row => row[0] === commit);
-      el("gitLogRows").querySelector('[data-value="' + i + '"]')?.classList.add("chosen");
+      if (i != null && i >= 0) {
+        el("gitLogRows").querySelector('[data-value="' + i + '"]')?.classList.add("chosen");
+      }
     } else {
       const j = r.items?.findIndex(item => item.name === name);
       if (j != null && j >= 0) {
@@ -1027,7 +1029,7 @@ export function createGitPanel({
       const target = [...changes.querySelectorAll("button")].find(
         b => b.dataset.action === action && b.title === name,
       );
-      (target || row.querySelector("button")).focus({ preventScroll: true });
+      (target || row.querySelector("button"))?.focus({ preventScroll: true });
     }
   }
 
@@ -1406,6 +1408,7 @@ export function createGitPanel({
       el("gitActions")?.querySelector('[data-action="gitFilter"]'))?.focus({ preventScroll: true });
   }
   function more(x, g, r, layer) {
+    if (!r || x.git !== g) return;
     if (!g.overview) {
       const start = r.limit;
       r.limit += pageSize;

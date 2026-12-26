@@ -3432,3 +3432,37 @@ test("wave-33 build log diagnostic styling matches diag.error (warning containin
   assert.equal(await p.locator('.txSide[data-side="1"] [data-action="transferUp"]').isDisabled(), true);
   assert.equal(await p.locator('.txSide[data-side="0"] .primary').isDisabled(), true);
 });
+
+test("wave-34 Transfer chosen row keeps --pick highlight on hover in Dark and Ocean themes", async (t) => {
+  const ui = await remoteFileTree(t, ["/boardA"]);
+  const { p } = ui;
+  await scene(p, "transfer").click();
+  const entry = p.locator('.txSide[data-side="1"] .txEntry').nth(1);
+  await entry.waitFor();
+  await entry.locator('input[type="checkbox"]').check();
+  assert.ok((await entry.getAttribute("class")).includes("chosen"));
+
+  for (const mode of ["ocean", "dark"]) {
+    await p.evaluate((m) => {
+      const isOcean = () => document.body.classList.contains("ocean");
+      const isDark = () => document.body.classList.contains("dark");
+      if (m === "ocean") {
+        if (!isOcean()) document.querySelector('[data-action="palette"]').click();
+      } else {
+        if (isOcean()) document.querySelector('[data-action="palette"]').click();
+        if (!isDark()) document.querySelector('[data-action="theme"]').click();
+      }
+    }, mode);
+    await entry.hover();
+    const { bg, pick } = await entry.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const probe = document.createElement("div");
+      probe.style.backgroundColor = "var(--pick)";
+      document.body.append(probe);
+      const pick = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return { bg: cs.backgroundColor, pick };
+    });
+    assert.equal(bg, pick, `hovered chosen transfer row in ${mode} must preserve --pick background`);
+  }
+});
