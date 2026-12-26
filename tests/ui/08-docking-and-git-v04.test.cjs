@@ -1550,3 +1550,108 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   assert.ok(leftGitBox.width <= 380 && rightSrcBox.width > leftGitBox.width * 1.5,
     `expected compact Git width on left of source, got git=${JSON.stringify(leftGitBox)} source=${JSON.stringify(rightSrcBox)}`);
 });
+
+test("wave-1 UI fixes: floating diffHost, layout dialog Git dock, gitSideHost grip/pinned/ocean, serial contrast", async (t) => {
+  const { p, open, click } = await app(t);
+  await p.evaluate(() => {
+    localStorage.setItem("gitDock", JSON.stringify("right-outer"));
+    localStorage.setItem("gitSideOpen", "true");
+    localStorage.setItem("theme", JSON.stringify("ocean"));
+  });
+  await p.reload();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+    mock.gitDiff = "@@ -1 +1 @@\n-int main() { return 0; }\n+int main() { return 1; }\n";
+    mock.gitFullDiff = {
+      original: "int main() { return 0; }\n",
+      modified: "int main() { return 1; }\n",
+      originalLabel: "HEAD",
+      modifiedLabel: "工作区",
+    };
+  });
+  await open();
+  await p.locator("#gitSideHost").waitFor({ state: "visible" });
+
+  // 1. #gitSideHost does not clip .sidegrip, uses calm Ocean border, preserves button identity, and keeps .pinned across resize
+  const sideChecks = await p.evaluate(() => {
+    const host = document.querySelector("#gitSideHost");
+    const cs = getComputedStyle(host);
+    const btn = document.querySelector('#gitSideHead [data-action="refreshGit"]');
+    window.__gitSideBtn = btn;
+    return {
+      overflow: cs.overflow,
+      borderColor: cs.borderTopColor,
+      pinnedBefore: document.querySelector('#tools [data-drag="git"]').classList.contains("pinned"),
+    };
+  });
+  assert.notEqual(sideChecks.overflow, "hidden");
+  assert.equal(sideChecks.borderColor, "rgb(48, 69, 83)");
+  assert.equal(sideChecks.pinnedBefore, true);
+
+  await p.setViewportSize({ width: 1120, height: 760 });
+  await p.waitForTimeout(120);
+  const afterResize = await p.evaluate(() => ({
+    sameBtn: document.querySelector('#gitSideHead [data-action="refreshGit"]') === window.__gitSideBtn,
+    pinnedAfter: document.querySelector('#tools [data-drag="git"]').classList.contains("pinned"),
+  }));
+  assert.equal(afterResize.sameBtn, true);
+  assert.equal(afterResize.pinnedAfter, true);
+
+  // 2. Programmatic/dialog layout move of Git while gitDock === "right-outer" cleanly moves #gitSidebar back into #gitPane
+  await p.evaluate(() => {
+    const b = document.createElement("button");
+    b.dataset.action = "layouts";
+    document.body.append(b);
+    b.click();
+    b.remove();
+  });
+  await p.locator('#dialog select[name="pane"]').selectOption("git");
+  await p.locator('#dialog select[name="target"]').selectOption("source");
+  await p.locator('#dialog select[name="direction"]').selectOption("right");
+  await p.locator('#dialog [type="submit"]').click();
+  await pane(p, "git").waitFor({ state: "visible" });
+  const gitInPane = await p.evaluate(() => ({
+    parentId: document.querySelector("#gitSidebar")?.parentElement?.id,
+    hostHidden: document.querySelector("#gitSideHost").hidden,
+    splitVisible: !!document.querySelector("#gitPane #gitList .gitSplit"),
+  }));
+  assert.equal(gitInPane.parentId, "gitPane");
+  assert.equal(gitInPane.hostHidden, true);
+  assert.equal(gitInPane.splitVisible, true);
+
+  // 3. Floating source moves BOTH editorHost and diffHost into Shadow DOM and restores both on close
+  await click("work");
+  await p.locator('[data-action="toggleFullDiff"]').waitFor({ state: "visible" });
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  const [popup] = await Promise.all([
+    p.context().waitForEvent("page"),
+    p.locator('#dockChrome [data-drag="source"] [data-dock="out"]').click(),
+  ]);
+  await popup.waitForLoadState("load");
+  await popup.waitForFunction(() => !!document.querySelector("#editor > div")?.shadowRoot?.querySelector("#diffEditorHost"));
+  const floatHasBoth = await popup.evaluate(() => {
+    const sr = document.querySelector("#editor > div")?.shadowRoot;
+    return {
+      hasEditor: !!sr?.querySelector(".monaco-editor"),
+      hasDiff: !!sr?.querySelector("#diffEditorHost .monaco-diff-editor"),
+      noDragClass: !document.body.classList.contains("draggingPane"),
+    };
+  });
+  assert.deepEqual(floatHasBoth, { hasEditor: true, hasDiff: true, noDragClass: true });
+  await popup.close();
+  await p.waitForFunction(() => document.querySelector("#editor > #diffEditorHost") !== null);
+
+  // 4. .serialBottomBtn uses var(--bg) contrast in dark/ocean themes (not low-contrast #fff on cyan)
+  const serialContrast = await p.evaluate(() => {
+    const b = document.createElement("button");
+    b.className = "serialBottomBtn";
+    document.body.append(b);
+    const cs = getComputedStyle(b);
+    const bg = getComputedStyle(document.body).getPropertyValue("--bg").trim();
+    b.remove();
+    return { color: cs.color, bg };
+  });
+  assert.notEqual(serialContrast.color, "rgb(255, 255, 255)");
+});

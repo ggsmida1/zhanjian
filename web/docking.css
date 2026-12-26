@@ -8,7 +8,6 @@
   flex-direction: column;
   min-width: 215px;
   min-height: 0;
-  overflow: hidden;
   border-radius: 7px;
   background: var(--bg);
 }
@@ -27,7 +26,8 @@
   flex: 1;
   min-height: 0;
   border: 0;
-  border-radius: 0;
+  border-radius: 0 0 7px 7px;
+  overflow: hidden;
 }
 .sidebarTabs {
   display: flex;
@@ -131,6 +131,7 @@ body.ocean {
 .ocean #top { border-bottom:1px solid var(--line); }
 .ocean #workspace { background:var(--frame); }
 .ocean :is(#upper,aside) { border-color:#304553; }
+.ocean #workspaceShell > #gitSideHost { border-color:#304553; }
 .ocean :is(input,textarea,select,kbd,dialog,#gitRepoFilter,.gitBranch) { border-color:var(--line); }
 .ocean #tools button.on { background:linear-gradient(180deg,#102127,#142c33); box-shadow:inset 0 0 0 1px #265050,inset 0 -2px var(--accent); color:var(--accent); }
 .ocean #tools button.on svg { color:var(--accent); }
@@ -270,7 +271,8 @@ body.draggingPane, body.draggingPane * { cursor:grabbing!important; }
   .logBar { max-height:55px; }
 }
 @media (max-width:860px) {
-  #workspaceShell > aside { width:min(var(--side), 36%); }
+  #workspaceShell > #sidebar { width:min(var(--side), 36%); }
+  #workspaceShell > #gitSideHost { width:min(var(--git-side, 300px), 36%); }
   #workspaceShell > aside #panel { overflow:auto; scrollbar-width:none; }
   #workspaceShell > aside #panel button { padding:4px; }
 }

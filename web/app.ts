@@ -1730,7 +1730,7 @@ function displayTool(focusTerminal = false) {
   const showGitSide = !!w && !floatingGit && isGitSideHost() && gitSideOpen && dock.visible("source");
   const wasGitSideHidden = gitSideHost.hidden;
   gitSideHost.hidden = !showGitSide;
-  if (showGitSide) {
+  if (showGitSide && !$("gitSideHead").childElementCount) {
     html(
       "gitSideHead",
       '<div class="dockTabs"><button type="button" data-drag="git" class="on" title="拖动可移回工作区或拖到「文件」栏内合并为标签">' +
@@ -2101,15 +2101,18 @@ async function action(a, v = "", trigger = null) {
   if (a === "layouts") return layoutDialog();
   if (a === "resetLayout") {
     dialog.close();
-    gitDock = "workspace";
     sidebarTab = "tree";
     gitSideOpen = true;
-    put("gitDock", gitDock);
     put("sidebarTab", sidebarTab);
     put("gitSideOpen", gitSideOpen);
+    if (gitDock !== "workspace") setGitDock("workspace");
     return dock.reset();
   }
-  if (a === "floatPane") { dialog.close(); return dock.pop(v); }
+  if (a === "floatPane") {
+    dialog.close();
+    if (v === "git" && gitDock !== "workspace") setGitDock("workspace");
+    return dock.pop(v);
+  }
   if (a === "ports") return ports();
   if (a === "serial") return serial ? tool("serial") : ports();
   if (a === "unplug") {
@@ -2765,8 +2768,12 @@ sideGrip.onpointermove = e => {
   if (!sideGrip.hasPointerCapture(e.pointerId) || !sideDragStart) return;
   const host = $("sidebar").parentElement || $("workspaceShell");
   const rect = host.getBoundingClientRect();
+  const gitSide = $("gitSideHost");
+  const otherW = host === $("workspaceShell") && gitSide && !gitSide.hidden ? gitSide.getBoundingClientRect().width : 0;
+  const minWs = Math.min(260, rect.width * 0.28);
+  const maxW = Math.max(215, Math.min(rect.width * 0.45, rect.width - otherW - minWs));
   const delta = left ? e.clientX - sideDragStart.x : sideDragStart.x - e.clientX;
-  const width = Math.min(rect.width * 0.45, Math.max(215, sideDragStart.width + delta));
+  const width = Math.min(maxW, Math.max(215, sideDragStart.width + delta));
   pendingSideWidth = width;
   document.body.style.setProperty("--side",width+"px");
   sideGrip.ownerDocument.body.style.setProperty("--side",width+"px");
@@ -2792,9 +2799,13 @@ gitSideGrip.onpointerdown = e => {
 gitSideGrip.onpointermove = e => {
   if (!gitSideGrip.hasPointerCapture(e.pointerId) || !gitSideDragStart) return;
   const rect = $("workspaceShell").getBoundingClientRect();
+  const sb = $("sidebar");
+  const otherW = sb && !sb.hidden && sb.parentElement === $("workspaceShell") ? sb.getBoundingClientRect().width : 0;
+  const minWs = Math.min(260, rect.width * 0.28);
+  const maxW = Math.max(215, Math.min(rect.width * 0.45, rect.width - otherW - minWs));
   const isGitLeft = $("gitSideHost").dataset.side === "left";
   const delta = isGitLeft ? e.clientX - gitSideDragStart.x : gitSideDragStart.x - e.clientX;
-  const width = Math.min(rect.width * 0.45, Math.max(215, gitSideDragStart.width + delta));
+  const width = Math.min(maxW, Math.max(215, gitSideDragStart.width + delta));
   pendingGitSideWidth = width;
   document.body.style.setProperty("--git-side", width + "px");
   if (!gitSideDrawFrame) {
@@ -2918,11 +2929,12 @@ function floatEditor(doc) {
   observer.observe(theme, {childList:true, subtree:true, characterData:true});
   const parent = $("editor");
   parent.append(host);
-  root.append(sheet, copy, editorHost);
+  root.append(sheet, copy, editorHost, diffHost);
   ed.layout();
+  diffEd?.layout();
   return () => {
     observer.disconnect();
-    parent.append(editorHost);
+    parent.append(editorHost, diffHost);
     host.remove();
     // Drop any animation frame still queued on the closing popup window so
     // Monaco's View resumes scheduling paints on the main window.
@@ -2933,6 +2945,7 @@ function floatEditor(doc) {
     }
     ed.layout();
     ed.render(true);
+    diffEd?.layout();
   };
 }
 let windowNumber = 1;
@@ -2974,6 +2987,7 @@ function layoutDialog() {
     targets.length ? "停靠" : "", d => {
       if (d.pane === d.target) throw Error("请选择另一个目标区域");
       if (d.pane === "git" && !w) throw Error("请先打开工程");
+      if (d.pane === "git" && gitDock !== "workspace") setGitDock("workspace");
       dock.move(d.pane,d.target,d.direction);
     });
   const picker = dialog.querySelector<HTMLSelectElement>("[name=pane]");
@@ -2981,6 +2995,7 @@ function layoutDialog() {
 }
 dock = createDock({
   icons: ICONS, button:btn, notify, attachWindow,
+  isPinned: (id) => id === "git" && gitDock !== "workspace" && isGitShown(),
   shellZone(e, id) {
     const shell = $("workspaceShell");
     const sb = $("sidebar"), gh = $("gitSideHost"), gp = $("gitPane");

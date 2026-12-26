@@ -137,7 +137,9 @@ export function applyWorkbenchTheme(
   document.body.classList.toggle("dark", dark);
   document.body.classList.toggle("ocean", ocean);
   document.body.classList.toggle("left", left);
-  for (const doc of childDocs) doc.body.className = "floating " + document.body.className;
+  for (const doc of childDocs) {
+    doc.body.className = "floating " + document.body.className.replace(/\bdraggingPane\b/g, "").trim();
+  }
   const css = getComputedStyle(document.body);
   const color = (name: string) => css.getPropertyValue(name).trim().replace(/^#/, "").toUpperCase();
   monaco.editor.defineTheme("desk", {

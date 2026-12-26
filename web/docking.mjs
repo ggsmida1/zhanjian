@@ -24,7 +24,7 @@ const box = (element, r) =>
 const node = (tag, cls) => Object.assign(document.createElement(tag), { className: cls });
 
 // Panes are long-lived DOM nodes. Only split handles and tab strips are rebuilt.
-export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide, shellZone, shellDrop }) {
+export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide, shellZone, shellDrop, isPinned }) {
   const area = document.getElementById("workspace"),
     shell = document.getElementById("workspaceShell") || area,
     chrome = document.getElementById("dockChrome");
@@ -166,7 +166,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     for (const el of nav.querySelectorAll("[data-drag]")) {
       const id = el.dataset.drag;
       el.classList.toggle("on", id === scene);
-      el.classList.toggle("pinned", visible(id) && id !== scene);
+      el.classList.toggle("pinned", (visible(id) || !!isPinned?.(id)) && id !== scene);
       el.setAttribute("aria-pressed", String(id === scene));
     }
   }
@@ -175,6 +175,10 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     changed();
   }
   function cancel() {
+    if (dragFrame) {
+      cancelAnimationFrame(dragFrame);
+      dragFrame = 0;
+    }
     if (gesture?.el.hasPointerCapture(gesture.pointer)) gesture.el.releasePointerCapture(gesture.pointer);
     gesture = null;
     hint.hidden = true;
@@ -333,7 +337,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       const doc = win.document,
         pane = elements.get(id);
       doc.title = names[id] + " · Workbench";
-      doc.body.className = "floating " + document.body.className;
+      doc.body.className = "floating " + document.body.className.replace(/\bdraggingPane\b/g, "").trim();
       const top = node("div", "dockStrip floatTitle");
       top.innerHTML =
         icons[symbols[id]] +
