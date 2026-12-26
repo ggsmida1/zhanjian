@@ -339,6 +339,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         closeGitPopup(true);
         return;
       }
@@ -547,8 +548,10 @@ export function createGitPopups(deps: GitPopupsDeps) {
         const on = !b.ref && b.name === current;
         const row =
           '<button type="button" class="row' +
-          (on ? " on" : "") +
-          '" title="' +
+          (on ? " on chosen" : "") +
+          '"' +
+          (on ? ' aria-current="true"' : "") +
+          ' title="' +
           esc(label) +
           '" data-branch="' +
           i +

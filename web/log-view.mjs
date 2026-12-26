@@ -684,7 +684,7 @@ export function createLogView(
   });
   output.onclick = (e) => {
     if (root.ownerDocument.getSelection()?.toString()) return;
-    const row = e.target.closest("[data-row]");
+    const row = e.target?.closest?.("[data-row]");
     if (row && target) {
       const idx = +row.dataset.row;
       const line = idx < entries.length ? entries[idx] : carryLine;
@@ -693,7 +693,7 @@ export function createLogView(
   };
   if (issueList) {
     issueList.onclick = (e) => {
-      const row = e.target.closest("[data-issue-index]");
+      const row = e.target?.closest?.("[data-issue-index]");
       if (row && target?.issues) {
         const idx = +row.dataset.issueIndex;
         const item = target.issues[idx];
@@ -724,7 +724,7 @@ export function createLogView(
     }
   });
   root.addEventListener("focusin", (e) => {
-    if (e.target.closest("#send,.logFilter,.serialTerm,.serialQuick,.serialScratch")) invalidate();
+    if (e.target?.closest?.("#send,.logFilter,.serialTerm,.serialQuick,.serialScratch")) invalidate();
   });
   if (serial && noteSection && scratch) {
     const setDrop = (on) => scratch.classList.toggle("dropActive", on);

@@ -57,7 +57,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     side.box.onchange = e => select(side, Number(e.target.value), e.target.checked);
     side.box.addEventListener("pointerdown", e => startDrag(e, side));
     side.box.onclick = e => {
-      const row = e.target.closest("button[data-index]");
+      const row = e.target?.closest?.("button[data-index]");
       if (!row) return;
       const i = +row.dataset.index;
       const entry = side.items[i];
@@ -166,7 +166,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     if (x?.host && outside(event, doc)) dragOut(x, [join(x.root, path)]).catch(notify);
   }
   function startDrag(e, side) {
-    const row = e.target.closest("button[data-index]");
+    const row = e.target?.closest?.("button[data-index]");
     if (!row || !e.isPrimary || e.button !== 0 || e.pointerType === "touch" || !workspace?.host) return;
     const box = side.box, doc = box.ownerDocument, other = sides[1-side.id], x = workspace;
     const i = +row.dataset.index, selected = side.selected.has(i);

@@ -177,7 +177,7 @@ export function createGitPanel({
   }
   el("list").addEventListener("pointerdown", event => {
     const info = el("gitInfo");
-    if (!event.isPrimary || event.button || !info || !event.target.closest("button, summary")) return;
+    if (!event.isPrimary || event.button || !info || !event.target?.closest?.("button, summary")) return;
     clearPress();
     let finish;
     const done = new Promise(resolve => { finish = resolve; });
@@ -306,10 +306,10 @@ export function createGitPanel({
   const cancelHover = () => clearTimeout(hoverTimer);
   el("list").addEventListener("pointerdown", cancelHover, true);
   el("list").addEventListener("pointerout", event => {
-    if (!event.target.closest("button")?.contains(event.relatedTarget)) cancelHover();
+    if (!event.target?.closest?.("button")?.contains(event.relatedTarget)) cancelHover();
   });
   el("list").addEventListener("pointerover", event => {
-    const row = event.target.closest("button[data-action]");
+    const row = event.target?.closest?.("button[data-action]");
     if (!row || row.contains(event.relatedTarget) || event.buttons || event.pointerType !== "mouse") return;
     cancelHover();
     const {x, g} = activeHost || {};

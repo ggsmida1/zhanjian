@@ -851,7 +851,8 @@ function switchTo(x, save = true) {
     active = tasks.find(t=>identity(t)===identity(x));
   }
   releaseIdleProjects();
-  const savedSide = read("workspaceSides", {})[identity(w)];
+  const rawSides = read("workspaceSides", {});
+  const savedSide = rawSides && typeof rawSides === "object" && !Array.isArray(rawSides) ? rawSides[identity(w)] : undefined;
   // Older versions stored Git as a file-tree tab. Restore it in its own scene.
   w.side ??= savedSide === "" ? "" : "tree";
   side = w.side;
@@ -1607,7 +1608,8 @@ function setGitDock(nextDock, opts: { tab?: string; open?: boolean } = {}) {
 function saveWorkspaceSide() {
   if (!w) return;
   w.side = side;
-  const sides = read("workspaceSides", {});
+  const rawSides = read("workspaceSides", {});
+  const sides = rawSides && typeof rawSides === "object" && !Array.isArray(rawSides) ? rawSides : {};
   const saved = isGitShown() && (dock.scene === "git" || gitDock !== "workspace") ? "git" : w.side;
   if (sides[identity(w)] !== saved) {
     sides[identity(w)] = saved;
@@ -2081,6 +2083,7 @@ async function action(a, v = "", trigger = null) {
     shell = sessions.find(s => s.id === b.shellId && s.key === identity(w) && !s.closing) ?? null;
     dock.restore(b.layout);
     if (!shell && dock.visible("shell")) dock.hide("shell", true);
+    if (gitDock !== "workspace" && !dock.floating("git") && dock.visible("git")) dock.hide("git", true);
     if (b.previewPath) {
       await openFile(b.previewPath, { preview: b.reopenAsPreview, loaded: data });
     } else if (b.file && w.tabs.includes(b.file)) {

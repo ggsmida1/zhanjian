@@ -3637,3 +3637,46 @@ test("wave-38 #gitPopup .chosen highlights current Outline symbol & active Repo 
   const marginTop = await sel.evaluate((el) => getComputedStyle(el).marginTop);
   assert.equal(marginTop, "0px", "inline dialog label.line > select must have 0px margin-top");
 });
+
+test("wave-39 pickBranch Enter with empty query keeps current branch (even when not first) & Back after gitDock change does not resurrect ghost #gitPane", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [] };
+    mock.localBranches = {
+      ".": [
+        { name: "alpha", revision: "a".repeat(40) },
+        { name: "main", revision: "b".repeat(40) },
+      ],
+    };
+  });
+
+  // 1. Open branch picker where 'main' (current) is second; verify .chosen + aria-current, Enter closes without switching to 'alpha'
+  await click("git");
+  await p.locator("#gitList .gitBranch").click();
+  const currentRow = p.locator('#gitPopup .gitChoices button.on.chosen');
+  await currentRow.waitFor();
+  assert.equal(await currentRow.getAttribute("aria-current"), "true");
+  assert.ok((await currentRow.innerText()).includes("main"));
+  await p.keyboard.press("Enter");
+  assert.equal(await p.locator("#gitPopup").count(), 0, "Enter on empty branch picker should close popup");
+  const switchCalls = await p.evaluate(() => mock.calls.filter((c) => c.op === "switch").length);
+  assert.equal(switchCalls, 0, "pressing Enter on empty branch picker must NOT switch to 'alpha'");
+
+  // 2. Record a Back entry while in workspace Git, then drag Git to right-outer, then press Alt+Left -> #gitPane must stay hidden
+  await p.locator('#list [data-action="file"][data-value="a.c"]').click();
+  await p.locator('#list [data-action="file"][data-value="b.c"]').click();
+  const sb = await p.locator("#sidebar").boundingBox();
+  const gitDrag = p.locator('#tools [data-drag="git"]');
+  const gBox = await gitDrag.boundingBox();
+  await p.mouse.move(gBox.x + gBox.width / 2, gBox.y + gBox.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(sb.x + sb.width * 0.85, sb.y + sb.height * 0.5, { steps: 6 });
+  await p.mouse.up();
+  await p.locator("#gitSideHost:not([hidden])").waitFor();
+  await p.keyboard.press("Alt+ArrowLeft");
+  await p.waitForTimeout(120);
+  assert.equal(await p.locator("#gitPane").isHidden(), true, "Alt+Left Back after switching gitDock must not resurrect ghost #gitPane");
+});
