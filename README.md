@@ -47,10 +47,11 @@ npm run build
 从仓库根目录运行回归。浏览器测试需要本机 Chrome，且 Node 能解析 `playwright-core`。它使用模拟的 Tauri 接口。Rust 构建和测试在缓存齐全时可附加 `--offline`。
 
 ```powershell
+python scripts/bundle-host.py --check
 npm run ui
 python -m unittest discover tests -v
 cargo test --locked --features custom-protocol -- --test-threads=1
-node --test tests/ui.cjs tests/layout.mjs tests/diagnostic.mjs tests/log.mjs tests/git-cache.mjs tests/git-gutter.mjs tests/outline.mjs tests/serial-format.mjs
+node --test --test-concurrency=4 tests/ui/*.test.cjs tests/layout.mjs tests/diagnostic.mjs tests/log.mjs tests/git-cache.mjs tests/git-gutter.mjs tests/outline.mjs tests/serial-format.mjs
 ```
 
 文件树和标签使用 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) 的图标。构建时内嵌 SVG，常见 BSP 文件名与目录映射见 [file-icons.mjs](web/file-icons.mjs)。发布时将 `ui/Material-Icon-Theme-LICENSE.txt` 与字体许可一同放入程序目录。

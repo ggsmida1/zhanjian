@@ -151,6 +151,7 @@ def pulse():
 pt=threading.Thread(target=pulse,daemon=True)
 pt.start()
 with open(folder/'output','ab',buffering=0) as log:
+    job=None
     try:
         cmd=sys.stdin.buffer.read().decode()
         args=['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',
@@ -158,10 +159,28 @@ with open(folder/'output','ab',buffering=0) as log:
         proc=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
                               start_new_session=os.name!='nt',
                               creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if os.name=='nt':
+            try:
+                import ctypes
+                k32=ctypes.windll.kernel32
+                k32.CreateJobObjectW.restype=ctypes.c_void_p
+                k32.CreateJobObjectW.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p]
+                k32.AssignProcessToJobObject.argtypes=[ctypes.c_void_p,ctypes.c_void_p]
+                k32.TerminateJobObject.argtypes=[ctypes.c_void_p,ctypes.c_uint]
+                k32.CloseHandle.argtypes=[ctypes.c_void_p]
+                h=k32.CreateJobObjectW(None,None)
+                if h and k32.AssignProcessToJobObject(h,int(proc._handle)):
+                    job=(k32,h)
+                elif h:
+                    k32.CloseHandle(h)
+            except Exception:
+                job=None
         record('pid',{'runner':os.getpid(),'child':proc.pid,'pgid':proc.pid if os.name!='nt' else None})
         if (folder/'stopped').exists():
             try:
                 if os.name=='nt':
+                    if job:
+                        job[0].TerminateJobObject(job[1],1)
                     subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
                                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
@@ -171,6 +190,11 @@ with open(folder/'output','ab',buffering=0) as log:
                 pass
         code=proc.wait()
         if (folder/'stopped').exists():
+            if job:
+                try:
+                    job[0].TerminateJobObject(job[1],1)
+                except Exception:
+                    pass
             log.write('\n[Workbench] 构建已手动停止\n'.encode('utf8'))
             if code==0:
                 code=-15
@@ -178,6 +202,11 @@ with open(folder/'output','ab',buffering=0) as log:
         log.write(str(e).encode())
         code=127
     finally:
+        if job:
+            try:
+                job[0].CloseHandle(job[1])
+            except Exception:
+                pass
         try:
             (folder/'pid').unlink()
         except OSError:

@@ -1,0 +1,570 @@
+import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
+import { $, base, btn, cap, esc, fill, item, put } from "./dom.ts";
+import { commitSources, matchAncestor } from "./git.mjs";
+import { patchTarget } from "./git-popups.ts";
+import { api } from "./ipc.ts";
+
+export function uniqueSourceLine(model: monaco.editor.ITextModel, expected: string): number {
+  if (!expected.trim()) return 0;
+  let match = 0;
+  const count = model.getLineCount();
+  for (let n = 1; n <= count; n++) {
+    if (model.getLineContent(n) !== expected) continue;
+    if (match) return 0;
+    match = n;
+  }
+  return match;
+}
+
+export interface GitViewsDeps {
+  ed: monaco.editor.IStandaloneCodeEditor;
+  getDiffEd: () => monaco.editor.IStandaloneDiffEditor | null;
+  getWorkspace: () => any;
+  getTabSeq: () => number;
+  nextTabRequest: () => number;
+  getDock: () => any;
+  getGitFullDiff: () => boolean;
+  setGitFullDiff: (v: boolean) => void;
+  langForPath: (path: string) => string;
+  project: (x: any) => string;
+  openGitPopup: (
+    x: any,
+    g: any,
+    button: HTMLElement | null,
+    placeholder: string,
+    file?: any,
+    restoreFocus?: (() => void) | null,
+  ) => any;
+  pickCommitFile: (f: any) => void;
+  setSourceGutter: (f: any, diff: string) => void;
+  syncSourceGutter: (x: any, f: any, r?: any) => Promise<void>;
+  disposeFullDiff: (f: any) => void;
+  forgetFile: (f: any) => void;
+  renderCrumb: (f: any) => void;
+  rememberFile: () => void;
+  openFile: (path: string, opts?: Record<string, any>) => Promise<any>;
+  showFile: (f: any) => void;
+  head: () => void;
+  footer: () => void;
+  notify: (e: unknown, background?: boolean) => void;
+}
+
+export function createGitViews(deps: GitViewsDeps) {
+  const {
+    ed,
+    getDiffEd,
+    getWorkspace,
+    getTabSeq,
+    nextTabRequest,
+    getDock,
+    getGitFullDiff,
+    setGitFullDiff,
+    langForPath,
+    project,
+    openGitPopup,
+    pickCommitFile,
+    setSourceGutter,
+    syncSourceGutter,
+    disposeFullDiff,
+    forgetFile,
+    renderCrumb,
+    rememberFile,
+    openFile,
+    showFile,
+    head,
+    footer,
+    notify,
+  } = deps;
+
+  async function resolveFileRepo(
+    x: any,
+    filePath: string,
+  ): Promise<{ repoPath: string; relFile: string }> {
+    const known = x.git?.repos?.length
+      ? new Set<string>(x.git.repos.map((r: any) => r.path))
+      : null;
+    let repoPath: string | null = known ? matchAncestor(known, filePath) : null;
+    if (!repoPath) {
+      x.repoHints ??= new Map();
+      if (x.repoHints.has(filePath)) {
+        repoPath = x.repoHints.get(filePath);
+      } else {
+        const found = await api(x, "repos", "", { hints: [filePath] });
+        repoPath = matchAncestor(new Set(found?.dirs || []), filePath) || "";
+        x.repoHints.set(filePath, repoPath);
+      }
+    }
+    if (!repoPath) throw Error("当前文件不在已识别的 Git 仓库内");
+    const relFile = repoPath === "." ? filePath : filePath.slice(repoPath.length + 1);
+    return { repoPath, relFile };
+  }
+
+  async function openFileCommit(
+    x: any,
+    repoPath: string,
+    commitId: string,
+    relFile: string | null = null,
+  ): Promise<void> {
+    const seq = nextTabRequest();
+    const label =
+      commitId.slice(0, 8) +
+      " · " +
+      (relFile ? base(relFile) : repoPath === "." ? project(x) : repoPath);
+    const payload = relFile ? { commit: commitId, file: relFile } : { commit: commitId };
+    const text = await api(x, "show", repoPath, payload);
+    if (x !== getWorkspace() || seq !== getTabSeq()) return;
+    preview(x, label, text, seq, x.git, repoPath, commitSources(text, repoPath), {
+      commit: commitId,
+    });
+  }
+
+  async function openFileHistory(x: any, f: any, button: HTMLElement | null): Promise<void> {
+    if (!x || !f?.path || f.repo || f.problem || f.externalLink) return;
+    const pop = openGitPopup(x, x.git, button, "筛选本文件提交历史", f);
+    if (!pop) return;
+    const { input, list, hint, valid } = pop;
+    hint.textContent = "正在读取文件提交历史…";
+    let repoPath = "";
+    let relFile = "";
+    let rows: string[][] = [];
+    let more = false;
+    let tip = "";
+    let loadingMore = false;
+    function render() {
+      if (!valid()) return;
+      const term = input.value.trim().toLowerCase();
+      const visible = rows.filter((r) => !term || r.join(" ").toLowerCase().includes(term));
+      list.innerHTML =
+        visible
+          .map((r) =>
+            item(
+              "fileHistoryCommit",
+              r[3] || "(无提交说明)",
+              r[0].slice(0, 8) + " · " + r[1] + " · " + r[2],
+              "History",
+              JSON.stringify([repoPath, r[0], relFile]),
+            ),
+          )
+          .join("") +
+          (more && !term
+            ? btn("fileHistoryMore", loadingMore ? "正在加载…" : "加载更多历史", "ChevronDown", "row")
+            : "") || cap(rows.length ? "没有匹配的提交" : "该文件尚无提交记录");
+      const moreBtn = list.querySelector('[data-action="fileHistoryMore"]') as HTMLButtonElement | null;
+      if (moreBtn) {
+        moreBtn.disabled = loadingMore;
+        moreBtn.onclick = async (e) => {
+          e.stopPropagation();
+          if (loadingMore || !more || !valid()) return;
+          loadingMore = true;
+          render();
+          try {
+            const next = await api<string[]>(x, "history", repoPath, {
+              file: relFile,
+              limit: 41,
+              skip: rows.length,
+              tip,
+            });
+            if (!valid()) return;
+            more = next.length > 40;
+            rows = rows.concat(
+              next.slice(0, 40).map((s) => {
+                const cols = s.split("\t");
+                return [cols[0], cols[1], cols[2], cols.slice(3).join(" ")];
+              }),
+            );
+            hint.textContent = relFile + " · 已加载 " + rows.length + " 条提交";
+          } catch (err: any) {
+            if (valid()) hint.textContent = "加载失败 · " + (err?.message || err);
+          } finally {
+            loadingMore = false;
+            render();
+          }
+        };
+      }
+    }
+    input.oninput = render;
+    try {
+      const resolved = await resolveFileRepo(x, f.path);
+      if (!valid()) return;
+      repoPath = resolved.repoPath;
+      relFile = resolved.relFile;
+      const raw = await api<string[]>(x, "history", repoPath, { file: relFile, limit: 41 });
+      if (!valid()) return;
+      more = raw.length > 40;
+      rows = raw.slice(0, 40).map((s) => {
+        const cols = s.split("\t");
+        return [cols[0], cols[1], cols[2], cols.slice(3).join(" ")];
+      });
+      tip = rows[0]?.[0] || "";
+      hint.textContent =
+        relFile +
+        " · " +
+        (rows.length ? "共 " + rows.length + (more ? "+" : "") + " 条提交" : "尚无提交记录");
+      render();
+    } catch (err: any) {
+      if (valid()) {
+        hint.textContent = String(err?.message || err);
+        list.innerHTML = cap("无法读取文件提交历史");
+      }
+    }
+  }
+
+  function clearBlameDecorations(f: any): void {
+    if (f?.m && f.blameIds?.length) {
+      f.blameIds = f.m.deltaDecorations(f.blameIds, []);
+    }
+  }
+
+  function renderBlame(f: any): void {
+    const bar = $("blameBar");
+    if (!bar) return;
+    if (!f || !f.blameOn || !f.m || f.problem || f !== getWorkspace()?.file) {
+      clearBlameDecorations(f);
+      bar.hidden = true;
+      bar.innerHTML = "";
+      return;
+    }
+    bar.hidden = false;
+    if (f.blameLoading) {
+      clearBlameDecorations(f);
+      bar.innerHTML =
+        ICONS.GitGraph +
+        "<span>正在加载 Git Blame 归责信息…</span>" +
+        fill +
+        btn("closeBlame", "", "X", "", "关闭 Blame");
+      return;
+    }
+    if (!f.blame || !f.blame.lines?.length) {
+      clearBlameDecorations(f);
+      bar.innerHTML =
+        ICONS.GitGraph +
+        "<span>当前文件暂无 Git Blame 数据</span>" +
+        fill +
+        btn("closeBlame", "", "X", "", "关闭 Blame");
+      return;
+    }
+    const line = ed.getPosition()?.lineNumber || 1;
+    const idx = f.blame.lines[line - 1];
+    const entry = idx != null ? f.blame.commits[idx] : null;
+    if (!entry) {
+      clearBlameDecorations(f);
+      bar.innerHTML =
+        ICONS.GitGraph +
+        "<span>第 " +
+        line +
+        " 行 · 尚未提交或超出基线范围</span>" +
+        fill +
+        btn("closeBlame", "", "X", "", "关闭 Blame");
+      return;
+    }
+    const [hash, author, date, summary] = entry;
+    const short = hash.slice(0, 8);
+    const inlineText =
+      "   · " + (author || "未知作者") + " · " + (date || "") + (summary ? " · " + summary : "");
+    const maxCol = f.m.getLineMaxColumn(Math.min(line, f.m.getLineCount()));
+    f.blameIds = f.m.deltaDecorations(f.blameIds || [], [
+      {
+        range: new monaco.Range(line, maxCol, line, maxCol),
+        options: {
+          after: { content: inlineText, inlineClassName: "blameInline" },
+          stickiness: monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
+        },
+      },
+    ]);
+    bar.innerHTML =
+      ICONS.GitGraph +
+      btn(
+        "blameCommit",
+        short,
+        "",
+        "blameHash",
+        "查看提交 " + short + " 详情",
+        JSON.stringify([f.blame.repoPath, hash, f.blame.relFile]),
+      ) +
+      "<span>" +
+      esc((author || "未知作者") + (date ? " · " + date : "")) +
+      "</span>" +
+      '<span class="blameSummary ellipsis" title="' +
+      esc(summary || "") +
+      '">' +
+      esc(summary || "(无提交说明)") +
+      "</span>" +
+      fill +
+      (f.dirty ? '<span class="blameNote">有未保存修改</span>' : "") +
+      btn("closeBlame", "", "X", "", "关闭 Blame");
+  }
+
+  async function loadFileBlame(x: any, f: any): Promise<void> {
+    const seq = (f.blameSeq = (f.blameSeq || 0) + 1);
+    f.blameLoading = true;
+    if (x === getWorkspace() && x.file === f) {
+      renderCrumb(f);
+      renderBlame(f);
+    }
+    try {
+      const { repoPath, relFile } = await resolveFileRepo(x, f.path);
+      const data = await api(x, "blame", repoPath, { file: relFile });
+      if (f.blameSeq !== seq || !f.blameOn) return;
+      f.blame = { ...data, repoPath, relFile, hash: f.hash };
+    } catch (err: any) {
+      if (f.blameSeq !== seq) return;
+      f.blameOn = false;
+      notify(err?.message || String(err));
+    } finally {
+      if (f.blameSeq === seq) {
+        f.blameLoading = false;
+        if (x === getWorkspace() && x.file === f) {
+          renderCrumb(f);
+          renderBlame(f);
+        }
+      }
+    }
+  }
+
+  async function toggleFileBlame(x: any, f: any): Promise<void> {
+    if (!x || !f?.path || f.repo || f.problem || f.externalLink) return;
+    if (f.blameOn) {
+      f.blameSeq = (f.blameSeq || 0) + 1;
+      f.blameOn = false;
+      f.blameLoading = false;
+      clearBlameDecorations(f);
+      renderCrumb(f);
+      renderBlame(f);
+      return;
+    }
+    f.blameOn = true;
+    if (f.blame && f.blame.hash === f.hash) {
+      f.blameLoading = false;
+      renderCrumb(f);
+      renderBlame(f);
+      return;
+    }
+    return loadFileBlame(x, f);
+  }
+
+  async function gitSource(f: any, picked: any = null): Promise<void> {
+    const w = getWorkspace();
+    const diffEd = getDiffEd();
+    const inFullDiff = !!(f.fullDiffActive && diffEd);
+    const cursor = inFullDiff
+      ? diffEd!.getModifiedEditor().getPosition()?.lineNumber || 1
+      : ed.getPosition()!.lineNumber;
+    const { files, blocks, staged } = f.source;
+    let block = picked;
+    if (files && !block) {
+      block = blocks.find(
+        (b: any) => b.stat === cursor || (cursor >= b.start && cursor <= b.end),
+      );
+      if (block && !block.path) {
+        notify("此项没有可跳转的文本源码");
+        return;
+      }
+      if (!block && files.length > 1) {
+        pickCommitFile(f);
+        return;
+      }
+      block ??= files[0];
+    }
+    const path = block?.path || f.source.path;
+    const target = inFullDiff
+      ? {
+          line: cursor,
+          expected: f.fullDiff?.modified
+            ? f.fullDiff.modified.getLineContent(
+                Math.min(cursor, f.fullDiff.modified.getLineCount()),
+              )
+            : null,
+        }
+      : patchTarget(f.m, cursor, block);
+    const existing = w.tabs.find((tab: any) => tab.path === path);
+    try {
+      const opened = await openFile(path, { track: true });
+      if (!opened || getWorkspace().file?.path !== path || !target) return;
+    } catch (error: any) {
+      if (!files) throw error;
+      notify(
+        "当前工作区无法打开 " +
+          path +
+          "，文件可能已移动或删除。\n" +
+          (error?.message || error),
+      );
+      return;
+    }
+    const curW = getWorkspace();
+    let { line, expected } = target;
+    const model = curW.file.m;
+    if (existing?.dirty || existing?.busy) {
+      notify("已打开现有草稿，保留原光标位置");
+      return;
+    }
+    if (!files && !staged) {
+      curW.file.gutter = { repo: f.repo, name: f.gitMark.name, version: f.source.version };
+      setSourceGutter(curW.file, f.m.getValue());
+      syncSourceGutter(curW, curW.file);
+    }
+    if (
+      expected !== null &&
+      (line > model.getLineCount() || model.getLineContent(line) !== expected)
+    ) {
+      if (!files) {
+        notify(
+          staged
+            ? "工作区与暂存区内容不同，已打开文件，请核对位置"
+            : "源码与差异内容不同，请刷新后核对位置",
+        );
+        return;
+      }
+      // A later commit may have shifted the same line. Only move to an exact, unique match.
+      const match = uniqueSourceLine(model, expected);
+      if (match) line = match;
+      else notify("工作区与该提交的内容不同，已按原行号定位，请核对位置");
+    }
+    const pos = model.validatePosition({ lineNumber: line, column: 1 });
+    ed.setPosition(pos);
+    ed.revealPositionInCenter(pos);
+    footer();
+    if (expected === null) notify("该行已删除，已定位到工作区的相邻位置");
+  }
+
+  function stepGitDiff(step: number): void {
+    const diffEd = getDiffEd();
+    if (!getWorkspace()?.file?.fullDiffActive || !diffEd) return;
+    diffEd.goToDiff(step < 0 ? "previous" : "next");
+    diffEd.getModifiedEditor().focus();
+    footer();
+  }
+
+  async function loadFullDiff(x: any, f: any, targetLine = 0): Promise<void> {
+    if (!x || !f?.diffOpts) return;
+    const opts = f.diffOpts;
+    if (!f.fullDiff) {
+      const seq = ++f.fullDiffSeq || (f.fullDiffSeq = 1);
+      const data = await api(x, "diff", opts.repo, {
+        stage: opts.stage,
+        name: opts.name,
+        old: opts.old,
+        state: opts.state,
+        full: true,
+      });
+      if (x !== getWorkspace() || !x.tabs.includes(f) || f.fullDiffSeq !== seq) return;
+      const lang = langForPath(opts.path);
+      f.fullDiff = {
+        original: monaco.editor.createModel(String(data?.original ?? ""), lang),
+        modified: monaco.editor.createModel(String(data?.modified ?? ""), lang),
+        originalLabel: data?.originalLabel || (opts.stage ? "HEAD" : "暂存区"),
+        modifiedLabel: data?.modifiedLabel || (opts.stage ? "暂存区" : "工作区"),
+      };
+    }
+    f.fullDiffActive = true;
+    const curW = getWorkspace();
+    if (curW === x && curW.file === f) {
+      showFile(f);
+      const mod = getDiffEd()!.getModifiedEditor();
+      const firstHunkLine = targetLine || patchTarget(f.m, 1)?.line || 1;
+      const pos = f.fullDiff.modified.validatePosition({ lineNumber: firstHunkLine, column: 1 });
+      mod.setPosition(pos);
+      mod.revealPositionInCenter(pos);
+      mod.focus();
+      footer();
+    }
+  }
+
+  async function toggleFullDiff(): Promise<void> {
+    const w = getWorkspace();
+    const f = w?.file;
+    if (!f?.diffOpts) return;
+    if (f.fullDiffActive) {
+      setGitFullDiff(false);
+      put("gitFullDiff", false);
+      f.fullDiffActive = false;
+      showFile(f);
+      ed.focus();
+      return;
+    }
+    setGitFullDiff(true);
+    put("gitFullDiff", true);
+    const targetLine = patchTarget(f.m, ed.getPosition()?.lineNumber || 1)?.line || 0;
+    try {
+      await loadFullDiff(w, f, targetLine);
+    } catch (err: any) {
+      setGitFullDiff(false);
+      put("gitFullDiff", false);
+      f.fullDiffActive = false;
+      notify("无法打开全文对比：" + (err?.message || err));
+    }
+  }
+
+  function preview(
+    x: any,
+    title: string,
+    text: string,
+    seq: number,
+    g: any,
+    repo: string,
+    source: any = null,
+    gitMark: any = null,
+    unverified = false,
+    diffOpts: any = null,
+  ): any {
+    const w = getWorkspace();
+    if (x !== w || seq !== getTabSeq() || x.git !== g) return;
+    if (w.file?.path) rememberFile();
+    // Only the disposable read-only Git tab can share its model. setValue
+    // clears its previous decorations and undo history, unlike an edit.
+    const index = x.tabs.findIndex(
+      (t: any) => t.preview && !t.path && t.ro && t.m?.getLanguageId() === "git-patch",
+    );
+    const model = x.tabs[index]?.m;
+    const content = text || "没有可显示的文本差异";
+    if (model) model.setValue(content);
+    const f = {
+      title,
+      repo,
+      source,
+      gitMark,
+      diffOpts,
+      unverified,
+      ro: true,
+      preview: true,
+      m: model || monaco.editor.createModel(content, "git-patch"),
+    };
+    // Git snapshots cannot be recreated by reading a source file.
+    if (index >= 0) {
+      const [previous] = x.tabs.splice(index, 1, f);
+      disposeFullDiff(previous);
+      forgetFile(previous);
+      head();
+    } else x.tabs.push(f);
+    const dock = getDock();
+    if (!dock.visible("source")) dock.show("source");
+    showFile(f);
+    if (model) {
+      ed.setPosition({ lineNumber: 1, column: 1 });
+      ed.setScrollPosition({ scrollLeft: 0, scrollTop: 0 });
+    }
+    if (diffOpts && getGitFullDiff() && !unverified) {
+      loadFullDiff(x, f).catch((err: any) => {
+        const curW = getWorkspace();
+        if (curW === x && curW.file === f) {
+          notify("全文对比加载失败，已保留差异片段：" + (err?.message || err));
+        }
+      });
+    }
+    return f;
+  }
+
+  return {
+    resolveFileRepo,
+    openFileCommit,
+    openFileHistory,
+    clearBlameDecorations,
+    renderBlame,
+    loadFileBlame,
+    toggleFileBlame,
+    gitSource,
+    stepGitDiff,
+    loadFullDiff,
+    toggleFullDiff,
+    preview,
+  };
+}

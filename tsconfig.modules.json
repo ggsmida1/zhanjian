@@ -27,6 +27,8 @@
     "web/build-manager.ts",
     "web/terminal-manager.ts",
     "web/serial-manager.ts",
-    "web/git-popups.ts"
+    "web/git-popups.ts",
+    "web/git-views.ts",
+    "web/tree-panel.ts"
   ]
 }

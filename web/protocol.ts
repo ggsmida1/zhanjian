@@ -119,10 +119,6 @@ declare global {
 
   interface Window {
     __TAURI__: { core: TauriCore };
-    MonacoEnvironment?: {
-      globalAPI?: boolean;
-      getWorker?: () => Worker;
-    };
     requestExit?: () => void;
     workbenchDrop?: (...args: any[]) => void;
   }

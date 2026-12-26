@@ -17,12 +17,12 @@
 
 | 模块 | 职责 | 开发入口 |
 |---|---|---|
-| WebView2 界面 | 管理工程、标签、Git 审查、搜索、导航和输入目标。Monaco 显示源码，xterm.js 显示终端 | [app.ts](../web/app.ts)、[git.mjs](../web/git.mjs)、[diagnostic.mjs](../web/diagnostic.mjs)、[log.mjs](../web/log.mjs) |
-| Tauri 2 宿主 | 接收 IPC，分派阻塞操作，管理 Windows 伪终端、串口与退出 | [main.rs](../src/main.rs) 中的 `api`、`connect`、`io` |
-| Rust 进程与队列 | 启动本机 Python 或系统 OpenSSH，管理请求预算、复用、取消和子进程回收 | [remote.rs](../src/remote.rs) 中的 `dispatch`、`dispatch_git`、`Search`、`Pipe`、`run_helper` |
-| 源码所在主机 | 校验路径，执行目录、文件、搜索、Git 和构建操作 | [host.py](../src/host.py) 中的 `respond`、`handle` |
+| WebView2 界面 | 管理工程、标签、Git 审查、搜索、导航和输入目标。Monaco 显示源码，xterm.js 显示终端 | [app.ts](../web/app.ts) 编排主状态；深度模块见 [dom.ts](../web/dom.ts)（含 `patchKeyedList`）、[ipc.ts](../web/ipc.ts)、[protocol.ts](../web/protocol.ts)、[editor-theme.ts](../web/editor-theme.ts)、[project-menu.ts](../web/project-menu.ts)、[diagnostics-modal.ts](../web/diagnostics-modal.ts)、[search-panel.ts](../web/search-panel.ts)、[build-manager.ts](../web/build-manager.ts)、[terminal-manager.ts](../web/terminal-manager.ts)、[serial-manager.ts](../web/serial-manager.ts)、[git-popups.ts](../web/git-popups.ts)、[git-views.ts](../web/git-views.ts)、[tree-panel.ts](../web/tree-panel.ts)、[git.mjs](../web/git.mjs)、[diagnostic.mjs](../web/diagnostic.mjs)、[log.mjs](../web/log.mjs) |
+| Tauri 2 宿主 | 接收强类型 IPC，分派阻塞操作，通过原生 Win32 COM 弹出系统对话框，管理 Windows 伪终端、串口、窗口主题与退出 | [main.rs](../src/main.rs)、[protocol.rs](../src/protocol.rs)、[dialogs.rs](../src/dialogs.rs)、[session.rs](../src/session.rs)、[window.rs](../src/window.rs) |
+| Rust 进程与队列 | 启动本机 Python 或系统 OpenSSH，管理请求预算、复用、取消、文件传输和子进程回收 | [src/remote/mod.rs](../src/remote/mod.rs) 及子模块 `ssh_config.rs`、`process.rs`、`pipe.rs`、`search.rs`、`git_pool.rs`、`read_pool.rs`、`transfer.rs` |
+| 源码所在主机 | 校验路径，执行目录、文件、搜索、Git 和构建操作 | 模块源码见 [src/host/](../src/host/dispatch.py)（`common.py`、`files.py`、`directory.py`、`search.py`、`git_ops.py`、`build.py`、`dispatch.py`），由 [bundle-host.py](../scripts/bundle-host.py) 确定性打包为单文件 [host.py](../src/host.py) 供 SSH 标准输入注入与 Rust 内嵌 |
 
-[build.mjs](../build.mjs) 把 `web/` 源码和 Monaco worker 打包到 `ui/`，由 [Tauri 配置](../tauri.conf.json) 指定为前端资源。Rust 通过 `include_bytes!` 内嵌 Python 脚本。变更前端后先重建 `ui/`，变更 Python 后也要重新编译桌面程序。环境和构建命令见[开发与验证](../README.md#开发与验证)。
+[build.mjs](../build.mjs) 把 `web/` 源码和 Monaco worker 打包到 `ui/`，由 [Tauri 配置](../tauri.conf.json) 指定为前端资源。[tsconfig.json](../tsconfig.json) 与 [tsconfig.modules.json](../tsconfig.modules.json) 负责全量与模块严格模式 TypeScript 静态检查。Rust 通过 `include_bytes!` 内嵌打包后的 `src/host.py`。变更前端后先重建 `ui/`，变更 `src/host/*.py` 后先运行 `python scripts/bundle-host.py` 同步 `src/host.py` 再重新编译桌面程序。环境和构建命令见[开发与验证](../README.md#开发与验证)。
 
 ### 工作场景和停靠
 
@@ -233,7 +233,7 @@ SSH 普通打开、源码预览、按路径直达各自按主机保留一个进�
 
 | 验证范围 | 对应入口 |
 |---|---|
-| 模拟 IPC 延迟、失效、焦点和切换工程 | [界面回归](../tests/ui.cjs)、[位置解析](../tests/diagnostic.mjs)、[日志裁剪](../tests/log.mjs) |
-| 临时工程的目录、搜索、保存、Git 与任务 | [目录和搜索](../tests/test_dirs.py)、[分页](../tests/test_pages.py)、[文件](../tests/test_files.py)、[仓库发现](../tests/test_git_discovery.py)、[Git 通道](../tests/test_git_stream.py)、[执行端](../tests/test_host.py)、[构建](../tests/test_build.py) |
-| 进程与会话生命周期 | [宿主测试](../src/main.rs) 和 [通道测试](../src/remote.rs) 中的 `#[cfg(test)]` 模块 |
+| 模拟 IPC 延迟、失效、焦点和切换工程 | [界面回归分套件](../tests/ui/harness.cjs)（`tests/ui/*.test.cjs` 并行执行，兼容入口 [ui.cjs](../tests/ui.cjs)）、[位置解析](../tests/diagnostic.mjs)、[日志裁剪](../tests/log.mjs) |
+| 临时工程的目录、搜索、保存、Git 与任务 | [目录和搜索](../tests/test_dirs.py)、[分页](../tests/test_pages.py)、[文件](../tests/test_files.py)、[仓库发现](../tests/test_git_discovery.py)、[Git 通道](../tests/test_git_stream.py)、[执行端与打包校验](../tests/test_host.py)、[构建](../tests/test_build.py) |
+| 进程与会话生命周期 | [宿主测试](../src/tests.rs) 与 [通道测试](../src/remote/tests.rs) |
 | 桌面集成、真实工程与设备 | 用 WebView2 验证跨工程流程。远端小样本、完整 BSP 半日操作、长时资源曲线和物理串口分别记录，覆盖范围见 [0.2 验收](versions/v0.2.md)和 [0.3 试用记录](versions/v0.3.md) |

@@ -1170,7 +1170,7 @@ export function createGitPanel({
     }
   }
 
-  function loadHistory(x, g, r, { refresh = false, skip = 0, tip, prefetch = false } = {}) {
+  function loadHistory(x, g, r, { refresh = false, skip = 0, tip = undefined, prefetch = false } = {}) {
     if (!skip) {
       if (refresh) {
         r.historyCache = null;
