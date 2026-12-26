@@ -2273,3 +2273,35 @@ test("wave-11 UI fixes: full-diff honors wordWrap, cancelled cross-project runSe
   await p.locator("#serialPane .logFilterEmpty").waitFor({ state: "visible" });
   assert.match(await p.innerText("#serialPane .logFilterEmpty"), /未找到匹配/);
 });
+
+test("wave-12 visual fixes: Dark theme preserves compact 11px Git/diag small metadata and bordered buildCommand", async (t) => {
+  const ui = await buildWorkspace(t);
+  const { p, click } = ui;
+  await p.evaluate(() => {
+    document.body.classList.add("dark");
+    document.body.classList.remove("ocean");
+  });
+  await p.locator("#buildControls .buildCommand").waitFor({ state: "visible" });
+
+  // 1. .buildCommand has a crisp 1px border even on pure-black Contrast Dark theme
+  const cmdBorder = await p.evaluate(() =>
+    getComputedStyle(document.querySelector("#buildControls .buildCommand")).borderTopWidth,
+  );
+  assert.equal(cmdBorder, "1px");
+
+  // 2. Dark theme does not blow up .gitLogRow small (11px) or .diagCard small (11px) to 13px via :is(#tools,...,small)
+  await click("diagnostics");
+  await p.locator("#dialog .diagCard small").first().waitFor({ state: "visible" });
+  const diagSmallSize = await p.evaluate(() =>
+    parseFloat(getComputedStyle(document.querySelector("#dialog .diagCard small")).fontSize),
+  );
+  assert.equal(diagSmallSize, 11);
+  await p.keyboard.press("Escape");
+
+  await click("git");
+  await p.locator("#gitLogRows .gitLogRow small").first().waitFor({ state: "visible" });
+  const gitLogSmallSize = await p.evaluate(() =>
+    parseFloat(getComputedStyle(document.querySelector("#gitLogRows .gitLogRow small")).fontSize),
+  );
+  assert.equal(gitLogSmallSize, 11);
+});

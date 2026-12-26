@@ -1483,7 +1483,10 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .dark :is(input, textarea, select, kbd, dialog, #gitRepoFilter, .gitBranch) {
   border-color: var(--accent);
 }
-.dark :is(#tools, #bar, footer, #crumb, .caption, .dim, small, .gitSummary, .gitMeta) {
+.dark :is(#tools, #bar, footer, #crumb, .caption, .dim, .gitSummary, .gitMeta) {
+  font-size: 13px;
+}
+.dark :where(small) {
   font-size: 13px;
 }
 .dark :is(.gitLayer, .gitPill, .gitRef) { font-size: 12px; }

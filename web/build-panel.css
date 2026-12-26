@@ -33,7 +33,7 @@
 .buildCommand, .buildPath, #buildTransfer {
   font:12px/1.6 var(--mono-font); overflow-wrap:anywhere; user-select:text;
 }
-.buildCommand { margin-top:5px; background:var(--bg); padding:8px 10px; border-radius:5px; color:var(--accent); }
+.buildCommand { margin-top:5px; background:var(--bg); border:1px solid var(--line); padding:8px 10px; border-radius:5px; color:var(--accent); }
 .buildRun button.primary { flex:2; }
 .buildRun button:first-child { flex:1; }
 .buildFiles { overflow:auto; max-height:46vh; }
