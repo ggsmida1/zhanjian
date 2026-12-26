@@ -1409,7 +1409,7 @@ const treePanel = createTreePanel({
   getHistorySeq: () => historySeq,
   getDock: () => dock,
   getTransfers: () => transfers,
-  getEditor: () => ed,
+  getEditor: activeEditor,
   getFileMenu: () => fileMenu,
   setFileMenu: (el) => { fileMenu = el; },
   getDisplayedPanel: () => displayedPanel,
@@ -1511,21 +1511,29 @@ function syncShellOrder() {
   gh.style.order = gitOrders[gitDock] || "7";
   gh.dataset.side = gitDock === "left-outer" || gitDock === "left-inner" ? "left" : "right";
 }
+function gitBadgeInfo(g) {
+  const label = g?.failed || g?.warned || g?.partial || g?.error ? "!" : g?.count || (g?.busy ? "…" : "");
+  return { label: label ? String(label) : "", alert: label === "!" };
+}
 function renderSidebarHeader(force = false) {
   const panelEl = $("panel");
   const headerKey = gitDock + "|" + sidebarTab + "|" + (left ? "1" : "0");
   if (!force && panelEl.dataset.headerKey === headerKey && panelEl.childElementCount) return;
   panelEl.dataset.headerKey = headerKey;
-  const gitCount = w?.git?.count || 0;
-  const badge = gitCount ? '<span class="sidebarTabBadge">' + gitCount + "</span>" : "";
+  const { label: gitLabel, alert: gitAlert } = gitBadgeInfo(w?.git);
+  const badge = gitLabel
+    ? '<span class="sidebarTabBadge' + (gitAlert ? " bad" : "") + '">' + esc(gitLabel) + "</span>"
+    : "";
   if (gitDock === "in-files") {
     html(
       "panel",
       '<div class="sidebarTabs">' +
         '<button type="button" class="sidebarTab' + (sidebarTab === "tree" ? " on" : "") +
+          '" aria-pressed="' + (sidebarTab === "tree") +
           '" data-action="sidebarTab" data-value="tree" data-drag="files" title="文件树（拖动可左右移动）">' +
           ICONS.Folder + '<span>文件</span></button>' +
         '<button type="button" class="sidebarTab' + (sidebarTab === "git" ? " on" : "") +
+          '" aria-pressed="' + (sidebarTab === "git") +
           '" data-action="sidebarTab" data-value="git" data-drag="git" title="Git（拖出可恢复独立面板或放到文件栏右侧）">' +
           ICONS.GitGraph + '<span>Git</span>' + badge + "</button>" +
       "</div>" + fill +
@@ -1645,15 +1653,19 @@ function updateGitBadge(x) {
   if (x !== w) return;
   const tab = $("tools").querySelector<HTMLElement>('[data-drag="git"]');
   const g = x.git;
-  const label = g?.failed || g?.warned || g?.partial || g?.error ? "!" : g?.count || (g?.busy ? "…" : "");
-  sceneBadge("git", label, label === "!");
+  const { label, alert } = gitBadgeInfo(g);
+  sceneBadge("git", label, alert);
   if (gitDock === "in-files" && !$("sidebar").hidden) {
     const tabBadge = $("panel")?.querySelector('.sidebarTab[data-value="git"] .sidebarTabBadge');
-    const gitCount = g?.count || 0;
-    if (tabBadge && !gitCount) tabBadge.remove();
-    else if (tabBadge && tabBadge.textContent !== String(gitCount)) tabBadge.textContent = String(gitCount);
-    else if (!tabBadge && gitCount) {
-      $("panel")?.querySelector('.sidebarTab[data-value="git"]')?.insertAdjacentHTML("beforeend", '<span class="sidebarTabBadge">' + gitCount + "</span>");
+    if (tabBadge && !label) tabBadge.remove();
+    else if (tabBadge) {
+      if (tabBadge.textContent !== label) tabBadge.textContent = label;
+      tabBadge.classList.toggle("bad", alert);
+    } else if (!tabBadge && label) {
+      $("panel")?.querySelector('.sidebarTab[data-value="git"]')?.insertAdjacentHTML(
+        "beforeend",
+        '<span class="sidebarTabBadge' + (alert ? " bad" : "") + '">' + esc(label) + "</span>",
+      );
     }
   }
   if (!tab) return;
@@ -2428,7 +2440,7 @@ async function action(a, v = "", trigger = null) {
   if (a === "previewHead" && w.file?.problem === "large")
     return openFile(w.file.path, { force: true, headOnly: true });
   if (a === "save") return save();
-  if (a === "reload") return openFile(w.file.path, { force: true });
+  if (a === "reload" && w.file?.path) return openFile(w.file.path, { force: true });
   if (a === "gitSource" && w.file?.source) return gitSource(w.file);
   if (a === "toggleFullDiff") return toggleFullDiff();
   if (a === "prevGitDiff") return stepGitDiff(-1);

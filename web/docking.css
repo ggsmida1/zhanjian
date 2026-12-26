@@ -67,6 +67,10 @@
   background: var(--soft);
   color: var(--accent);
 }
+.sidebarTabBadge.bad {
+  background: var(--warn);
+  color: var(--bad);
+}
 .dark #workspaceShell > #gitSideHost { border: 1px solid var(--accent); border-radius: 8px; }
 body:not(.dark) #workspace #sourcePane.solo :is(#upper, aside),
 body:not(.dark) #workspaceShell > aside { border:1px solid var(--line); border-radius:7px; }

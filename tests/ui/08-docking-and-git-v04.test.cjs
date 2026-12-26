@@ -3168,3 +3168,62 @@ test("wave-28 file tree aria-current sync, #gitRepoFilter Escape clear & sticky 
   await p.locator("#gitRepoFilter").press("Escape");
   await p.waitForFunction(() => document.getElementById("gitRepoFilter")?.value === "" && document.querySelectorAll("#gitRepos .gitRepo").length > 1);
 });
+
+test("wave-29 in-files Git alert badge & sidebarTab/dockStrip aria-pressed, and safe reload guard on virtual diff tabs", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+
+  // 1. in-files mode: sidebarTab aria-pressed + "!" red .bad badge on partial Git scan
+  await p.evaluate(() => {
+    localStorage.setItem("gitDock", JSON.stringify("in-files"));
+    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
+  });
+  await p.reload();
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitDiscovery = { partial: true, warnings: ["incomplete"], sources: {} };
+    mock.gitStatus = { ".": [] };
+  });
+  assert.equal(await p.locator('#panel .sidebarTab[data-value="tree"]').getAttribute("aria-pressed"), "true");
+  assert.equal(await p.locator('#panel .sidebarTab[data-value="git"]').getAttribute("aria-pressed"), "false");
+  await p.locator('#panel .sidebarTab[data-value="git"]').click();
+  assert.equal(await p.locator('#panel .sidebarTab[data-value="git"]').getAttribute("aria-pressed"), "true");
+  await p.locator('#panel .sidebarTab[data-value="git"] .sidebarTabBadge.bad').waitFor({ state: "visible" });
+  assert.equal(await p.locator('#panel .sidebarTab[data-value="git"] .sidebarTabBadge.bad').innerText(), "!");
+
+  // 2. dockStrip tab & zoom carry aria-pressed
+  await p.evaluate(() => {
+    localStorage.setItem("gitDock", JSON.stringify("workspace"));
+  });
+  await p.reload();
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+  });
+  await click("git");
+  const gitTabBtn = p.locator('.dockStrip[data-drag="git"] [data-dock="tab"]');
+  const gitZoomBtn = p.locator('.dockStrip[data-drag="git"] [data-dock="zoom"]');
+  assert.equal(await gitTabBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(await gitZoomBtn.getAttribute("aria-pressed"), "false");
+  await gitZoomBtn.click();
+  assert.equal(await p.locator('.dockStrip[data-drag="git"] [data-dock="zoom"]').getAttribute("aria-pressed"), "true");
+  await p.locator('.dockStrip[data-drag="git"] [data-dock="zoom"]').click();
+
+  // 3. reload action on virtual diff tab (!w.file.path) must not throw
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(e.message));
+  await p.locator('#gitList [data-action="work"]').first().click();
+  await p.locator('#crumb [data-action="toggleFullDiff"]').waitFor();
+  await p.evaluate(() => {
+    const b = document.createElement("button");
+    b.dataset.action = "reload";
+    document.body.append(b);
+    b.click();
+    b.remove();
+  });
+  await p.waitForTimeout(80);
+  assert.deepEqual(errors, []);
+});

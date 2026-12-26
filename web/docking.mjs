@@ -81,7 +81,9 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
         (k) =>
           '<button type="button" data-drag="' +
           k +
-          '" data-dock="tab" class="' +
+          '" data-dock="tab" aria-pressed="' +
+          (k === id) +
+          '" class="' +
           (k === id ? "on" : "") +
           '" title="拖动停靠，双击放大或恢复">' +
           icons[symbols[k]] +
@@ -101,6 +103,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       b.dataset.dock = act;
       b.title = label;
       b.setAttribute("aria-label", label + " · " + names[id]);
+      if (act === "zoom") b.setAttribute("aria-pressed", String(Boolean(zoom)));
       b.innerHTML = icons[icon];
       header.append(b);
     }
