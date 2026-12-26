@@ -293,7 +293,7 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
     // Updating fontFamily after decoding makes xterm measure the real cell width.
     if (!readyFont) {
       fonts
-        .load("15px " + terminalFont)
+        .load(termSize + "px " + terminalFont)
         .then(() => {
           if (s.removed) return;
           term.options.fontFamily = terminalFont;

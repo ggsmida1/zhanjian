@@ -81,6 +81,8 @@ export const item = (
   a +
   '" data-value="' +
   esc(v) +
+  '" title="' +
+  esc(d ? t + " · " + d : t) +
   '">' +
   (i === "FileCode2" || i === "Folder" ? fileIcon(t, i === "Folder") : ICONS[i] || "") +
   "<span class=double><strong>" +

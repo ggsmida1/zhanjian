@@ -1303,6 +1303,7 @@ function forgetFile(f) {
 let switchingBranch = false;
 const gitPopups = createGitPopups({
   ed,
+  getActiveEditor: () => activeEditor(),
   workspaces,
   getWorkspace: () => w,
   getGitPanel: () => gitPanel,
@@ -1431,6 +1432,14 @@ $("tabs").addEventListener("contextmenu", (e) => {
 });
 $("tabs").addEventListener("wheel", (e) => {
   const bar = $("tabs");
+  if (!bar || bar.scrollWidth <= bar.clientWidth) return;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    e.preventDefault();
+    bar.scrollLeft += e.deltaY;
+  }
+}, { passive: false });
+$("bar").addEventListener("wheel", (e) => {
+  const bar = $("bar");
   if (!bar || bar.scrollWidth <= bar.clientWidth) return;
   if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
     e.preventDefault();
@@ -2425,10 +2434,12 @@ async function action(a, v = "", trigger = null) {
     const targetLine = Number(v);
     if (Number.isInteger(targetLine) && targetLine > 0) {
       rememberFile();
-      const pos = w.file.m.validatePosition({ lineNumber: targetLine, column: 1 });
-      ed.setPosition(pos);
-      ed.revealPositionInCenter(pos);
-      ed.focus();
+      const targetEd = activeEditor();
+      const targetModel = targetEd.getModel() || w.file.m;
+      const pos = targetModel.validatePosition({ lineNumber: targetLine, column: 1 });
+      targetEd.setPosition(pos);
+      targetEd.revealPositionInCenter(pos);
+      targetEd.focus();
       footer();
     }
     return;

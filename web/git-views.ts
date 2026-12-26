@@ -264,8 +264,13 @@ export function createGitViews(deps: GitViewsDeps) {
     }
     const [hash, author, date, summary] = entry;
     const short = hash.slice(0, 8);
+    const shortSummary = summary && summary.length > 60 ? summary.slice(0, 59) + "…" : summary;
     const inlineText =
-      "   · " + (author || "未知作者") + " · " + (date || "") + (summary ? " · " + summary : "");
+      "   · " +
+      (author || "未知作者") +
+      " · " +
+      (date || "") +
+      (shortSummary ? " · " + shortSummary : "");
     const maxCol = f.m.getLineMaxColumn(Math.min(line, f.m.getLineCount()));
     f.blameIds = f.m.deltaDecorations(f.blameIds || [], [
       {

@@ -61,6 +61,7 @@ export function patchTarget(
 
 export interface GitPopupsDeps {
   ed: monaco.editor.IStandaloneCodeEditor;
+  getActiveEditor: () => monaco.editor.IStandaloneCodeEditor;
   workspaces: Map<string, any>;
   getWorkspace: () => any;
   getGitPanel: () => any;
@@ -82,6 +83,7 @@ export interface GitPopupsDeps {
 export function createGitPopups(deps: GitPopupsDeps) {
   const {
     ed,
+    getActiveEditor,
     workspaces,
     getWorkspace,
     getGitPanel,
@@ -366,12 +368,12 @@ export function createGitPopups(deps: GitPopupsDeps) {
       button,
       "筛选函数 / 结构体 / DTS 节点…",
       f,
-      () => ed.focus(),
+      () => getActiveEditor().focus(),
     );
     if (!pop) return;
     const { input, list, hint } = pop;
     const symbols = extractOutline(f.m.getValue(), f.path || f.title || "");
-    const cursorLine = ed.getPosition()?.lineNumber || 1;
+    const cursorLine = getActiveEditor().getPosition()?.lineNumber || 1;
     hint.classList.add("info");
     hint.textContent = symbols.length
       ? base(f.path || f.title || "") + " · 共 " + symbols.length + " 个符号（回车跳转）"

@@ -2174,3 +2174,56 @@ test("wave-9 UI polish: build invalid command badge, log filter empty state & pa
   const menuText = await p.innerText("#projectMenu .projectMenuRows");
   assert.ok(menuText.trim().length > 0);
 });
+
+test("wave-10 UI polish: item hover titles, clamped inline blame summary, terminal tab wheel scroll, popup confirm flex", async (t) => {
+  const { p, open, click, release } = await app(t);
+  await open();
+  await click("file", "a.c");
+
+  // 1. Outline popup item() rows carry descriptive title tooltips
+  await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    ed.setValue("static int very_long_camera_sensor_probe_function_name(void) {\n  return 0;\n}\n");
+  });
+  await click("outline");
+  await p.locator('#gitPopup [data-action="outlineJump"]').first().waitFor({ state: "visible" });
+  const rowTitle = await p.locator('#gitPopup [data-action="outlineJump"]').first().getAttribute("title");
+  assert.match(rowTitle || "", /very_long_camera_sensor_probe_function_name.*第 1 行/);
+  await p.keyboard.press("Escape");
+
+  // 2. Inline blame truncates >60-char commit summaries with ellipsis while #blameBar keeps full title
+  const longSummary = "fix(camera): " + "x".repeat(90);
+  await p.evaluate((summary) => {
+    mock.gitDirs = ["."];
+    mock.gitBlame = {
+      commits: [["d".repeat(40), "Bob", "2026-12-26", summary]],
+      lines: [0, 0, 0],
+    };
+  }, longSummary);
+  await click("fileBlame");
+  await p.locator("#editor .blameInline").first().waitFor({ state: "visible" });
+  const blameCheck = await p.evaluate(() => ({
+    inline: [...document.querySelectorAll("#editor .blameInline")].map((el) => el.textContent || "").join(""),
+    barTitle: document.querySelector("#blameBar .blameSummary")?.getAttribute("title") || "",
+  }));
+  assert.ok(blameCheck.inline.includes("…") && blameCheck.inline.length < 100, `expected clamped inline blame, got ${blameCheck.inline}`);
+  assert.equal(blameCheck.barTitle, longSummary);
+
+  // 3. Terminal #bar scrolls horizontally on vertical mouse wheel when overflowing
+  await scene(p, "shell").click();
+  await release("connect");
+  for (let i = 0; i < 6; i++) {
+    await click("newShell");
+    await release("connect");
+  }
+  await p.setViewportSize({ width: 640, height: 560 });
+  const wheelDelta = await p.evaluate(() => {
+    const bar = document.querySelector("#bar");
+    bar.scrollLeft = 0;
+    const before = bar.scrollLeft;
+    bar.dispatchEvent(new WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true }));
+    return { canScroll: bar.scrollWidth > bar.clientWidth, before, after: bar.scrollLeft };
+  });
+  assert.equal(wheelDelta.canScroll, true);
+  assert.ok(wheelDelta.after > wheelDelta.before, `expected #bar horizontal wheel scroll, got ${JSON.stringify(wheelDelta)}`);
+});

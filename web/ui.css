@@ -1363,10 +1363,11 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .gitChoices .row > svg:last-child:not(:first-child) { margin-left: auto; }
 .gitChoices .caption { font-weight: 550; padding-block: 8px 4px; }
 .gitChoices .branchMark { width: 16px; color: var(--accent); }
-.gitHint:not(:empty) { padding: 6px; color: var(--git-mod-fg); background: var(--git-mod-bg); border-radius: 5px; font-size: 12px; overflow-wrap: anywhere; }
+.gitHint:not(:empty) { flex: none; padding: 6px; color: var(--git-mod-fg); background: var(--git-mod-bg); border-radius: 5px; font-size: 12px; overflow-wrap: anywhere; }
 .gitHint.info:not(:empty) { padding: 2px 6px; color: var(--sub); background: transparent; }
-.gitConfirm:not(:empty) { border-top: 1px solid var(--line); padding: 4px; overflow-wrap: anywhere; }
+.gitConfirm:not(:empty) { flex: none; border-top: 1px solid var(--line); padding: 6px 4px 2px; overflow-wrap: anywhere; }
 .gitConfirm p { margin: 4px 0 7px; }
+.gitConfirm button:not(.primary) { border: 1px solid var(--line); background: var(--soft); }
 @container gitPane (max-width: 285px) {
   .changeRow .gitPath .gitPartNote { display: none; }
   .gitFile.changeRow { padding-left: 10px; }
