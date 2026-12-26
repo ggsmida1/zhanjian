@@ -329,6 +329,7 @@ export function createSearchController(deps: SearchControllerDeps) {
         if (before) render(before, true);
       }
       const entries = x.recentSearches;
+      if (!entries?.length) return;
       queries.innerHTML = entries
         .map((s: any, i: number) =>
           item(
@@ -505,12 +506,15 @@ export function createSearchController(deps: SearchControllerDeps) {
     }
 
     function select(index: number): void {
+      if (!box.children.length) return;
+      index = Math.max(0, Math.min(box.children.length - 1, index));
       const previous = box.children[selected];
       previous?.classList.remove("on");
       previous?.setAttribute("aria-selected", "false");
       selected = index;
-      box.snapshot.selected = index;
+      if (box.snapshot) box.snapshot.selected = index;
       const row = box.children[index];
+      if (!row) return;
       row.classList.add("on");
       row.setAttribute("aria-selected", "true");
       input.setAttribute("aria-expanded", "true");

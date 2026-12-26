@@ -117,3 +117,61 @@ cam_sensor_probe(struct platform_device *pdev)
     [["fn", "cam_sensor_probe"]],
   );
 });
+
+test("extracts Android .rc services/triggers, .aidl/.hal interfaces/methods, DTS path refs, and C++ enum class", () => {
+  const rc = `
+import /vendor/etc/init/hw/init.rk.usb.rc
+on early-init
+    mount debugfs debugfs /sys/kernel/debug
+service vendor.camera-provider /vendor/bin/hw/cam_provider
+    class hal
+`;
+  assert.deepEqual(
+    extractOutline(rc, "device/rockchip/init.rk3576.rc").map((x) => [x.kind, x.name]),
+    [
+      ["import", "/vendor/etc/init/hw/init.rk.usb.rc"],
+      ["on", "early-init"],
+      ["service", "vendor.camera-provider"],
+    ],
+  );
+
+  const aidl = `
+package android.hardware.camera;
+@VintfStability
+interface ICameraDevice {
+    oneway void open(in int id);
+    String getName();
+}
+parcelable CaptureResult;
+`;
+  assert.deepEqual(
+    extractOutline(aidl, "hardware/interfaces/ICameraDevice.aidl").map((x) => [x.kind, x.name]),
+    [
+      ["interface", "ICameraDevice"],
+      ["fn", "open"],
+      ["fn", "getName"],
+      ["parcelable", "CaptureResult"],
+    ],
+  );
+
+  const dtso = `
+&{/soc/i2c@fe5a0000} {
+  status = "okay";
+};
+`;
+  assert.deepEqual(
+    extractOutline(dtso, "arch/arm64/boot/dts/cam.dtso").map((x) => [x.kind, x.name]),
+    [["dts", "&{/soc/i2c@fe5a0000}"]],
+  );
+
+  const cpp = `
+enum class PowerState {
+  OFF,
+  ON,
+};
+`;
+  assert.deepEqual(
+    extractOutline(cpp, "hal/power.hpp").map((x) => [x.kind, x.name]),
+    [["enum class", "PowerState"]],
+  );
+});

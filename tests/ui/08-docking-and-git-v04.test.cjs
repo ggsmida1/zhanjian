@@ -3348,3 +3348,42 @@ test("wave-31 Ctrl+Tab works inside Terminal & Serial xterm, session aria-curren
   const activeTabTitle = await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("title");
   assert.equal(activeTabTitle, "a.c", "Windows local build jump should match root path case-insensitively");
 });
+
+test("wave-32 Android .rc Outline jumps to service/on triggers & GNU Make Makefile diagnostic is clickable", async (t) => {
+  const ui = await app(t);
+  const { p, open } = ui;
+  await open();
+
+  await p.evaluate(() => {
+    mock.branchSwitches = 1;
+    mock.checkoutTree = { "": [["init.rk.rc", false], ["Makefile", false]] };
+    mock.longFile =
+      "import /vendor/etc/init/usb.rc\non early-init\n    start ueventd\nservice vendor.cam /vendor/bin/cam\n    class hal\n";
+  });
+  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('#list [data-action="file"][data-value="init.rk.rc"]').click();
+  await p.locator('#crumb [data-action="outline"]').click();
+  await p.locator("#gitPopup .gitChoices button").first().waitFor();
+  const outlineLabels = await p.locator("#gitPopup .gitChoices button").allInnerTexts();
+  assert.ok(outlineLabels.some((s) => s.includes("vendor.cam")), "expected service vendor.cam in .rc outline");
+  assert.ok(outlineLabels.some((s) => s.includes("early-init")), "expected on early-init in .rc outline");
+  await p.locator('#gitPopup .gitChoices button:has-text("vendor.cam")').click();
+  const lineAfter = await p.evaluate(() => monaco.editor.getEditors()[0].getPosition()?.lineNumber);
+  assert.equal(lineAfter, 4, "outline jump on .rc service should move cursor to line 4");
+
+  // GNU Make Makefile diagnostic jump
+  await scene(p, "build").click();
+  await p.evaluate(() => {
+    mock.buildResult = { chunk: btoa("Makefile:2: *** missing separator.  Stop.\n"), offset: 42, code: 2, more: false, active: false };
+  });
+  await p.locator('#buildPane .logBar [data-action="build"]').evaluate((b) => b.click());
+  await p.fill("dialog [name=command]", "make");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').waitFor();
+  await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').click();
+  await p.locator("#buildPane .issueRow").first().click();
+  await p.locator('#tabs .tab.on [data-action="tab"]').waitFor();
+  assert.equal(await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("title"), "Makefile");
+  const mkLine = await p.evaluate(() => monaco.editor.getEditors()[0].getPosition()?.lineNumber);
+  assert.equal(mkLine, 2);
+});

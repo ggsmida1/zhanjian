@@ -85,12 +85,39 @@ export function extractOutline(text, path = "") {
     for (let i = 0; i < lines.length; i++) {
       const trimmed = stripCComments(lines[i], state).trim();
       if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("/dts-v1/")) continue;
-      // &label {  OR  label: node@addr {  OR  node@addr {  OR  / {
-      const m = /^(?:([A-Za-z_][\w-]*)\s*:\s*)?(&[A-Za-z_][\w-]*|\/|[A-Za-z_][\w.,+-]*(?:@[0-9a-fA-F,]+)?)\s*\{/.exec(trimmed);
+      // &label {  OR  &{/path/node} {  OR  label: node@addr {  OR  node@addr {  OR  / {
+      const m = /^(?:([A-Za-z_][\w-]*)\s*:\s*)?(&\{[^}]+\}|&[A-Za-z_][\w-]*|\/|[A-Za-z_][\w.,+-]*(?:@[0-9a-fA-F,]+)?)\s*\{/.exec(trimmed);
       if (m) {
         const label = m[1], node = m[2];
         push("dts", label ? `${label}: ${node}` : node, i + 1);
       }
+    }
+    return items;
+  }
+
+  if (ext === "rc") {
+    for (let i = 0; i < lines.length; i++) {
+      const s = lines[i].trim();
+      if (!s || s.startsWith("#")) continue;
+      let m = /^service\s+([A-Za-z0-9_.-]+)(?:\s+(.+))?$/.exec(s);
+      if (m) { push("service", m[1], i + 1, m[2] ? m[2].split(/\s+/)[0] : ""); continue; }
+      m = /^on\s+(.+)$/.exec(s);
+      if (m) { push("on", m[1].trim(), i + 1); continue; }
+      m = /^import\s+(.+)$/.exec(s);
+      if (m) push("import", m[1].trim(), i + 1);
+    }
+    return items;
+  }
+
+  if (ext === "aidl" || ext === "hal") {
+    const state = { inComment: false };
+    for (let i = 0; i < lines.length; i++) {
+      const s = stripCComments(lines[i], state).trim();
+      if (!s || s.startsWith("@") || s.startsWith("package ") || s.startsWith("import ")) continue;
+      let m = /^(?:(?:oneway|const|parcelable)\s+)?(interface|parcelable|enum|struct|union)\s+([A-Za-z_]\w*)/.exec(s);
+      if (m) { push(m[1], m[2], i + 1); continue; }
+      m = /^(?:oneway\s+)?(?:[\w.<>\[\]:,\s]+\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*(?:generates\s*\([^)]*\)\s*)?;/.exec(s);
+      if (m && !C_CONTROL.has(m[1])) push("fn", m[1], i + 1);
     }
     return items;
   }
@@ -207,9 +234,9 @@ export function extractOutline(text, path = "") {
     if (mac) { push("macro", mac[1], i + 1); prevTrimmed = ""; continue; }
     if (trimmed.startsWith("#")) { prevTrimmed = ""; continue; }
 
-    // Top-level struct / union / enum / class
-    const typeMatch = /^(?:typedef\s+)?(struct|union|enum|class)\s+([A-Za-z_]\w*)\s*(?::[^{;]+)?\{/.exec(trimmed);
-    if (typeMatch) { push(typeMatch[1], typeMatch[2], i + 1); prevTrimmed = trimmed; continue; }
+    // Top-level struct / union / enum / enum class / class
+    const typeMatch = /^(?:typedef\s+)?(struct|union|enum(?:\s+class)?|class)\s+([A-Za-z_]\w*)\s*(?::[^{;]+)?\{/.exec(trimmed);
+    if (typeMatch) { push(typeMatch[1].replace(/\s+/, " "), typeMatch[2], i + 1); prevTrimmed = trimmed; continue; }
 
     // Function definition at column 0 or light indentation (C/C++ methods)
     const leadingControl = /^(?:if|else|for|while|switch|do|return|catch|case|goto)\b/.test(trimmed);

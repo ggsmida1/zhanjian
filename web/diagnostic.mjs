@@ -43,9 +43,17 @@ export function directQuery(input, root, scope = "") {
 }
 
 export function diagnostic(line) {
-  // GCC, Clang, MSVC, Soong (Android.bp) and Device Tree Compiler (DTC).
-  // Strip common Ninja progress prefixes.
+  // GCC, Clang, MSVC, Rustc, GNU Make/Kconfig, Soong (Android.bp) and Device Tree Compiler (DTC).
+  // Strip common Ninja progress prefixes and Rustc location arrows.
   let body = line.trimStart().replace(/^\[\s*\d+\/\d+\]\s*/, "");
+  let rustArrow = false;
+  if (body.startsWith("-->")) {
+    const rest = body.slice(3).trimStart();
+    if (rest) {
+      rustArrow = true;
+      body = rest;
+    }
+  }
   let prefixLevel = null;
   const lead = /^(?:(fatal\s+error|error)|(warning))\s*:\s*/i.exec(body);
   if (lead) {
@@ -53,18 +61,21 @@ export function diagnostic(line) {
     body = body.slice(lead[0].length);
   }
   const match =
-    /^((?:[A-Za-z]:)?[^:\r\n]+\.[\w+]+)(?::(\d+)(?:[:.](\d+)(?:-\d+)?)?|\((\d+)(?:,(\d+))?\))(?:\s*:|(?=\s))/.exec(
+    /^((?:[A-Za-z]:)?(?:[^:\r\n]+\.[\w+]+|(?:[^:\r\n]*[\\/])?(?:Makefile|GNUmakefile|Kconfig)))(?::(\d+)(?:[:.](\d+)(?:-\d+)?)?|\((\d+)(?:,(\d+))?\))(?:\s*:|(?=\s|$))/.exec(
       body,
     );
   if (!match) return null;
   const matchedFull = match[0];
-  if (prefixLevel === null && !matchedFull.endsWith(":")) return null;
+  if (prefixLevel === null && !rustArrow && !matchedFull.endsWith(":")) return null;
   const [, path, row, col, winRow, winCol] = match;
   const message = body.slice(matchedFull.length).trimStart();
   return {
     path,
     line: Number(row || winRow),
     column: Number(col || winCol || 1),
-    error: prefixLevel !== null ? prefixLevel : /^(?:fatal\s+)?error\b|^(?:致命)?错误/i.test(message),
+    error:
+      prefixLevel !== null
+        ? prefixLevel
+        : /^(?:fatal\s+)?error\b|^(?:致命)?错误|^\*\*\*/i.test(message),
   };
 }

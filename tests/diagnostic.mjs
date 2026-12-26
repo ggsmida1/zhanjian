@@ -25,6 +25,21 @@ test("recognizes DTC and Soong Android.bp errors and warnings", () => {
     { path: "hardware/interfaces/Android.bp", line: 12, column: 4, error: false },
   );
 });
+test("recognizes GNU Make, Kconfig, and Rustc arrow diagnostics", () => {
+  assert.deepEqual(
+    diagnostic("Makefile:42: *** missing separator.  Stop."),
+    { path: "Makefile", line: 42, column: 1, error: true },
+  );
+  assert.deepEqual(
+    diagnostic("drivers/gpu/Kconfig:18: warning: choice value used outside its choice group"),
+    { path: "drivers/gpu/Kconfig", line: 18, column: 1, error: false },
+  );
+  assert.deepEqual(
+    diagnostic("  --> src/remote/ssh.rs:108:15"),
+    { path: "src/remote/ssh.rs", line: 108, column: 15, error: false },
+  );
+  assert.equal(diagnostic("12:34:56: info: timestamp"), null);
+});
 test("file query keeps spaces and Unicode, and resolves Windows roots case-insensitively", () => {
   assert.deepEqual(fileQuery("e:\\BSP\\驱动 程序\\camera driver.cpp:82:5:", "E:/bsp/", "驱动 程序"),
     {term:"驱动 程序/camera driver.cpp", line:82, column:5});
