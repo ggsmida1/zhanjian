@@ -245,7 +245,7 @@ export function createLogView(
               '<div class="serialCmdRow">' +
               btn("runSerial", s, "Terminal", "row", "点击直接发送 · " + s, s) +
               btn("fillSerial", "", "Send", "serialCmdIcon", "填入命令栏 · " + s, s) +
-              btn("delSerialCmd", "", "Trash2", "serialCmdIcon", "删除快捷指令", String(i)) +
+              btn("delSerialCmd", "", "Trash2", "serialCmdIcon", "删除快捷指令 · " + s, String(i)) +
               "</div>",
           )
           .join("")
@@ -275,6 +275,8 @@ export function createLogView(
     tasks.forEach((t, i) => {
       const row = items.children[i];
       row.classList.toggle("on", t === target);
+      if (t === target) row.setAttribute("aria-current", "true");
+      else row.removeAttribute("aria-current");
       row.classList.toggle("failed", t.state === "失败");
       const elapsed = t.ended && t.started
         ? " · " + formatDuration(Math.max(1000, t.ended - t.started))
@@ -286,6 +288,7 @@ export function createLogView(
         const text = row.querySelector("span");
         text.innerHTML = esc(t.label || project(t)) + "<small>" + esc(suffix) + "</small>";
         row.title = t.spec ? t.spec.folder + " · " + t.label : address(t);
+        row.setAttribute("aria-label", (t.label || project(t)) + " · " + suffix);
         row.dataset.state = suffix;
       }
     });
@@ -426,6 +429,7 @@ export function createLogView(
           (t?.first ? btn("first", "首错 · " + t.first, "ArrowUpRight", "row bad grow", t.first) : '<span class="grow"></span>') +
           (listAll.length
             ? btn("toggleIssues", "全部问题 (" + summaryLabel + ")", "TriangleAlert", issuesOpen ? "on" : "", "展开或收起全部编译报错与警告")
+                .replace("<button ", '<button aria-expanded="' + Boolean(issuesOpen) + '" ')
             : "") +
           "</div>";
       }
@@ -443,6 +447,7 @@ export function createLogView(
             '<div class="line issueHead"><strong>编译诊断（' + visibleIssues.length + ' / ' + listAll.length + '）</strong><span class="grow"></span>' +
             (errCount && warnCount
               ? btn("filterIssues", filterErr ? "仅看错误" : "全部", "ListFilter", filterErr ? "on" : "", "切换仅显示错误或全部诊断")
+                  .replace("<button ", '<button aria-pressed="' + Boolean(filterErr) + '" ')
               : "") +
             btn("toggleIssues", "", "X", "", "收起诊断列表") +
             '</div><div class="issueRows">' +
@@ -689,8 +694,14 @@ export function createLogView(
     issueList.onclick = (e) => {
       const row = e.target.closest("[data-issue-index]");
       if (row && target?.issues) {
-        const item = target.issues[+row.dataset.issueIndex];
-        if (item) jump(item.line, target).catch(notify);
+        const idx = +row.dataset.issueIndex;
+        const item = target.issues[idx];
+        if (item) {
+          const errs = target.issues.filter((x) => x.error);
+          const filterErr = issuesErrorsOnly && errs.length > 0 && errs.length < target.issues.length;
+          target.issueCursor = filterErr ? errs.indexOf(item) : idx;
+          jump(item.line, target).catch(notify);
+        }
       }
     };
   }
@@ -773,6 +784,7 @@ export function createLogView(
     toggleIssuesFilter() {
       if (serial) return;
       issuesErrorsOnly = !issuesErrorsOnly;
+      if (target) target.issueCursor = null;
       update();
     },
     issuesFilter: () => issuesErrorsOnly,

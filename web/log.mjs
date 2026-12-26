@@ -31,9 +31,20 @@ export function bufferLog(t, text, flush = false) {
         t.issues ??= [];
         t.issueKeys ??= new Set();
         const key = `${hit.path}:${hit.line}:${hit.column}:${hit.error ? "e" : "w"}`;
-        if (t.issues.length < 300 && !t.issueKeys.has(key)) {
-          t.issueKeys.add(key);
-          t.issues.push({ line: l, error: !!hit.error, path: hit.path, row: hit.line, col: hit.column });
+        if (!t.issueKeys.has(key)) {
+          if (t.issues.length < 300) {
+            t.issueKeys.add(key);
+            t.issues.push({ line: l, error: !!hit.error, path: hit.path, row: hit.line, col: hit.column, key });
+          } else if (hit.error) {
+            // Never let 300 warnings starve out later fatal build errors.
+            const warnIdx = t.issues.findLastIndex((x) => !x.error);
+            if (warnIdx >= 0) {
+              const [evicted] = t.issues.splice(warnIdx, 1);
+              if (evicted?.key) t.issueKeys.delete(evicted.key);
+              t.issueKeys.add(key);
+              t.issues.push({ line: l, error: true, path: hit.path, row: hit.line, col: hit.column, key });
+            }
+          }
         }
       }
     }

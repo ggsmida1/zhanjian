@@ -3066,3 +3066,43 @@ test("wave-25 horizontal wheel scroll on #crumb/#tools, responsive diagGrid, dar
   assert.ok(diagCols >= 1 && diagCols <= 2);
   await p.keyboard.press("Escape");
 });
+
+test("wave-26 build diagnostics cursor sync on click->F8, aria-expanded/aria-pressed/aria-current & serialCmd delete labels", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+
+  // 1. Build with 3 issues: toggleIssues aria-expanded, filterIssues aria-pressed, taskRow aria-current, and click issue #2 -> F8 steps to #3
+  await p.evaluate(() => {
+    mock.buildResult = {
+      chunk: btoa("a.c:1:1: warning: w1\na.c:2:1: error: e1\na.c:3:1: error: e2\n"),
+      offset: 64,
+      more: false,
+      active: false,
+      code: 1,
+    };
+  });
+  await scene(p, "build").click();
+  await click("build");
+  await p.locator('#dialog textarea[name="command"]').fill("make -j4");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').waitFor({ state: "visible" });
+  assert.equal(await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').getAttribute("aria-expanded"), "false");
+  assert.equal(await p.locator("#buildPane .taskRow.on").getAttribute("aria-current"), "true");
+
+  await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').click();
+  assert.equal(await p.locator('#buildPane .issueBar [data-action="toggleIssues"]').getAttribute("aria-expanded"), "true");
+  assert.equal(await p.locator('#buildPane [data-action="filterIssues"]').getAttribute("aria-pressed"), "false");
+
+  // Click issue #2 (index 1 -> a.c:2) then press F8 -> should advance to issue #3 (3 / 3 · a.c:3)
+  await p.locator('#buildPane .issueRow[data-issue-index="1"]').click();
+  await p.locator("#editor .view-lines").waitFor({ state: "visible" });
+  await p.keyboard.press("F8");
+  await p.waitForFunction(() => document.getElementById("toast")?.textContent?.includes("3 / 3"));
+
+  // 2. Serial quick command delete buttons carry command-specific aria-label
+  await scene(p, "serial").click();
+  await p.locator('#serialPane [data-action="delSerialCmd"]').first().waitFor();
+  const delLabel = await p.locator('#serialPane [data-action="delSerialCmd"]').first().getAttribute("aria-label");
+  assert.match(delLabel, /删除快捷指令 · /);
+});

@@ -47,3 +47,13 @@ test("strips CSI erase sequences and CR before matching build diagnostics",()=>{
   assert.equal(t.first,"drivers/cam.c:42:5: error: missing semicolon");
   assert.equal(t.issues.length,1);
 });
+test("300+ warnings never starve out later fatal build errors from issues",()=>{
+  const t=task();
+  let chunk="";
+  for(let i=1;i<=305;i++) chunk+=`drv.c:${i}:1: warning: unused ${i}\n`;
+  chunk+="cam.c:99:3: error: fatal one\ncam.c:120:5: error: fatal two\n";
+  bufferLog(t,chunk,true);
+  assert.equal(t.issues.length,300);
+  const errors=t.issues.filter(x=>x.error);
+  assert.deepEqual(errors.map(x=>[x.path,x.row]),[["cam.c",99],["cam.c",120]]);
+});
