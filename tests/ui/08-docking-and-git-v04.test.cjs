@@ -3106,3 +3106,33 @@ test("wave-26 build diagnostics cursor sync on click->F8, aria-expanded/aria-pre
   const delLabel = await p.locator('#serialPane [data-action="delSerialCmd"]').first().getAttribute("aria-label");
   assert.match(delLabel, /删除快捷指令 · /);
 });
+
+test("wave-27 Ctrl+B from non-source scenes opens sidebar instead of hiding it, active tab aria-current, dirty Save accent & duplicate serial cmd rejection", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+  await click("file", "a.c");
+
+  // 1. Active editor tab carries aria-current="true", Save button highlights .accent when dirty
+  assert.equal(await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("aria-current"), "true");
+  assert.equal(await p.locator('#tabs [data-action="save"]').evaluate((el) => el.classList.contains("accent")), false);
+  await p.locator("#editor .view-lines").click();
+  await p.keyboard.type("// dirty\n");
+  await p.waitForFunction(() => document.querySelector('#tabs [data-action="save"]')?.classList.contains("accent"));
+
+  // 2. Pressing Ctrl+B (or clicking top toggle) from Build scene switches to Source WITH sidebar visible
+  await scene(p, "build").click();
+  await p.locator("#buildPane").waitFor({ state: "visible" });
+  await p.locator('#top [data-action="toggle"]').click();
+  await p.locator("#sidebar").waitFor({ state: "visible" });
+  assert.equal(await p.evaluate(() => document.getElementById("sidebar")?.hidden), false);
+
+  // 3. Adding a duplicate serial quick command rejects with clear message instead of closing silently
+  await scene(p, "serial").click();
+  await click("addSerialCmd");
+  await p.locator('#dialog[open] input[name="cmd"]').fill("uname -a");
+  await p.locator("#dialog[open] [type=submit]").click();
+  await p.waitForFunction(() => document.getElementById("message")?.textContent?.includes("该快捷指令已存在"));
+  assert.equal(await p.evaluate(() => document.getElementById("dialog").open), true);
+  await p.keyboard.press("Escape");
+});

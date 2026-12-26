@@ -500,8 +500,9 @@ function tabParent(file) {
 }
 function tabButton(f, j) {
   const parent = tabParent(f), title = esc(f.path || f.title);
-  return '<button type="button" data-action="tab" data-value="' + j +
-    '" title="' + title + '" aria-label="' + title + (f.dirty ? "，未保存" : f.preview ? "，预览" : "") + '">' +
+  return '<button type="button" data-action="tab" data-value="' + j + '"' +
+    (w?.file === f ? ' aria-current="true"' : '') +
+    ' title="' + title + '" aria-label="' + title + (f.dirty ? "，未保存" : f.preview ? "，预览" : "") + '">' +
     (f.path ? fileIcon(f.title) : ICONS.FileDiff) + '<span class="ellipsis">' + esc(f.title) + '</span>' +
     (f.dirty ? '<span class="dirtyMark"> •</span>' : '') +
     (parent ? '<span class="tabParent ellipsis">' + esc(parent) + '</span>' : '') +
@@ -540,6 +541,10 @@ function tabs() {
       wrap.innerHTML = btn("save", "", "Save", "", "保存 Ctrl+S");
       saveBtn = wrap.firstElementChild as HTMLElement;
     }
+    saveBtn.classList.toggle("accent", !!w.file.dirty);
+    const saveTitle = w.file.busy ? "正在保存…" : w.file.dirty ? "保存未保存修改 Ctrl+S" : "保存 Ctrl+S";
+    saveBtn.title = saveTitle;
+    saveBtn.setAttribute("aria-label", saveTitle);
     trailing.push(saveBtn);
   }
   patchKeyedList(
@@ -2195,7 +2200,11 @@ async function action(a, v = "", trigger = null) {
     );
   }
   if (a === "clearSerialScratch") {
-    if (logs.serial.scratch) logs.serial.scratch.value = "";
+    if (logs.serial.scratch && logs.serial.scratch.value) {
+      logs.serial.scratch.value = "";
+      notify("已清空临时记事");
+    }
+    logs.serial.scratch?.focus();
     return;
   }
   if (a === "serialReconnect") return reconnectSerial();
@@ -2293,7 +2302,9 @@ async function action(a, v = "", trigger = null) {
         const cmd = String(d.cmd || "").trim();
         if (!cmd) throw Error("请输入指令内容");
         const list = getSerialCommands();
-        if (!list.includes(cmd)) saveSerialCommands([...list, cmd]);
+        if (list.includes(cmd)) throw Error("该快捷指令已存在");
+        saveSerialCommands([...list, cmd]);
+        notify("已添加快捷指令");
       },
     );
   }
@@ -2360,8 +2371,9 @@ async function action(a, v = "", trigger = null) {
   if (a === "toggle") {
     if (pendingRead?.gitKey) nextTabRequest();
     historySeq++;
-    if (!dock.visible("source") && !dock.visible("git")) dock.show("source");
-    side = side ? "" : "tree";
+    const revealFromOtherScene = !dock.visible("source") && !dock.visible("git");
+    if (revealFromOtherScene) dock.show("source");
+    side = revealFromOtherScene ? "tree" : (side ? "" : "tree");
     displayTool(false);
     head();
     return;
