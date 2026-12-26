@@ -49,4 +49,8 @@ class Workbench(unittest.TestCase):
    if d['code'] is not None and not d['more']:break
    time.sleep(.12)
   self.assertEqual(d['code'],7);self.assertGreater(len(data),535000);self.assertTrue(data.startswith(b'camera.c:2:4'))
+ def test_host_bundle_in_sync(self):
+  bundler=Path(__file__).resolve().parents[1]/'scripts'/'bundle-host.py'
+  res=sp.run([sys.executable,str(bundler),'--check'],capture_output=True,text=True)
+  self.assertEqual(res.returncode,0,res.stderr)
 if __name__=='__main__':unittest.main()
