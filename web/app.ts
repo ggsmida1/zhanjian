@@ -314,7 +314,7 @@ function head() {
         "toggle",
         "",
         left ? "PanelLeft" : "PanelRight",
-        side && w ? "on" : "",
+        side && w && (dock.visible("source") || dock.visible("git")) ? "on" : "",
         "侧栏 Ctrl+B",
       ),
   );

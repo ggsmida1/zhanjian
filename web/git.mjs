@@ -693,8 +693,8 @@ export function createGitPanel({
         '" title="' + esc(subject + "\n" + formatCommitMeta(row)) + '">' +
         '<span class="gitLane"></span><span class="fileLabel"><span class="logSubject"><span class="ellipsis">' + esc(subject) + '</span>' +
         (row.refs ? '<span class="gitRef">' + esc(row.refs.startsWith("HEAD") ? "HEAD" : row.refs.split(", ")[0]) + '</span>' : "") +
-        '</span><small><span class="ellipsis">' + esc(row[2]) + '</span>' + esc(" · " + row[1] + " · " + row[0].slice(0, 8)) +
-        '</small></span></button>';
+        '</span><small><span>' + esc(row[2] + " · ") + '</span><span class="ellipsis">' + esc(row[1]) + '</span><span>' + esc(" · " + row[0].slice(0, 8)) +
+        '</span></small></span></button>';
     }).join("") + (data.hasMore ? btn("moreLog", "继续加载提交", "ChevronDown", "row", "继续加载提交", r.index) : "");
   }
 

@@ -102,8 +102,8 @@ export function createTreePanel(deps: TreePanelDeps) {
     });
     doc.body.append(menu);
     menu.showPopover();
-    menu.style.left = Math.max(0, Math.min(e.clientX, win.innerWidth - menu.offsetWidth)) + "px";
-    menu.style.top = Math.max(0, Math.min(e.clientY, win.innerHeight - menu.offsetHeight)) + "px";
+    menu.style.left = Math.max(6, Math.min(e.clientX, win.innerWidth - menu.offsetWidth - 6)) + "px";
+    menu.style.top = Math.max(6, Math.min(e.clientY, win.innerHeight - menu.offsetHeight - 6)) + "px";
     (menu.firstElementChild as HTMLElement | null)?.focus({ preventScroll: true });
   }
 

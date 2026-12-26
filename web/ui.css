@@ -683,6 +683,10 @@ mark.hl-cyan { background: rgba(6, 182, 212, 0.22); color: var(--accent); border
   opacity: 0;
   pointer-events: none;
 }
+#bar .sessionTab:has([data-action="session"].on) [data-action="endShell"] {
+  opacity: 0.72;
+  pointer-events: auto;
+}
 #bar .sessionTab:is(:hover, :has(:focus-visible)) [data-action="endShell"] {
   opacity: 1;
   pointer-events: auto;
@@ -1106,10 +1110,10 @@ form:has(#picker) #message {
   justify-content: space-between;
   margin: 4px 3px;
   padding: 4px 5px 4px 7px;
-  border-left: 3px solid var(--line);
+  border-left: 3px solid var(--accent);
   border-radius: 4px;
   color: var(--sub);
-  background: var(--frame);
+  background: color-mix(in srgb, var(--accent) 7%, var(--soft));
   font-size: 12px;
 }
 .stagedGroup { background: var(--git-add-bg); color: var(--git-add-fg); border-left-color: var(--git-add-edge); }
@@ -1307,11 +1311,12 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .gitLogRow:first-child .gitLane::before { top: 50%; }
 .gitLogRow:last-child .gitLane::before { bottom: 50%; }
 .gitLogRow .logSubject { display: flex; align-items: baseline; gap: 4px; }
-.gitLogRow .fileLabel small { display: flex; white-space: pre; font-size: 11px; }
+.gitLogRow .fileLabel small { display: flex; white-space: pre; font-size: 11px; min-width: 0; }
+.gitLogRow .fileLabel small > span:not(.ellipsis) { flex: none; }
 .gitLogRow .gitRef { max-width: 38%; font: 600 10px/15px var(--mono-font); }
 .repoRecent { margin: 3px 0; border-block: 1px solid var(--line); }
 .repoRecent .row { padding: 4px 7px 4px 20px; min-height: 25px; }
-.gitMeta { flex-wrap: wrap; gap: 3px; }
+.gitMeta { flex-wrap: wrap; gap: 4px 6px; margin-bottom: 3px; }
 #gitPopup {
   display: flex;
   flex-direction: column;
@@ -1417,7 +1422,7 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .dark #tabs, .dark #panel { border-radius: 8px 8px 0 0; }
 .dark #panel button, .dark #tools button, .dark header button { padding-block: 4px; }
 .dark .tab.on { box-shadow: inset 0 -2px var(--accent); }
-.dark :is(header, #panel, #tools, #bar) button.on {
+.dark :is(header, #panel, #tools, #bar) button.on:not(.sidebarTab) {
   color: var(--ink);
   background: transparent;
   box-shadow: inset 0 0 0 1px var(--accent);

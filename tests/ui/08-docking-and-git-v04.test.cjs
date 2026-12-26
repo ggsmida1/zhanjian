@@ -1856,3 +1856,50 @@ test("wave-4 UI polish: search select width, outline info hint & leading icon, t
   assert.ok(diagLines.some((l) => l.includes("搜索") && !l.includes("读文件")), `expected separate search perf row: ${JSON.stringify(diagLines)}`);
   await p.keyboard.press("Escape");
 });
+
+test("wave-5 UI polish: sidebarTab dark tab style, git log keeps date unclipped, sidebar toggle reflects scene visibility, active shell close visible", async (t) => {
+  const { p, open, click, release } = await app(t);
+  await p.evaluate(() => {
+    localStorage.setItem("theme", JSON.stringify("ocean"));
+    localStorage.setItem("gitDock", JSON.stringify("in-files"));
+    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
+  });
+  await p.reload();
+  await open();
+  await p.locator('#panel .sidebarTab[data-value="git"]').click();
+  await p.locator('#panel .sidebarTab[data-value="git"].on').waitFor({ state: "visible" });
+
+  // 1. In Ocean/Dark theme, .sidebarTab.on keeps its filled --pick tab background (not overridden to transparent)
+  const tabStyle = await p.evaluate(() => {
+    const tab = document.querySelector('#panel .sidebarTab[data-value="git"].on');
+    const cs = getComputedStyle(tab);
+    return { bg: cs.backgroundColor, shadow: cs.boxShadow };
+  });
+  assert.notEqual(tabStyle.bg, "rgba(0, 0, 0, 0)");
+
+  // 2. Git commit history puts .ellipsis on the author name, not the date
+  await p.locator("#gitLogRows .gitLogRow").first().waitFor({ state: "visible" });
+  const logStructure = await p.evaluate(() => {
+    const small = document.querySelector("#gitLogRows .gitLogRow small");
+    const spans = [...small.querySelectorAll("span")];
+    return spans.map((s) => ({ cls: s.className, text: s.textContent }));
+  });
+  assert.equal(logStructure.length, 3);
+  assert.equal(logStructure[0].cls, "");
+  assert.equal(logStructure[1].cls, "ellipsis");
+  assert.equal(logStructure[2].cls, "");
+
+  // 3. Top-right sidebar toggle button turns off .on when switching to terminal scene where sidebar is hidden
+  assert.equal(await p.evaluate(() => document.querySelector('#top [data-action="toggle"]').classList.contains("on")), true);
+  await scene(p, "shell").click();
+  await release("connect");
+  await p.locator("#bar .sessionTab").first().waitFor({ state: "visible" });
+  assert.equal(await p.evaluate(() => document.querySelector('#top [data-action="toggle"]').classList.contains("on")), false);
+
+  // 4. Active terminal tab close button is discoverable (opacity > 0.5) without needing hover
+  const closeOpacity = await p.evaluate(() => {
+    const btn = document.querySelector('#bar .sessionTab [data-action="endShell"]');
+    return parseFloat(getComputedStyle(btn).opacity);
+  });
+  assert.ok(closeOpacity > 0.5, `expected active shell close button opacity > 0.5, got ${closeOpacity}`);
+});
