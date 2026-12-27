@@ -1,3 +1,6 @@
+from contextlib import contextmanager
+
+
 def child(root, name):
     p = root / name
     try:
@@ -32,10 +35,33 @@ def project_directory(root, name):
     return str(folder)
 
 
-def read(p):
-    if not p.is_file() or p.stat().st_size > LIMIT:
+def read_checked(p, info, count):
+    with p.open('rb') as stream:
+        # Never combine data from a replacement with the previous inode's
+        # editor version, read-only status, or preview limits.
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(info, opened) or not stat.S_ISREG(opened.st_mode):
+            raise ValueError('读取期间文件已变化，请重新打开')
+        data = stream.read(count)
+        # A read can span several system calls. Do not return mixed bytes
+        # as an editable version when a concurrent writer changed the inode.
+        after = os.fstat(stream.fileno())
+        if (after.st_size != opened.st_size or after.st_mtime_ns != opened.st_mtime_ns
+                # Windows path stat infers execute bits for .cmd/.bat, fstat does not.
+                or after.st_nlink != info.st_nlink or (after.st_mode ^ info.st_mode) & 0o222):
+            raise ValueError('读取期间文件已变化，请重新打开')
+        return data
+
+
+def read(p, info=None):
+    if info is None:
+        info = p.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
         raise ValueError('仅支持 4 MiB 以内普通文件')
-    data = p.read_bytes()
+    # The file can grow between stat and open, including during save validation.
+    data = read_checked(p, info, LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError('仅支持 4 MiB 以内普通文件')
     if b'\x00' in data:
         raise ValueError('二进制文件不支持编辑')
     return data
@@ -48,11 +74,11 @@ def readonly(p, meta):
 
 
 def read_reply(p, meta, view=None):
+    info = p.stat() if stat.S_ISLNK(meta.st_mode) else meta
     if view not in ('editor', 'head'):
-        data = read(p)
+        data = read(p, info)
         text = data.decode('utf8')
     else:
-        info = p.stat() if stat.S_ISLNK(meta.st_mode) else meta
         size = info.st_size
         if not stat.S_ISREG(info.st_mode):
             return dict(problem='special', readonly=True)
@@ -60,8 +86,7 @@ def read_reply(p, meta, view=None):
         # reads even if the file grows between stat and opening the descriptor.
         large = size > LIMIT
         count = (PREVIEW_BYTES if view == 'head' else 8192) if large else LIMIT + 1
-        with p.open('rb') as stream:
-            data = stream.read(count)
+        data = read_checked(p, info, count)
         if b'\0' in data:
             return dict(problem='binary', size=size, readonly=True)
         if not large and len(data) > LIMIT:
@@ -137,6 +162,32 @@ def exact_read(root, name, scope, view=None, *, search_filters=True):
     return read_reply(p, meta, view)
 
 
+@contextmanager
+def save_guard(p, meta):
+    # Helpers run in separate processes. Serialize the last identity check
+    # and rename for this file only, with automatic release on process exit.
+    busy = '另一个工作台进程正在保存此文件。草稿仍保留，请重新核对'
+    if os.name == 'nt':
+        # Holding the source open on Windows would block our own replacement.
+        lock = p.with_name(f'.wb-save-{meta.st_dev:x}-{meta.st_ino:x}.lock')
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
+        except FileExistsError as exc:
+            raise ValueError(busy) from exc
+    else:
+        import fcntl
+        fd = os.open(p, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        if os.name != 'nt':
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(busy) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def save(p, q):
     meta = p.lstat()
     data = q['text'].encode()
@@ -145,32 +196,57 @@ def save(p, q):
     if readonly(p, meta):
         raise ValueError('链接或只读文件，无法保存')
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix='.wb-')
+    identity = None
     try:
         with os.fdopen(fd, 'wb') as out:
+            identity = os.fstat(fd)
             out.write(data)
             out.flush()
-            os.fsync(out.fileno())
-        if hasattr(os, 'chown'):
-            try:
-                os.chown(tmp, meta.st_uid, meta.st_gid)
-            except PermissionError:
-                pass
-        os.chmod(tmp, stat.S_IMODE(meta.st_mode))
-        # os.replace keeps the temporary file's identity. Looking it up by
-        # destination path after publication could pick up a later writer.
-        version = file_version(data, os.stat(tmp))
+            # Change permissions on the open file, never on a replacement
+            # installed at its temporary name. Windows only exposes readonly.
+            if hasattr(os, 'fchown') and (identity.st_uid, identity.st_gid) != (meta.st_uid, meta.st_gid):
+                try:
+                    os.fchown(fd, meta.st_uid, meta.st_gid)
+                except PermissionError as exc:
+                    # Applying the old mode to a different group could expose
+                    # the draft to readers who could not read the source.
+                    raise ValueError('无法保留原文件的所有者或属组，未保存') from exc
+            if hasattr(os, 'fchmod'):
+                os.fchmod(fd, stat.S_IMODE(meta.st_mode))
+            os.fsync(fd)
+        # Windows may finalize the write timestamp only when the handle closes.
+        written = os.lstat(tmp)
+        version = file_version(data, identity)
         # Check identity *after* the potentially slow read. A second editor
         # can replace the path while our descriptor still reads the old file.
         original = file_version(read(p), meta)
-        now = p.lstat()
-        if (not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
-                or now.st_mode != meta.st_mode or now.st_nlink != 1
-                or now.st_size != meta.st_size or original != q['hash']):
-            raise ValueError('文件已被外部修改。草稿仍保留，请复制后重新打开文件比对')
-        os.replace(tmp, p)
+        # Coarse filesystem timestamps can hide a same-length rewrite. Keep
+        # this bounded read outside the lock, then recheck both paths inside.
+        if (not os.path.samestat(identity, written) or written.st_size != len(data)
+                or read_checked(Path(tmp), written, len(data) + 1) != data):
+            raise ValueError('保存临时文件已被外部修改。草稿仍保留，请重试')
+        with save_guard(p, meta):
+            now = p.lstat()
+            if (not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
+                    or now.st_mode != meta.st_mode or now.st_nlink != 1
+                    or now.st_uid != meta.st_uid or now.st_gid != meta.st_gid
+                    or now.st_size != meta.st_size or original != q['hash']):
+                raise ValueError('文件已被外部修改。草稿仍保留，请复制后重新打开文件比对')
+            staged = os.lstat(tmp)
+            if (not os.path.samestat(identity, staged)
+                    or staged.st_nlink != 1 or staged.st_size != len(data)
+                    or staged.st_uid != meta.st_uid or staged.st_gid != meta.st_gid
+                    or staged.st_mtime_ns != written.st_mtime_ns):
+                raise ValueError('保存临时文件已被外部修改。草稿仍保留，请重试')
+            os.replace(tmp, p)
+            tmp = None
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        if tmp is not None and identity is not None:
+            try:
+                if os.path.samestat(identity, os.lstat(tmp)):
+                    os.unlink(tmp)
+            except FileNotFoundError:
+                pass
     return version
 
 

@@ -189,6 +189,13 @@ pub(crate) fn write_all_serial(
                 "连接已关闭",
             ));
         }
+        // Successful short writes also consume the overall UART budget.
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "串口写入超时",
+            ));
+        }
         match out.write(&data[written..]) {
             Ok(0) => {
                 return Err(std::io::Error::new(
@@ -197,6 +204,7 @@ pub(crate) fn write_all_serial(
                 ))
             }
             Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 if std::time::Instant::now() >= deadline {
                     return Err(e);
@@ -341,6 +349,9 @@ pub(crate) fn start_reader(
                         break;
                     }
                 }
+                // A transient interrupt is not EOF. The loop checks stop
+                // before retrying, including a ConPTY close racing the read.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     if dirty {
                         if let Ok(mut guard) = recorder.lock() {
@@ -363,10 +374,19 @@ pub(crate) fn start_reader(
         drop(read);
         let ended = {
             let mut map = store.lock().unwrap();
-            if map
-                .get(&id)
-                .is_some_and(|session| Arc::ptr_eq(&session.stop, &stop))
-            {
+            let remove = map.get(&id).is_some_and(|session| {
+                if !Arc::ptr_eq(&session.stop, &stop) {
+                    return false;
+                }
+                // Explicit close may already have timed out and restored the
+                // session for retry. EOF releases only the reader's lease.
+                let writer_busy = stop.load(Ordering::Acquire)
+                    && session.serial_released.as_ref().is_some_and(|rx| {
+                        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                    });
+                !writer_busy
+            });
+            if remove {
                 map.remove(&id)
             } else {
                 None

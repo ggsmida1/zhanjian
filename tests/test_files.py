@@ -1,6 +1,8 @@
 """Regression checks against local, disposable files and repositories."""
+import json
 import os
 from pathlib import Path
+import sys
 import stat
 import subprocess
 import tempfile
@@ -114,6 +116,25 @@ class Files(unittest.TestCase):
         reply = self.call('read', path=self.path.name, view='editor')
         self.assertEqual(reply, self.call('read', path=self.path.name))
 
+    def test_read_and_save_bound_growth_after_size_check(self):
+        original = self.path.read_bytes()
+        version = self.call('read', path=self.path.name)['hash']
+        open_path = Path.open
+
+        def grow_then_open(path, mode='r', *args, **kwargs):
+            if path == self.path and mode == 'rb':
+                with open_path(path, 'ab') as out:
+                    out.write(b'x' * host.LIMIT)
+            return open_path(path, mode, *args, **kwargs)
+
+        for op in ('read', 'save'):
+            self.path.write_bytes(original)
+            with self.subTest(op=op), patch.object(Path, 'open', grow_then_open):
+                with self.assertRaisesRegex(ValueError, '4 MiB'):
+                    self.call(op, path=self.path.name, text='draft', hash=version)
+            self.assertEqual(self.path.stat().st_size, len(original) + host.LIMIT)
+            self.assertEqual(list(self.root.glob('.wb-*')), [])
+
     def test_hardlink_detected_before_edit(self):
         os.link(self.path, self.root / 'another.c')
         a = self.call('read', path=self.path.name)
@@ -181,6 +202,212 @@ class Files(unittest.TestCase):
                 self.call('save', path=self.path.name, text='oops', hash=a['hash'])
         self.assertEqual(self.path.read_bytes(), b'external')
         self.assertEqual(list(self.root.glob('.wb-*')), [])
+
+    def test_read_windows_command_files_with_path_only_execute_bits(self):
+        for name in ('build.cmd', 'build.bat'):
+            with self.subTest(name=name):
+                (self.root / name).write_bytes(b'echo building\r\n')
+                result = self.call('read', path=name, view='editor')
+                self.assertEqual(result['text'], 'echo building\r\n')
+                self.assertFalse(result['readonly'])
+
+    def test_read_rejects_a_torn_snapshot_from_the_same_file(self):
+        open_path = Path.open
+        original = b'a' * 65536
+        updated = b'b' * len(original)
+        observed = []
+
+        def racing_open(path, mode='r', *args, **kwargs):
+            stream = open_path(path, mode, *args, **kwargs)
+            if path != self.path or mode != 'rb':
+                return stream
+            read = stream.read
+
+            def concurrent_read(count):
+                first = read(32768)
+                stamp = path.stat().st_mtime_ns
+                with open_path(path, 'wb') as other:
+                    other.write(updated)
+                os.utime(path, ns=(stamp, stamp + 2000000000))
+                data = first + read(count - len(first))
+                observed.append(data)
+                return data
+
+            stream.read = concurrent_read
+            return stream
+
+        for options in ({}, {'view': 'editor'}, {'view': 'head'}, {'exactPath': True}):
+            self.path.write_bytes(original)
+            with self.subTest(options=options), patch.object(Path, 'open', racing_open):
+                with self.assertRaisesRegex(ValueError, '文件已变化'):
+                    self.call('read', path=self.path.name, **options)
+                self.assertEqual(observed[-1], original[:32768] + updated[32768:])
+            self.assertEqual(self.path.read_bytes(), updated)
+
+    def test_read_does_not_mix_a_replacement_with_the_previous_identity(self):
+        open_path = Path.open
+        for options in ({}, {'view': 'editor'}, {'view': 'head'}, {'exactPath': True}):
+            with self.subTest(options=options):
+                self.path.write_bytes(b'old')
+                other = self.root / 'incoming'
+                other.write_bytes(b'new')
+
+                def swap_before_open(path, mode='r', *args, **kwargs):
+                    if path == self.path and mode == 'rb':
+                        os.replace(other, path)
+                    return open_path(path, mode, *args, **kwargs)
+
+                with patch.object(Path, 'open', swap_before_open):
+                    with self.assertRaisesRegex(ValueError, '文件已变化'):
+                        self.call('read', path=self.path.name, **options)
+                current = self.call('read', path=self.path.name, **options)
+                self.assertEqual(current['text'], 'new')
+                self.call('save', path=self.path.name, text='saved', hash=current['hash'])
+                self.assertEqual(self.path.read_bytes(), b'saved')
+
+    def test_save_never_publishes_or_unlinks_another_writers_temp_file(self):
+        before = self.path.read_bytes()
+        version = self.call('read', path=self.path.name)['hash']
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.path.write_bytes(before)
+                other = self.root / 'other.tmp'
+                other.write_bytes(b'other')
+
+                def replace_temp(path):
+                    tmp, = self.root.glob('.wb-*')
+                    os.replace(other, tmp)
+                    return path.read_bytes()
+
+                with patch.object(host, 'read', replace_temp):
+                    with self.assertRaises(ValueError):
+                        self.call('save', path=self.path.name, text='draft',
+                                  hash='stale' if conflict else version)
+                self.assertEqual(self.path.read_bytes(), before)
+                tmp, = self.root.glob('.wb-*')
+                self.assertEqual(tmp.read_bytes(), b'other')
+                tmp.unlink()
+
+    def test_save_never_publishes_with_the_wrong_group(self):
+        from types import SimpleNamespace
+        before = self.path.read_bytes()
+        real_stat = Path.lstat
+        for during_save in (False, True):
+            self.path.write_bytes(before)
+            version = self.call('read', path=self.path.name)['hash']
+            original = self.path.lstat()
+            keys = ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid', 'st_mtime_ns', 'st_size')
+            other_group = SimpleNamespace(st_gid=original.st_gid + 1,
+                                          **{k: getattr(original, k) for k in keys})
+            calls = []
+
+            def inspect(path):
+                if path == self.path:
+                    calls.append(path)
+                    if not during_save or len(calls) > 1:
+                        return other_group
+                return real_stat(path)
+
+            with self.subTest(during_save=during_save), patch.object(Path, 'lstat', inspect), \
+                    patch.object(host.os, 'fchown', create=True, side_effect=PermissionError('group denied')), \
+                    patch.object(host.os, 'fchmod', create=True) as chmod:
+                with self.assertRaisesRegex(ValueError, '属组|外部修改'):
+                    self.call('save', path=self.path.name, text='private draft', hash=version)
+                if not during_save:
+                    chmod.assert_not_called()
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(list(self.root.glob('.wb-*')), [])
+
+    def test_save_does_not_publish_wrong_bytes_with_identical_temp_metadata(self):
+        before = self.path.read_bytes()
+        version = self.call('read', path=self.path.name)['hash']
+
+        def rewrite_temp(path):
+            tmp, = self.root.glob('.wb-*')
+            stamp = tmp.stat()
+            tmp.write_bytes(b'other')
+            os.utime(tmp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(tmp.stat().st_mtime_ns, stamp.st_mtime_ns)
+            return path.read_bytes()
+
+        with patch.object(host, 'read', rewrite_temp):
+            with self.assertRaisesRegex(ValueError, '临时文件'):
+                self.call('save', path=self.path.name, text='draft', hash=version)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.root.glob('.wb-*')), [])
+
+    def test_save_rejects_truncated_temp_file(self):
+        before = self.path.read_bytes()
+        version = self.call('read', path=self.path.name)['hash']
+
+        def truncate_temp(path):
+            tmp, = self.root.glob('.wb-*')
+            tmp.write_bytes(b'')
+            return path.read_bytes()
+
+        with patch.object(host, 'read', truncate_temp):
+            with self.assertRaises(ValueError):
+                self.call('save', path=self.path.name, text='draft', hash=version)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.root.glob('.wb-*')), [])
+
+    def test_parallel_helpers_cannot_both_publish_the_same_file_version(self):
+        version = self.call('read', path=self.path.name)['hash']
+        replace = os.replace
+        replies = []
+
+        def race_at_publication(tmp, target):
+            # The first process has finished its final check. Submit another
+            # save against the same version before the first rename executes.
+            q = dict(op='save', root=str(self.root), path=self.path.name,
+                     text='second', hash=version)
+            peer = subprocess.run([sys.executable, '-I', '-B', host.__file__],
+                                  input=json.dumps(q).encode(), capture_output=True,
+                                  check=True, timeout=5)
+            replies.append(json.loads(peer.stdout))
+            replace(tmp, target)
+
+        with patch.object(host.os, 'replace', race_at_publication):
+            saved = self.call('save', path=self.path.name, text='first', hash=version)
+        self.assertEqual(len(replies), 1)
+        self.assertIn('error', replies[0])
+        self.assertEqual(self.path.read_bytes(), b'first')
+        self.assertEqual(self.call('read', path=self.path.name)['hash'], saved)
+        self.assertEqual(list(self.root.glob('.wb-*')), [])
+        self.call('save', path=self.path.name, text='third', hash=saved)
+        self.assertEqual(self.path.read_bytes(), b'third')
+
+    def test_save_guard_is_per_file_and_released_on_abrupt_exit(self):
+        peer = self.root / 'other.c'
+        peer.write_bytes(b'initial')
+        version = self.call('read', path=peer.name)['hash']
+        with host.save_guard(self.path, self.path.lstat()):
+            self.call('save', path=peer.name, text='updated', hash=version)
+        self.assertEqual(peer.read_bytes(), b'updated')
+        code = """import os, sys, pathlib
+sys.path.insert(0, sys.argv[1])
+from src import host
+p = pathlib.Path(sys.argv[2])
+with host.save_guard(p, p.lstat()):
+    os._exit(17)
+"""
+        child = subprocess.run([sys.executable, '-I', '-B', '-c', code,
+                                str(Path(host.__file__).parent.parent), str(self.path)],
+                               capture_output=True, timeout=5)
+        self.assertEqual(child.returncode, 17, child.stderr)
+        self.assertEqual(list(self.root.glob('.wb-*')), [])
+        current = self.call('read', path=self.path.name)
+        self.call('save', path=self.path.name, text='recover', hash=current['hash'])
+        self.assertEqual(self.path.read_bytes(), b'recover')
+
+    def test_failed_publication_does_not_block_a_save_retry(self):
+        version = self.call('read', path=self.path.name)['hash']
+        with patch.object(host.os, 'replace', side_effect=PermissionError('busy')):
+            with self.assertRaises(PermissionError):
+                self.call('save', path=self.path.name, text='ignored', hash=version)
+        self.assertEqual(list(self.root.glob('.wb-*')), [])
+        self.call('save', path=self.path.name, text='retried', hash=version)
+        self.assertEqual(self.path.read_bytes(), b'retried')
 
     def test_save_preserves_utf8_bom_and_crlf(self):
         a = self.call('read', path=self.path.name)

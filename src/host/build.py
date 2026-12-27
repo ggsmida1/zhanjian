@@ -99,16 +99,25 @@ def build_files(root, q):
 
 def download_build_file(q, output):
     path = build_output(Path(q['root']).resolve(), q)
-    if not path.is_file():
+    selected = path.lstat()
+    if not stat.S_ISREG(selected.st_mode):
         raise ValueError('请选择普通文件')
     with path.open('rb') as stream:
         before = os.fstat(stream.fileno())
-        if before.st_size != q['size'] or before.st_nlink != 1:
+        if (not os.path.samestat(selected, before) or before.st_mtime_ns != selected.st_mtime_ns
+                or before.st_size != q['size'] or before.st_nlink != 1):
             raise ValueError('文件已改变或是硬链接，请刷新目录')
-        output.write(f'WB:{before.st_size}\n'.encode())
-        shutil.copyfileobj(stream, output, 1024 * 1024)
+        write_all(output, f'WB:{before.st_size}\n'.encode())
+        remaining = before.st_size
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError('下载期间文件发生变化')
+            write_all(output, chunk)
+            remaining -= len(chunk)
         after = os.fstat(stream.fileno())
-        if after.st_mtime_ns != before.st_mtime_ns or after.st_size != before.st_size:
+        if (after.st_mtime_ns != before.st_mtime_ns or after.st_size != before.st_size
+                or after.st_nlink != 1):
             raise ValueError('下载期间文件发生变化')
 
 
@@ -153,7 +162,13 @@ pt.start()
 with open(folder/'output','ab',buffering=0) as log:
     job=None
     try:
-        cmd=sys.stdin.buffer.read().decode()
+        # EOF can also mean the launching helper was interrupted. Never run
+        # a partial command, even when its prefix is a valid shell script.
+        expected=int(sys.argv[2])
+        payload=sys.stdin.buffer.read(expected+1)
+        if len(payload)!=expected:
+            raise ValueError('构建命令未完整接收，已取消启动')
+        cmd=payload.decode()
         args=['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',
               '[Console]::OutputEncoding=[Text.Encoding]::UTF8; '+cmd+'\nif (!$?) {if ($LASTEXITCODE) {exit $LASTEXITCODE}; exit 1}'] if os.name=='nt' else ['bash','-lc',cmd]
         proc=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
@@ -175,15 +190,24 @@ with open(folder/'output','ab',buffering=0) as log:
                     k32.CloseHandle(h)
             except Exception:
                 job=None
-        record('pid',{'runner':os.getpid(),'child':proc.pid,'pgid':proc.pid if os.name!='nt' else None})
-        if (folder/'stopped').exists():
+        record('pid',{'runner':os.getpid(),'child':proc.pid,'pgid':proc.pid if os.name!='nt' else None,
+                      'job':bool(job)})
+        # Only the runner owns the job handle. Observe stop requests even
+        # after launch, including when taskkill is unavailable to the caller.
+        if job:
+            while not (folder/'stopped').exists():
+                try:
+                    proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+        if (folder/'stopped').exists() and (not job or proc.poll() is None):
             try:
                 if os.name=='nt':
-                    if job:
-                        job[0].TerminateJobObject(job[1],1)
-                    subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
-                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    if not job or not job[0].TerminateJobObject(job[1],1):
+                        subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
+                                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                       creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 else:
                     os.killpg(proc.pid,signal.SIGTERM)
             except OSError:
@@ -230,9 +254,20 @@ def read_pid_info(pid_file):
     for _ in range(10):
         try:
             data = json.loads(pid_file.read_text(encoding='utf8'))
-            if isinstance(data, dict) and isinstance(data.get('child'), int) and data['child'] > 0:
-                return data
-            break
+            if not isinstance(data, dict):
+                break
+            child = data.get('child')
+            group = data.get('pgid')
+            # JSON booleans are integers in Python. Never interpret one as a
+            # process ID or accept a group unrelated to our session leader.
+            max_pid = 0xffffffff if os.name == 'nt' else 0x7fffffff
+            if type(child) is not int or not 1 < child <= max_pid:
+                break
+            if group is not None and (type(group) is not int or group != child):
+                break
+            if type(data.get('job', False)) is not bool:
+                break
+            return data
         except (OSError, ValueError):
             time.sleep(.05)
     return None
@@ -242,6 +277,11 @@ def kill_build_tree(info, done):
     child_pid = info['child']
     pgid = info.get('pgid')
     if os.name == 'nt':
+        # The runner can terminate its own job without looking up a potentially
+        # recycled PID. It also owns the taskkill fallback for that job.
+        if info.get('job'):
+            wait_file(done, 3.0)
+            return
         try:
             sp.run(['taskkill', '/F', '/T', '/PID', str(child_pid)],
                    stdout=sp.DEVNULL, stderr=sp.DEVNULL, creationflags=FLAGS, timeout=10)
@@ -249,23 +289,41 @@ def kill_build_tree(info, done):
             pass
         wait_file(done, 3.0)
         return
+    group = isinstance(pgid, int) and pgid == child_pid
+    deadline = time.monotonic() + 2.0
     for sig, budget in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 1.5)):
         try:
-            if isinstance(pgid, int) and pgid > 0:
+            if group:
                 os.killpg(pgid, sig)
             else:
                 os.kill(child_pid, sig)
         except ProcessLookupError:
-            pass
+            # Never signal a PID or group again after it has disappeared.
+            wait_file(done, budget)
+            return
         except PermissionError:
-            try:
-                os.kill(child_pid, sig)
-            except OSError:
-                pass
+            if group and not done.exists():
+                try:
+                    os.kill(child_pid, sig)
+                except OSError:
+                    pass
         except OSError:
             pass
-        if wait_file(done, budget):
+        if not wait_file(done, budget):
+            continue
+        if not group or sig == signal.SIGKILL:
             return
+        # The exit file records only the session leader. Give descendants
+        # the remainder of the TERM grace period before escalating the group.
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except OSError:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(.05, remaining))
 
 
 def task(q, root):
@@ -277,14 +335,20 @@ def task(q, root):
         cmd = q.get('command')
         if not isinstance(cmd, str) or not cmd.strip():
             raise ValueError('缺少构建命令')
+        payload = cmd.encode()
         folder.mkdir(mode=0o700, parents=True)
-        (folder/'project').write_text(str(root), encoding='utf8')
-        (folder/'output').touch()
-        proc = sp.Popen([sys.executable, '-I', '-c', RUN, str(folder)], cwd=root,
-                        stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
-                        start_new_session=os.name != 'nt', creationflags=FLAGS)
-        proc.stdin.write(cmd.encode())
-        proc.stdin.close()
+        try:
+            (folder/'project').write_text(str(root), encoding='utf8')
+            (folder/'output').touch()
+            proc = sp.Popen([sys.executable, '-I', '-c', RUN, str(folder), str(len(payload))], cwd=root,
+                            stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                            start_new_session=os.name != 'nt', creationflags=FLAGS)
+        except (OSError, ValueError):
+            # Only a freshly created task without a runner can be discarded.
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        with proc.stdin:
+            write_all(proc.stdin, payload)
         return ident
     if not folder.exists():
         if q['op'] == 'cleanBuild':
@@ -306,26 +370,36 @@ def task(q, root):
                 if attempt < 2:
                     time.sleep(.02)
         return default
-    if q['op'] == 'cleanBuild':
+
+    def exit_code():
         if not done.exists():
+            return None
+        code = read_num(done, int)
+        if code is None:
+            raise ValueError('无法读取构建退出状态，请在主机核对构建结果')
+        return code
+
+    if q['op'] == 'cleanBuild':
+        if exit_code() is None:
             raise ValueError('只能清理已结束的构建日志')
         staging = folder.with_name(f'.removing-{uuid.uuid4().hex[:12]}')
         os.replace(folder, staging)
         shutil.rmtree(staging)
         return True
     if q['op'] == 'stop':
-        if done.exists():
-            return dict(stopped=False, alreadyFinished=True, code=read_num(done, int, 0))
-        if pulse.exists():
-            last = read_num(pulse, float, 0.0)
-            if abs(time.time() - last) > 30:
-                raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
         pid_file = folder/'pid'
         deadline = time.monotonic() + 2.0
-        while not pid_file.exists() and not done.exists() and time.monotonic() < deadline:
+        # The runner publishes its first heartbeat and PID independently.
+        while (not pid_file.exists() or not pulse.exists()) and not done.exists() and time.monotonic() < deadline:
             time.sleep(.05)
-        if done.exists():
-            return dict(stopped=False, alreadyFinished=True, code=read_num(done, int, 0))
+        code = exit_code()
+        if code is not None:
+            return dict(stopped=False, alreadyFinished=True, code=code)
+        # A stale PID can now belong to an unrelated process. Missing or
+        # non-finite timestamps cannot establish that the runner is live.
+        last = read_num(pulse, float, 0.0)
+        if not abs(time.time() - last) <= 30:
+            raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
         info = read_pid_info(pid_file) if pid_file.exists() else None
         if info is None:
             raise ValueError('无法获取构建进程信息，可能由旧版本启动或已退出')
@@ -333,10 +407,9 @@ def task(q, root):
         flag.write_text(str(time.time()), encoding='utf8')
         os.replace(flag, folder/'stopped')
         kill_build_tree(info, done)
-        return dict(stopped=True, alreadyFinished=False,
-                    code=read_num(done, int, None) if done.exists() else None)
+        return dict(stopped=True, alreadyFinished=False, code=exit_code())
     offset = int(q['offset'])
-    code = read_num(done, int, None) if done.exists() else None
+    code = exit_code()
     active = False
     if code is None and pulse.exists():
         last = read_num(pulse, float, None)

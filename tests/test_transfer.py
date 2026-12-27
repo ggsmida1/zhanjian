@@ -111,6 +111,30 @@ class TransferTests(unittest.TestCase):
             tr.partial_file(str(self.local / "out"), token)
         self.assertEqual(original.read_bytes(), b"keep")
 
+    def test_transmit_does_not_send_a_same_size_replacement(self):
+        source = self.local / "firmware.img"
+        replacement = self.local / "other.img"
+        for stage in ("listed", "negotiating"):
+            with self.subTest(stage=stage):
+                source.write_bytes(b"expected")
+                replacement.write_bytes(b"switched")
+                stamp = source.stat().st_mtime_ns
+                os.utime(replacement, ns=(stamp, stamp))
+                wire = io.BytesIO()
+
+                def tick(*args, **kwargs):
+                    if stage == "listed" and "total" in kwargs:
+                        os.replace(replacement, source)
+
+                def reply(_):
+                    if stage == "negotiating" and replacement.exists():
+                        os.replace(replacement, source)
+                    return dict(skip=False, result={})
+
+                with patch.object(tr, "read", reply), self.assertRaisesRegex(ValueError, "源文件已变化"):
+                    tr.transmit(str(source), io.BytesIO(), wire, tick)
+                self.assertNotIn(b"switched", wire.getvalue())
+
     def test_build_file_must_still_match_the_selected_size(self):
         path = self.remote / "firmware.img"
         path.write_bytes(b"boot")
@@ -118,6 +142,31 @@ class TransferTests(unittest.TestCase):
             self.copy(path, self.local, False, buildSize=5)
         self.assertFalse((self.local / path.name).exists())
         self.assertEqual(self.copy(path, self.local, False, buildSize=4)["copied"], 1)
+
+    def test_overwrite_cannot_clobber_an_earlier_entry_from_the_same_transfer(self):
+        def wire(second):
+            stream = io.BytesIO()
+            tr.send(stream, dict(total=6, skipped=0))
+            tr.send(stream, dict(kind="dir", parts=["out"], size=0))
+            for name, payload in [("A.mk", b"one"), (second, b"two")]:
+                tr.send(stream, dict(kind="file", parts=["out", name], size=3))
+                stream.write(payload)
+                tr.send(stream, dict(sha256=hashlib.sha256(payload).hexdigest()))
+            tr.send(stream, dict(end=True))
+            stream.seek(0)
+            return stream
+
+        target = self.local / "out" / "A.mk"
+        for name in (["A.mk", "a.mk"] if os.name == "nt" else ["A.mk"]):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "目标重名"):
+                    tr.receive(str(self.local), "out", "overwrite", wire(name),
+                               io.BytesIO(), lambda *a, **kw: None)
+                self.assertEqual(target.read_bytes(), b"one")
+        result = tr.receive(str(self.remote), "out", "rename", wire("A.mk"),
+                            io.BytesIO(), lambda *a, **kw: None)
+        self.assertEqual(result["verified"], 2)
+        self.assertEqual((self.remote / "out" / "A (1).mk").read_bytes(), b"two")
 
     def test_directory_merge_keeps_unrelated_and_skips_existing(self):
         for folder in [self.local, self.remote]:
@@ -139,6 +188,31 @@ class TransferTests(unittest.TestCase):
                 tr.receive_file(io.BytesIO(data), str(dst), 3, "overwrite", lambda *a: None)
             self.assertEqual(dst.read_bytes(), b"original")
             self.assertEqual(list(self.local.iterdir()), [dst])
+
+    def test_cache_mutation_while_waiting_for_digest_preserves_destination(self):
+        dst = self.local / "boot.img"
+        dst.write_bytes(b"original")
+        data = b"verified bytes"
+
+        def change_checkpoint(_stream):
+            part, = self.local.glob("*.part")
+            with part.open("ab") as f:
+                f.write(b"extra")
+            return dict(sha256=hashlib.sha256(data).hexdigest())
+
+        for token in (None, "a" * 64):
+            with self.subTest(resumable=bool(token)), patch.object(tr, "read", change_checkpoint):
+                with self.assertRaisesRegex(ValueError, "缓存文件已变化"):
+                    tr.receive_file(io.BytesIO(data), str(dst), len(data), "overwrite",
+                                    lambda *a: None, io.BytesIO(), token)
+                self.assertEqual(dst.read_bytes(), b"original")
+
+    def test_windows_console_device_names_are_never_destinations(self):
+        with patch.object(tr.os, "name", "nt"):
+            for name in ("CONIN$", "conout$.txt", "ConIn$ .log"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    tr.component(name)
+            self.assertEqual(tr.component("conout.log"), "conout.log")
 
     def test_path_confinement(self):
         for name in ("..", "../x", "a\\b", "/root", "x\0z"):

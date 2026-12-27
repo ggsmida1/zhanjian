@@ -40,6 +40,9 @@ def file_version(data, meta):
     return h.hexdigest()
 
 # --- files.py ---
+from contextlib import contextmanager
+
+
 def child(root, name):
     p = root / name
     try:
@@ -74,10 +77,33 @@ def project_directory(root, name):
     return str(folder)
 
 
-def read(p):
-    if not p.is_file() or p.stat().st_size > LIMIT:
+def read_checked(p, info, count):
+    with p.open('rb') as stream:
+        # Never combine data from a replacement with the previous inode's
+        # editor version, read-only status, or preview limits.
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(info, opened) or not stat.S_ISREG(opened.st_mode):
+            raise ValueError('读取期间文件已变化，请重新打开')
+        data = stream.read(count)
+        # A read can span several system calls. Do not return mixed bytes
+        # as an editable version when a concurrent writer changed the inode.
+        after = os.fstat(stream.fileno())
+        if (after.st_size != opened.st_size or after.st_mtime_ns != opened.st_mtime_ns
+                # Windows path stat infers execute bits for .cmd/.bat, fstat does not.
+                or after.st_nlink != info.st_nlink or (after.st_mode ^ info.st_mode) & 0o222):
+            raise ValueError('读取期间文件已变化，请重新打开')
+        return data
+
+
+def read(p, info=None):
+    if info is None:
+        info = p.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > LIMIT:
         raise ValueError('仅支持 4 MiB 以内普通文件')
-    data = p.read_bytes()
+    # The file can grow between stat and open, including during save validation.
+    data = read_checked(p, info, LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError('仅支持 4 MiB 以内普通文件')
     if b'\x00' in data:
         raise ValueError('二进制文件不支持编辑')
     return data
@@ -90,11 +116,11 @@ def readonly(p, meta):
 
 
 def read_reply(p, meta, view=None):
+    info = p.stat() if stat.S_ISLNK(meta.st_mode) else meta
     if view not in ('editor', 'head'):
-        data = read(p)
+        data = read(p, info)
         text = data.decode('utf8')
     else:
-        info = p.stat() if stat.S_ISLNK(meta.st_mode) else meta
         size = info.st_size
         if not stat.S_ISREG(info.st_mode):
             return dict(problem='special', readonly=True)
@@ -102,8 +128,7 @@ def read_reply(p, meta, view=None):
         # reads even if the file grows between stat and opening the descriptor.
         large = size > LIMIT
         count = (PREVIEW_BYTES if view == 'head' else 8192) if large else LIMIT + 1
-        with p.open('rb') as stream:
-            data = stream.read(count)
+        data = read_checked(p, info, count)
         if b'\0' in data:
             return dict(problem='binary', size=size, readonly=True)
         if not large and len(data) > LIMIT:
@@ -179,6 +204,32 @@ def exact_read(root, name, scope, view=None, *, search_filters=True):
     return read_reply(p, meta, view)
 
 
+@contextmanager
+def save_guard(p, meta):
+    # Helpers run in separate processes. Serialize the last identity check
+    # and rename for this file only, with automatic release on process exit.
+    busy = '另一个工作台进程正在保存此文件。草稿仍保留，请重新核对'
+    if os.name == 'nt':
+        # Holding the source open on Windows would block our own replacement.
+        lock = p.with_name(f'.wb-save-{meta.st_dev:x}-{meta.st_ino:x}.lock')
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
+        except FileExistsError as exc:
+            raise ValueError(busy) from exc
+    else:
+        import fcntl
+        fd = os.open(p, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        if os.name != 'nt':
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(busy) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def save(p, q):
     meta = p.lstat()
     data = q['text'].encode()
@@ -187,32 +238,57 @@ def save(p, q):
     if readonly(p, meta):
         raise ValueError('链接或只读文件，无法保存')
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix='.wb-')
+    identity = None
     try:
         with os.fdopen(fd, 'wb') as out:
+            identity = os.fstat(fd)
             out.write(data)
             out.flush()
-            os.fsync(out.fileno())
-        if hasattr(os, 'chown'):
-            try:
-                os.chown(tmp, meta.st_uid, meta.st_gid)
-            except PermissionError:
-                pass
-        os.chmod(tmp, stat.S_IMODE(meta.st_mode))
-        # os.replace keeps the temporary file's identity. Looking it up by
-        # destination path after publication could pick up a later writer.
-        version = file_version(data, os.stat(tmp))
+            # Change permissions on the open file, never on a replacement
+            # installed at its temporary name. Windows only exposes readonly.
+            if hasattr(os, 'fchown') and (identity.st_uid, identity.st_gid) != (meta.st_uid, meta.st_gid):
+                try:
+                    os.fchown(fd, meta.st_uid, meta.st_gid)
+                except PermissionError as exc:
+                    # Applying the old mode to a different group could expose
+                    # the draft to readers who could not read the source.
+                    raise ValueError('无法保留原文件的所有者或属组，未保存') from exc
+            if hasattr(os, 'fchmod'):
+                os.fchmod(fd, stat.S_IMODE(meta.st_mode))
+            os.fsync(fd)
+        # Windows may finalize the write timestamp only when the handle closes.
+        written = os.lstat(tmp)
+        version = file_version(data, identity)
         # Check identity *after* the potentially slow read. A second editor
         # can replace the path while our descriptor still reads the old file.
         original = file_version(read(p), meta)
-        now = p.lstat()
-        if (not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
-                or now.st_mode != meta.st_mode or now.st_nlink != 1
-                or now.st_size != meta.st_size or original != q['hash']):
-            raise ValueError('文件已被外部修改。草稿仍保留，请复制后重新打开文件比对')
-        os.replace(tmp, p)
+        # Coarse filesystem timestamps can hide a same-length rewrite. Keep
+        # this bounded read outside the lock, then recheck both paths inside.
+        if (not os.path.samestat(identity, written) or written.st_size != len(data)
+                or read_checked(Path(tmp), written, len(data) + 1) != data):
+            raise ValueError('保存临时文件已被外部修改。草稿仍保留，请重试')
+        with save_guard(p, meta):
+            now = p.lstat()
+            if (not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
+                    or now.st_mode != meta.st_mode or now.st_nlink != 1
+                    or now.st_uid != meta.st_uid or now.st_gid != meta.st_gid
+                    or now.st_size != meta.st_size or original != q['hash']):
+                raise ValueError('文件已被外部修改。草稿仍保留，请复制后重新打开文件比对')
+            staged = os.lstat(tmp)
+            if (not os.path.samestat(identity, staged)
+                    or staged.st_nlink != 1 or staged.st_size != len(data)
+                    or staged.st_uid != meta.st_uid or staged.st_gid != meta.st_gid
+                    or staged.st_mtime_ns != written.st_mtime_ns):
+                raise ValueError('保存临时文件已被外部修改。草稿仍保留，请重试')
+            os.replace(tmp, p)
+            tmp = None
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        if tmp is not None and identity is not None:
+            try:
+                if os.path.samestat(identity, os.lstat(tmp)):
+                    os.unlink(tmp)
+            except FileNotFoundError:
+                pass
     return version
 
 
@@ -250,7 +326,7 @@ def directory(root, p, q, cache=None, retry=True):
             and cache['path'] == str(p) and cache['stamp'] == stamp
             and time.monotonic() < cache['expires']):
         page = slice_page(root, cache['items'], cache['revision'], anchor, offset, limit,
-                          verify_at=p if reveal else None)
+                          verify_at=p, retry_missing=reveal)
         if page is not None:
             return page
     # Expanding a small child should not evict its paginated parent.
@@ -294,21 +370,26 @@ def directory(root, p, q, cache=None, retry=True):
     return slice_page(root, items, current, anchor, offset, limit, fallback=fallback)
 
 
-def slice_page(root, items, current, anchor, offset, limit, verify_at=None, fallback=False):
+def slice_page(root, items, current, anchor, offset, limit, verify_at=None, fallback=False,
+               retry_missing=False):
     anchor_missing = False
     if anchor is not None:
         index = next((i for i, item in enumerate(items) if item[0] == anchor), None)
-        if verify_at is not None:
-            # An unversioned reveal may target a new or replaced entry on a
-            # filesystem with coarse timestamps. Fall back to a fresh listing.
-            if index is None:
-                return None
+        # A reveal can target a new entry. A versioned lookup can also
+        # lose an existing entry without changing a coarse directory stamp.
+        if index is None and retry_missing:
+            return None
+        if verify_at is not None and index is not None:
             name, folder = items[index]
             try:
-                mode = (verify_at / name).lstat().st_mode
-            except OSError:
-                return None
-            if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) != folder:
+                entry = verify_at / name
+                mode = entry.lstat().st_mode
+                if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) != folder:
+                    return None
+                # On Windows lstat can still succeed after a case-only rename.
+                if os.name == 'nt' and entry.resolve(strict=True).name != name:
+                    return None
+            except (OSError, RuntimeError):
                 return None
         if index is None:
             if not fallback:
@@ -722,7 +803,7 @@ def search(root, q, cancelled=None):
 
 # --- git_ops.py ---
 def run_git_show(command, timeout, **options):
-    """Stop producing a large patch once its preview is full, even on Windows."""
+    """Bound read-only Git output without waiting for a large result to finish."""
     import queue
     import threading
 
@@ -753,7 +834,7 @@ def run_git_show(command, timeout, **options):
             if isinstance(data, OSError):
                 raise data
             if stream is proc.stdout and len(data) > LIMIT:
-                # The caller labels this as an incomplete preview.
+                # The caller labels patch previews and rejects incomplete structured data.
                 return sp.CompletedProcess(command, 0, data, b'')
             output[stream] = data
         code = proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -781,11 +862,18 @@ def git(folder, *args, missing_ok=False, report_warnings=False, deadline=None, m
         env.pop(key, None)
     # Python 3.6 on older BSP hosts predates subprocess.run(capture_output=...).
     preview_op = args[0] in ('show', 'diff')
+    # Use the actual subcommand after our read-only options. Never terminate
+    # a Git write merely because it emitted more output than the UI can show.
+    command = args[1:] if args[0] == '--no-optional-locks' else args
+    if command and command[0] == '-c':
+        command = command[2:]
+    bounded_read = preview_op or (command and command[0] in (
+        'blame', 'for-each-ref', 'log', 'status', 'ls-files'))
     timeout = 45 if deadline is None else min(45, deadline - time.monotonic())
     if timeout <= 0:
         raise ValueError('批量查询超时，请单独重试此仓库')
     try:
-        run = run_git_show if preview_op else sp.run
+        run = run_git_show if bounded_read else sp.run
         stdin = {'stdin': sp.DEVNULL} if message is None else {'input': message.encode('utf8')}
         p = run(['git', '--no-pager', '-c', 'core.quotePath=false', '-c', 'color.ui=false',
                  '-c', 'log.showSignature=false', '-c', 'diff.autoRefreshIndex=false', *args],
@@ -1289,16 +1377,22 @@ def switch_branch(folder, requested, remote_ref=None):
     # Treat staged, unstaged, conflicted and untracked paths alike. Git's
     # normal untracked mode reports a whole untracked directory as one item,
     # avoiding a costly recursive walk through large BSP trees.
-    dirty = git(folder, 'status', '--porcelain=v1', '-z', '--untracked-files=normal')
+    dirty, warning = git(folder, 'status', '--porcelain=v1', '-z', '--untracked-files=normal',
+                         report_warnings=True)
+    if warning:
+        # Git can return zero after skipping an unreadable subtree.
+        raise ValueError('无法确认工作区干净，已阻止切换分支：' + warning[:500])
     if dirty:
         count = len([entry for entry in dirty.split('\0') if entry])
         raise ValueError(f'工作区有 {count} 项未提交改动，已阻止切换分支。请先自行提交或处理改动后重试')
 
+    # A clean status omits ignored settings and build outputs. Let checkout
+    # check for collisions against the destination tree before it writes.
     if remote_ref is not None:
         # -b refuses to replace a branch created since the listing. Never fetch here.
-        git(folder, 'checkout', '--quiet', '--track', '-b', requested, remote_ref)
+        git(folder, 'checkout', '--quiet', '--no-overwrite-ignore', '--track', '-b', requested, remote_ref)
     else:
-        git(folder, 'checkout', '--quiet', '--no-guess', requested)
+        git(folder, 'checkout', '--quiet', '--no-overwrite-ignore', '--no-guess', requested)
     current = read_head_branch(folder)
     if current != requested:
         raise ValueError('Git 命令已返回，但当前分支未能核实，请刷新 Git 状态')
@@ -1413,12 +1507,52 @@ def validate_file_name(name):
         raise ValueError('Git 文件路径无效，请刷新')
 
 
+@contextmanager
+def git_write_guard(folder):
+    # Git locks the index during individual commands. Hold our own per-worktree
+    # guard across the snapshot checks and command so another helper cannot
+    # stage unreviewed files between the last check and commit.
+    meta = resolve_git_dir(folder)
+    if meta is None:
+        raise ValueError('未识别 Git 仓库，请刷新后重试')
+    busy = '此仓库正在执行其他 Git 写入，请刷新后重试'
+    if os.name == 'nt':
+        try:
+            fd = os.open(meta / 'workbench-write.lock',
+                         os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
+        except FileExistsError as exc:
+            raise ValueError(busy) from exc
+    else:
+        import fcntl
+        fd = os.open(meta, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if os.name != 'nt':
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(busy) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def check_snapshot(folder, expected):
     branch = read_head_branch(folder)
     if (not isinstance(expected, dict) or not branch or branch == '分支名不是 UTF-8' or
             expected.get('branch') != branch or expected.get('index') != index_identity(folder) or
             expected.get('tip') != current_tip(folder)):
         raise ValueError('分支、基线或暂存区已变化，请刷新 Git 后重新核对')
+
+
+def exact_git_paths(names):
+    # A literal pathspec still matches descendants if a file is replaced
+    # with a directory. Keep the exclusion in the Git command itself.
+    specs = []
+    for name in names:
+        validate_file_name(name)
+        escaped = name.translate(str.maketrans({'[': '[[]', '*': '[*]', '?': '[?]', '\\': '\\\\'}))
+        specs.extend([':(literal)' + name, ':(exclude,glob)' + escaped + '/**'])
+    return specs
 
 
 def change_index(folder, q):
@@ -1459,7 +1593,28 @@ def change_index(folder, q):
         if not adding and state[0] == 'R':
             validate_file_name(item['old'])
             selected.add(item['old'])
-    paths = [':(literal)' + name for name in sorted(selected)]
+    if not adding:
+        # Resetting a literal path can restore a whole subtree, even if the
+        # directory no longer exists on disk. A rename also resets its old path.
+        staged = {}
+        for item in status['items']:
+            layer = item['state'][0]
+            if layer not in ' ?':
+                staged[item['name']] = layer
+                if layer == 'R':
+                    staged[item['old']] = 'D'
+        for path, layer in staged.items():
+            parent = path.rpartition('/')[0]
+            while parent:
+                # Restoring a deleted child forces Git to remove an index
+                # file at its parent. Removing a newly added child doesn't.
+                if ((parent in selected and path not in selected) or
+                        (path in selected and layer == 'D' and parent in staged and parent not in selected)):
+                    raise ValueError('撤销暂存会影响未选择的文件，请核对相关路径后重试')
+                parent = parent.rpartition('/')[0]
+    paths = exact_git_paths(sorted(selected)) if adding else [':(literal)' + name for name in sorted(selected)]
+    if sum(len(spec.encode('utf8')) + 3 for spec in paths) > (26000 if os.name == 'nt' else 524288):
+        raise ValueError('一次选择的路径过多，请分批处理')
     check_snapshot(folder, expected)
     if adding:
         git(folder, 'add', '-A', '--', *paths)
@@ -1547,8 +1702,9 @@ def read_git_blob(folder, rev, name):
         raise ValueError('二进制文件不支持全文对比')
     try:
         return data.decode('utf8')
-    except UnicodeDecodeError:
-        return data.decode('utf8', 'replace')
+    except UnicodeDecodeError as exc:
+        # Replacement characters can hide a real change between two Git blobs.
+        raise ValueError('文件编码非 UTF-8，无法全文对比') from exc
 
 
 def read_worktree_blob(folder, name):
@@ -1762,13 +1918,7 @@ def git_diff(p, q):
         options.append('--find-renames' if layer == 'R' else '--find-copies')
     # Even a literal pathspec includes descendants. A file replaced by a
     # directory can otherwise show unrelated additions on its deletion row.
-    specs = []
-    for name in paths:
-        validate_file_name(name)
-        # "name/" also excludes the gitlink itself. Match only children
-        # and escape metacharacters in the literal portion of the glob.
-        escaped = name.translate(str.maketrans({'[': '[[]', '*': '[*]', '?': '[?]', '\\': '\\\\'}))
-        specs.extend([':(literal)' + name, ':(exclude,glob)' + escaped + '/**'])
+    specs = exact_git_paths(paths)
     return git(p, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
                '--src-prefix=a/', '--dst-prefix=b/', *options, '--', *specs)
 
@@ -1874,16 +2024,25 @@ def build_files(root, q):
 
 def download_build_file(q, output):
     path = build_output(Path(q['root']).resolve(), q)
-    if not path.is_file():
+    selected = path.lstat()
+    if not stat.S_ISREG(selected.st_mode):
         raise ValueError('请选择普通文件')
     with path.open('rb') as stream:
         before = os.fstat(stream.fileno())
-        if before.st_size != q['size'] or before.st_nlink != 1:
+        if (not os.path.samestat(selected, before) or before.st_mtime_ns != selected.st_mtime_ns
+                or before.st_size != q['size'] or before.st_nlink != 1):
             raise ValueError('文件已改变或是硬链接，请刷新目录')
-        output.write(f'WB:{before.st_size}\n'.encode())
-        shutil.copyfileobj(stream, output, 1024 * 1024)
+        write_all(output, f'WB:{before.st_size}\n'.encode())
+        remaining = before.st_size
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError('下载期间文件发生变化')
+            write_all(output, chunk)
+            remaining -= len(chunk)
         after = os.fstat(stream.fileno())
-        if after.st_mtime_ns != before.st_mtime_ns or after.st_size != before.st_size:
+        if (after.st_mtime_ns != before.st_mtime_ns or after.st_size != before.st_size
+                or after.st_nlink != 1):
             raise ValueError('下载期间文件发生变化')
 
 
@@ -1928,7 +2087,13 @@ pt.start()
 with open(folder/'output','ab',buffering=0) as log:
     job=None
     try:
-        cmd=sys.stdin.buffer.read().decode()
+        # EOF can also mean the launching helper was interrupted. Never run
+        # a partial command, even when its prefix is a valid shell script.
+        expected=int(sys.argv[2])
+        payload=sys.stdin.buffer.read(expected+1)
+        if len(payload)!=expected:
+            raise ValueError('构建命令未完整接收，已取消启动')
+        cmd=payload.decode()
         args=['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',
               '[Console]::OutputEncoding=[Text.Encoding]::UTF8; '+cmd+'\nif (!$?) {if ($LASTEXITCODE) {exit $LASTEXITCODE}; exit 1}'] if os.name=='nt' else ['bash','-lc',cmd]
         proc=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
@@ -1950,15 +2115,24 @@ with open(folder/'output','ab',buffering=0) as log:
                     k32.CloseHandle(h)
             except Exception:
                 job=None
-        record('pid',{'runner':os.getpid(),'child':proc.pid,'pgid':proc.pid if os.name!='nt' else None})
-        if (folder/'stopped').exists():
+        record('pid',{'runner':os.getpid(),'child':proc.pid,'pgid':proc.pid if os.name!='nt' else None,
+                      'job':bool(job)})
+        # Only the runner owns the job handle. Observe stop requests even
+        # after launch, including when taskkill is unavailable to the caller.
+        if job:
+            while not (folder/'stopped').exists():
+                try:
+                    proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+        if (folder/'stopped').exists() and (not job or proc.poll() is None):
             try:
                 if os.name=='nt':
-                    if job:
-                        job[0].TerminateJobObject(job[1],1)
-                    subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
-                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    if not job or not job[0].TerminateJobObject(job[1],1):
+                        subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
+                                       stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                       creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 else:
                     os.killpg(proc.pid,signal.SIGTERM)
             except OSError:
@@ -2005,9 +2179,20 @@ def read_pid_info(pid_file):
     for _ in range(10):
         try:
             data = json.loads(pid_file.read_text(encoding='utf8'))
-            if isinstance(data, dict) and isinstance(data.get('child'), int) and data['child'] > 0:
-                return data
-            break
+            if not isinstance(data, dict):
+                break
+            child = data.get('child')
+            group = data.get('pgid')
+            # JSON booleans are integers in Python. Never interpret one as a
+            # process ID or accept a group unrelated to our session leader.
+            max_pid = 0xffffffff if os.name == 'nt' else 0x7fffffff
+            if type(child) is not int or not 1 < child <= max_pid:
+                break
+            if group is not None and (type(group) is not int or group != child):
+                break
+            if type(data.get('job', False)) is not bool:
+                break
+            return data
         except (OSError, ValueError):
             time.sleep(.05)
     return None
@@ -2017,6 +2202,11 @@ def kill_build_tree(info, done):
     child_pid = info['child']
     pgid = info.get('pgid')
     if os.name == 'nt':
+        # The runner can terminate its own job without looking up a potentially
+        # recycled PID. It also owns the taskkill fallback for that job.
+        if info.get('job'):
+            wait_file(done, 3.0)
+            return
         try:
             sp.run(['taskkill', '/F', '/T', '/PID', str(child_pid)],
                    stdout=sp.DEVNULL, stderr=sp.DEVNULL, creationflags=FLAGS, timeout=10)
@@ -2024,23 +2214,41 @@ def kill_build_tree(info, done):
             pass
         wait_file(done, 3.0)
         return
+    group = isinstance(pgid, int) and pgid == child_pid
+    deadline = time.monotonic() + 2.0
     for sig, budget in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 1.5)):
         try:
-            if isinstance(pgid, int) and pgid > 0:
+            if group:
                 os.killpg(pgid, sig)
             else:
                 os.kill(child_pid, sig)
         except ProcessLookupError:
-            pass
+            # Never signal a PID or group again after it has disappeared.
+            wait_file(done, budget)
+            return
         except PermissionError:
-            try:
-                os.kill(child_pid, sig)
-            except OSError:
-                pass
+            if group and not done.exists():
+                try:
+                    os.kill(child_pid, sig)
+                except OSError:
+                    pass
         except OSError:
             pass
-        if wait_file(done, budget):
+        if not wait_file(done, budget):
+            continue
+        if not group or sig == signal.SIGKILL:
             return
+        # The exit file records only the session leader. Give descendants
+        # the remainder of the TERM grace period before escalating the group.
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except OSError:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(.05, remaining))
 
 
 def task(q, root):
@@ -2052,14 +2260,20 @@ def task(q, root):
         cmd = q.get('command')
         if not isinstance(cmd, str) or not cmd.strip():
             raise ValueError('缺少构建命令')
+        payload = cmd.encode()
         folder.mkdir(mode=0o700, parents=True)
-        (folder/'project').write_text(str(root), encoding='utf8')
-        (folder/'output').touch()
-        proc = sp.Popen([sys.executable, '-I', '-c', RUN, str(folder)], cwd=root,
-                        stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
-                        start_new_session=os.name != 'nt', creationflags=FLAGS)
-        proc.stdin.write(cmd.encode())
-        proc.stdin.close()
+        try:
+            (folder/'project').write_text(str(root), encoding='utf8')
+            (folder/'output').touch()
+            proc = sp.Popen([sys.executable, '-I', '-c', RUN, str(folder), str(len(payload))], cwd=root,
+                            stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                            start_new_session=os.name != 'nt', creationflags=FLAGS)
+        except (OSError, ValueError):
+            # Only a freshly created task without a runner can be discarded.
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        with proc.stdin:
+            write_all(proc.stdin, payload)
         return ident
     if not folder.exists():
         if q['op'] == 'cleanBuild':
@@ -2081,26 +2295,36 @@ def task(q, root):
                 if attempt < 2:
                     time.sleep(.02)
         return default
-    if q['op'] == 'cleanBuild':
+
+    def exit_code():
         if not done.exists():
+            return None
+        code = read_num(done, int)
+        if code is None:
+            raise ValueError('无法读取构建退出状态，请在主机核对构建结果')
+        return code
+
+    if q['op'] == 'cleanBuild':
+        if exit_code() is None:
             raise ValueError('只能清理已结束的构建日志')
         staging = folder.with_name(f'.removing-{uuid.uuid4().hex[:12]}')
         os.replace(folder, staging)
         shutil.rmtree(staging)
         return True
     if q['op'] == 'stop':
-        if done.exists():
-            return dict(stopped=False, alreadyFinished=True, code=read_num(done, int, 0))
-        if pulse.exists():
-            last = read_num(pulse, float, 0.0)
-            if abs(time.time() - last) > 30:
-                raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
         pid_file = folder/'pid'
         deadline = time.monotonic() + 2.0
-        while not pid_file.exists() and not done.exists() and time.monotonic() < deadline:
+        # The runner publishes its first heartbeat and PID independently.
+        while (not pid_file.exists() or not pulse.exists()) and not done.exists() and time.monotonic() < deadline:
             time.sleep(.05)
-        if done.exists():
-            return dict(stopped=False, alreadyFinished=True, code=read_num(done, int, 0))
+        code = exit_code()
+        if code is not None:
+            return dict(stopped=False, alreadyFinished=True, code=code)
+        # A stale PID can now belong to an unrelated process. Missing or
+        # non-finite timestamps cannot establish that the runner is live.
+        last = read_num(pulse, float, 0.0)
+        if not abs(time.time() - last) <= 30:
+            raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
         info = read_pid_info(pid_file) if pid_file.exists() else None
         if info is None:
             raise ValueError('无法获取构建进程信息，可能由旧版本启动或已退出')
@@ -2108,10 +2332,9 @@ def task(q, root):
         flag.write_text(str(time.time()), encoding='utf8')
         os.replace(flag, folder/'stopped')
         kill_build_tree(info, done)
-        return dict(stopped=True, alreadyFinished=False,
-                    code=read_num(done, int, None) if done.exists() else None)
+        return dict(stopped=True, alreadyFinished=False, code=exit_code())
     offset = int(q['offset'])
-    code = read_num(done, int, None) if done.exists() else None
+    code = exit_code()
     active = False
     if code is None and pulse.exists():
         last = read_num(pulse, float, None)
@@ -2192,14 +2415,15 @@ def handle(q, cache=None, cancelled=None):
         return save(p, q)
     if op == 'status':
         return git_status_request(p, q)
-    if op in ('stageFiles', 'unstageFiles'):
-        return change_index(p, q)
-    if op == 'commitStaged':
-        return commit_staged(p, q)
+    if op in ('stageFiles', 'unstageFiles', 'commitStaged', 'switch'):
+        with git_write_guard(p):
+            if op == 'switch':
+                return switch_branch(p, q.get('branch'), q.get('remoteRef'))
+            if op == 'commitStaged':
+                return commit_staged(p, q)
+            return change_index(p, q)
     if op == 'branches':
         return local_branches(p)
-    if op == 'switch':
-        return switch_branch(p, q.get('branch'), q.get('remoteRef'))
     if op == 'blame':
         return blame_file(p, q.get('file', ''))
     if op == 'history':
@@ -2229,10 +2453,21 @@ def respond(raw, stream=False, cache=None, cancelled=None, git_stream=False):
         return json.dumps({'error': str(exc)}, ensure_ascii=False, separators=(',', ':'))
 
 
+def write_all(out, data):
+    # Python -u exposes raw stdout. A successful write can consume only
+    # part of the buffer, including part of a multibyte character.
+    view = memoryview(data)
+    while view:
+        sent = out.write(view)
+        if not sent:
+            raise BrokenPipeError('输出中断')
+        view = view[sent:]
+
+
 def write_reply(text):
     out = sys.stdout.buffer
-    out.write(text.encode('utf-8'))
-    out.write(b'\n')
+    write_all(out, text.encode('utf-8'))
+    write_all(out, b'\n')
     out.flush()
 
 

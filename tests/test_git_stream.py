@@ -101,6 +101,63 @@ class GitStream(unittest.TestCase):
         self.call('unstageFiles', names=[name], expected=self.snapshot()['snapshot'])
         self.assertEqual(self.git(self.root, 'diff', '--cached'), b'')
 
+    def test_parallel_stage_cannot_enter_after_the_last_commit_snapshot_check(self):
+        self.init_writes()
+        (self.root / 'reviewed.c').write_bytes(b'approved\n')
+        (self.root / 'later.c').write_bytes(b'not approved\n')
+        self.git(self.root, 'add', 'reviewed.c')
+        expected = self.snapshot()['snapshot']
+        invoke = host.git
+        busy = []
+
+        def race(folder, *args, **kwargs):
+            if args[0] == 'commit':
+                # The second, long-lived helper uses the same valid snapshot.
+                self.assertEqual(self.snapshot()['snapshot'], expected)
+                busy.append(self.call('stageFiles', names=['later.c'], expected=expected, error=True))
+            return invoke(folder, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(host, 'git', race):
+            host.handle(dict(op='commitStaged', root=str(self.root),
+                             message='reviewed change', expected=expected))
+        self.assertEqual(self.git(self.root, 'ls-tree', '--name-only', 'HEAD'), b'reviewed.c\n')
+        self.assertEqual(len(busy), 1)
+        self.assertIn('正在执行', busy[0])
+        self.call('stageFiles', names=['later.c'], expected=self.snapshot()['snapshot'])
+        self.assertEqual(self.git(self.root, 'diff', '--cached', '--name-only'), b'later.c\n')
+
+    def test_write_guard_is_per_worktree_and_released_after_abrupt_exit(self):
+        self.init_writes()
+        self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'base')
+        # Worktrees share refs but have independent HEAD and index files.
+        with tempfile.TemporaryDirectory() as temp:
+            linked = Path(temp).resolve() / 'linked'
+            self.git(self.root, 'worktree', 'add', '-q', '-b', 'other', str(linked))
+            (linked / 'other.c').write_bytes(b'linked')
+            with host.git_write_guard(self.root):
+                for op in ('stageFiles', 'unstageFiles', 'commitStaged', 'switch'):
+                    self.assertIn('正在执行', self.call(op, error=True))
+                snap = self.call('status', root=linked, branch=True,
+                                 reportWarnings=True, writeSnapshot=True)['snapshot']
+                self.call('stageFiles', root=linked, names=['other.c'], expected=snap)
+                self.assertEqual(self.git(linked, 'ls-files'), b'other.c\n')
+
+        code = """import os, sys, pathlib
+sys.path.insert(0, sys.argv[1])
+from src import host
+with host.git_write_guard(pathlib.Path(sys.argv[2])):
+    os._exit(17)
+"""
+        proc = sp.run([sys.executable, '-I', '-B', '-c', code,
+                       str(Path(host.__file__).parent.parent), str(self.root)],
+                      env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(proc.returncode, 17, proc.stderr)
+        self.assertFalse((self.root / '.git' / 'workbench-write.lock').exists())
+        self.assertIn('提交说明', self.call('commitStaged', message='', error=True))
+        (self.root / 'ok.c').write_bytes(b'after error')
+        self.call('stageFiles', names=['ok.c'], expected=self.snapshot()['snapshot'])
+        self.assertEqual(self.git(self.root, 'ls-files'), b'ok.c\n')
+
     def test_git_writes_reject_stale_index_branch_and_unlisted_paths(self):
         self.init_writes()
         f = self.root / 'a.c'
@@ -191,6 +248,77 @@ class GitStream(unittest.TestCase):
         self.git(folder, 'init', '-q')
         self.assertEqual(self.call('status', **args), dict(rediscover=True))
 
+    def test_stage_cannot_recurse_into_a_directory_created_after_validation(self):
+        self.init_writes()
+        name = 'board [1]'
+        selected = self.root / name
+        selected.write_bytes(b'old file')
+        self.git(self.root, 'add', '--', ':(literal)' + name)
+        self.git(self.root, 'commit', '-qm', 'base')
+        selected.unlink()
+        expected = self.snapshot()['snapshot']
+        invoke = host.git
+
+        def replace_before_add(folder, *args, **kwargs):
+            if args[0] == 'add':
+                selected.mkdir()
+                (selected / 'private.cfg').write_bytes(b'not selected')
+            return invoke(folder, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(host, 'git', replace_before_add):
+            host.handle(dict(op='stageFiles', root=str(self.root), names=[name], expected=expected))
+        self.assertEqual(self.git(self.root, 'diff', '--cached', '--name-status', '-z'),
+                         b'D\0' + name.encode() + b'\0')
+        self.assertEqual(self.git(self.root, 'ls-files'), b'')
+        self.assertEqual((selected / 'private.cfg').read_bytes(), b'not selected')
+
+    def test_unstage_child_preserves_a_staged_parent_change(self):
+        self.init_writes()
+        (self.root / 'old').write_bytes(b'old file')
+        (self.root / 'dir').mkdir()
+        (self.root / 'dir' / 'src').write_bytes(b'old child')
+        self.git(self.root, 'add', 'old', 'dir/src')
+        self.git(self.root, 'commit', '-qm', 'base')
+        self.git(self.root, 'rm', '-q', 'old', 'dir/src')
+        (self.root / 'dir').write_bytes(b'staged only')
+        (self.root / 'old').mkdir()
+        child = self.root / 'old' / 'new'
+        child.write_bytes(b'new child')
+        self.git(self.root, 'add', 'dir', 'old/new')
+        (self.root / 'dir').unlink()
+        reason = self.call('unstageFiles', expected=self.snapshot()['snapshot'], names=['dir/src'], error=True)
+        self.assertIn('未选择', reason)
+        self.assertEqual(self.git(self.root, 'show', ':dir'), b'staged only')
+        # Removing an added child from the index has no effect on its deleted parent.
+        self.call('unstageFiles', expected=self.snapshot()['snapshot'], names=['old/new'])
+        self.assertEqual(self.git(self.root, 'ls-files'), b'dir\n')
+        self.assertEqual(child.read_bytes(), b'new child')
+
+    def test_unstage_cannot_drop_unselected_index_only_descendants(self):
+        self.init_writes()
+        for name in ('old', 'deleted'):
+            (self.root / name).write_bytes(name.encode())
+        self.git(self.root, 'add', 'old', 'deleted')
+        self.git(self.root, 'commit', '-qm', 'base')
+        self.git(self.root, 'mv', 'old', 'moved')
+        self.git(self.root, 'rm', '-q', 'deleted')
+        for name in ('old', 'deleted'):
+            parent = self.root / name
+            parent.mkdir()
+            child = parent / 'draft.c'
+            child.write_bytes(b'unpublished draft')
+            self.git(self.root, 'add', '--', name + '/draft.c')
+            child.unlink()
+            parent.rmdir()
+        state = self.snapshot()
+        self.assertIn(dict(state='R ', name='moved', old='old'), state['items'])
+        before = self.git(self.root, 'ls-files', '--stage', '-z')
+        for selected in ('moved', 'deleted'):
+            with self.subTest(selected=selected):
+                reason = self.call('unstageFiles', expected=state['snapshot'], names=[selected], error=True)
+                self.assertIn('未选择', reason)
+                self.assertEqual(self.git(self.root, 'ls-files', '--stage', '-z'), before)
+
     def test_unstage_rename_restores_both_index_paths_without_changing_worktree(self):
         self.init_writes()
         (self.root / 'original.c').write_bytes(b'driver\n')
@@ -220,6 +348,55 @@ class GitStream(unittest.TestCase):
         (self.root / '.git' / 'MERGE_HEAD').write_bytes(self.git(self.root, 'rev-parse', 'HEAD'))
         expect_block('合并')
         self.assertEqual(self.git(self.root, 'log', '-1', '--format=%s').strip(), b'initial')
+
+    def test_switch_refuses_an_incomplete_status_even_with_empty_stdout(self):
+        self.init_writes()
+        self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'base')
+        self.git(self.root, 'branch', 'feature')
+        invoke = host.run_git_show
+
+        def unreadable(command, **options):
+            result = invoke(command, **options)
+            if 'status' in command:
+                self.assertEqual((result.returncode, result.stdout), (0, b''))
+                result.stderr = b"warning: could not open directory 'vendor/': Permission denied\n"
+            return result
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(host, 'run_git_show', unreadable):
+            with self.assertRaisesRegex(ValueError, 'vendor/'):
+                host.handle(dict(op='switch', root=str(self.root), branch='feature'))
+        self.assertEqual(self.call('branches')['current'], 'main')
+        self.assertTrue(self.call('switch', branch='feature')['changed'])
+
+    def test_switch_preserves_ignored_configuration_on_checkout_collision(self):
+        for tracking in (False, True):
+            with self.subTest(tracking=tracking):
+                repo = self.root / ('remote' if tracking else 'local')
+                repo.mkdir()
+                self.git(repo, 'init', '-q', '-b', 'main')
+                (repo / '.gitignore').write_bytes(b'board.conf\n')
+                self.git(repo, 'add', '.gitignore')
+                self.git(repo, 'commit', '-qm', 'ignore local board settings')
+                self.git(repo, 'checkout', '-qb', 'board')
+                config = repo / 'board.conf'
+                config.write_bytes(b'upstream')
+                self.git(repo, 'add', '-f', config.name)
+                self.git(repo, 'commit', '-qm', 'track board settings')
+                self.git(repo, 'checkout', '-q', 'main')
+                opts = {}
+                if tracking:
+                    self.git(repo, 'remote', 'add', 'origin', 'unused')
+                    opts['remoteRef'] = 'refs/remotes/origin/board'
+                    self.git(repo, 'update-ref', opts['remoteRef'], 'board')
+                    self.git(repo, 'branch', '-D', 'board')
+                config.write_bytes(b'local settings')
+                self.assertEqual(self.call('status', root=repo), [])
+                self.assertTrue(self.call('switch', root=repo, branch='board', error=True, **opts))
+                self.assertEqual(config.read_bytes(), b'local settings')
+                self.assertEqual(self.call('branches', root=repo)['current'], 'main')
+                config.rename(self.root / (repo.name + '.backup'))
+                self.assertTrue(self.call('switch', root=repo, branch='board', **opts)['changed'])
+                self.assertEqual(config.read_bytes(), b'upstream')
 
     def test_branch_switch_uses_listed_local_ref_and_blocks_every_dirty_layer(self):
         self.git(self.root, 'init', '-q')
@@ -524,6 +701,23 @@ class GitStream(unittest.TestCase):
         self.assertIn('--date=short', git.call_args.args)
         self.assertIn('--format=%H%x09%ad%x09%an%x09%s', git.call_args.args)
 
+    def test_full_diff_never_collapses_distinct_invalid_utf8_blobs(self):
+        self.git(self.root, 'init', '-q')
+        file = self.root / 'legacy.c'
+        file.write_bytes(b'old=\xff\n')
+        self.git(self.root, 'add', file.name)
+        self.git(self.root, 'commit', '-qm', 'base')
+        file.write_bytes(b'old=\xfe\n')
+        self.git(self.root, 'add', file.name)
+        file.write_bytes(b'valid\n')
+        for stage in (True, False):
+            with self.subTest(stage=stage):
+                message = self.call('diff', name=file.name, stage=stage, state='MM',
+                                    full=True, error=True)
+                self.assertIn('UTF-8', message)
+        # The same Git stream must still be usable for patch previews.
+        self.assertIn('@@', self.call('diff', name=file.name, stage=True, state='MM'))
+
     def test_full_diff_returns_complete_original_and_modified_blobs(self):
         self.git(self.root, 'init', '-q')
         (self.root / 'driver.c').write_text('int a = 1;\nint b = 2;\nint c = 3;\n', encoding='utf8', newline='\n')
@@ -558,21 +752,21 @@ class GitStream(unittest.TestCase):
 class GitStatusDiagnostics(unittest.TestCase):
     def test_old_git_cannot_silently_ignore_read_only_status(self):
         unsupported = sp.CompletedProcess([], 129, b'', b'Unknown option: --no-optional-locks')
-        with patch.object(host.sp, 'run', return_value=unsupported) as run:
+        with patch.object(host, 'run_git_show', return_value=unsupported) as run:
             error = self.request()['error']
         self.assertIn('2.15', error)
         self.assertIn('只读', error)
         run.assert_called_once()
         command = run.call_args.args[0]
         self.assertLess(command.index('--no-optional-locks'), command.index('status'))
-        with patch.object(host.sp, 'run', return_value=sp.CompletedProcess([], 0, b'', b'')) as run:
+        with patch.object(host, 'run_git_show', return_value=sp.CompletedProcess([], 0, b'', b'')) as run:
             host.git(Path(host.__file__).parent, 'log', '-1')
         self.assertNotIn('--no-optional-locks', run.call_args.args[0])
 
     def test_branch_switch_during_status_does_not_label_the_result_with_old_head(self):
         result = sp.CompletedProcess([], 0, b' M camera.c\0', b'')
         with patch.object(host, 'read_head_branch', side_effect=['previous', 'new']), \
-                patch.object(host.sp, 'run', return_value=result):
+                patch.object(host, 'run_git_show', return_value=result):
             data = self.request(branch=True)['data']
         self.assertNotEqual(data['branch'], 'previous')
         self.assertIn('刷新', data['warning'])
@@ -604,12 +798,36 @@ class GitStatusDiagnostics(unittest.TestCase):
             for path in paths:
                 (Path(tmp) / path / '.git').mkdir(parents=True)
             with patch.object(host, 'GIT_BATCH_SECONDS', 0.35), \
-                    patch.object(host.sp, 'run', side_effect=slow_git):
+                    patch.object(host, 'run_git_show', side_effect=slow_git):
                 rows = host.batch_changes(Path(tmp), paths, False, True, False)
         self.assertEqual(peak, 2)
         self.assertEqual(rows[1]['data']['items'][0]['name'], 'file.c')
         for row in (rows[0], rows[2], rows[3]):
             self.assertIn('超时', row['error'])
+
+    def test_oversized_git_queries_stop_before_the_producer_finishes(self):
+        import time
+        children = []
+        start = sp.Popen
+
+        def produce(command, **options):
+            # Simulate Git sending a huge result and then stalling. A late
+            # len(stdout) check cannot enforce the worker's memory budget.
+            script = "import sys,time; sys.stdout.buffer.write(b'x'*65536); sys.stdout.flush(); time.sleep(10)"
+            child = start([sys.executable, '-I', '-c', script], **options)
+            children.append(child)
+            return child
+
+        with patch.object(host.sp, 'Popen', side_effect=produce), patch.object(host, 'LIMIT', 4096):
+            for args in [('blame', '--porcelain'), ('-c', 'log.mailmap=false', 'log'),
+                         ('for-each-ref', 'refs/heads'), ('status', '--porcelain'),
+                         ('--no-optional-locks', 'status', '-z'),
+                         ('--no-optional-locks', '-c', 'status.aheadBehind=false', 'status', '--branch'),
+                         ('ls-files', '--unmerged', '-z')]:
+                with self.subTest(args=args):
+                    with self.assertRaisesRegex(ValueError, '结果大于'):
+                        host.git(Path(host.__file__).parent, *args, deadline=time.monotonic() + 2)
+                    self.assertIsNotNone(children[-1].poll())
 
     def test_show_drains_large_stderr_and_reaps_on_truncation_or_timeout(self):
         def preview(code, timeout=5):
@@ -641,7 +859,7 @@ class GitStatusDiagnostics(unittest.TestCase):
     def test_successful_status_with_warning_preserves_rows_and_legacy_list_shape(self):
         result = sp.CompletedProcess([], 0, b' M camera.c\0', b'warning: permission denied\n')
         rows = [dict(state=' M', name='camera.c', old='')]
-        with patch.object(host.sp, 'run', return_value=result):
+        with patch.object(host, 'run_git_show', return_value=result):
             self.assertEqual(self.request()['data'], dict(items=rows, warning='warning: permission denied'))
             self.assertEqual(self.request(reportWarnings=False)['data'], rows)
             result.stdout = b''
@@ -654,28 +872,33 @@ class GitStatusDiagnostics(unittest.TestCase):
 
     def test_initial_branch_in_older_git_porcelain(self):
         result = sp.CompletedProcess([], 0, b'## Initial commit on bsp/kernel\0A  file.c\0', b'')
-        with patch.object(host.sp, 'run', return_value=result):
+        with patch.object(host, 'run_git_show', return_value=result):
             data = self.request(branch=True)['data']
         self.assertEqual(data['branch'], 'bsp/kernel')
         self.assertEqual(data['items'][0]['name'], 'file.c')
 
     def test_timeouts_name_the_operation_and_leave_writes_unconfirmed(self):
-        with patch.object(host.sp, 'run', side_effect=sp.TimeoutExpired(['git'], 45)):
+        with patch.object(host, 'run_git_show', side_effect=sp.TimeoutExpired(['git'], 45)):
             self.assertIn('检查已跟踪文件超过 45 秒', self.request(trackedOnly=True)['error'])
             self.assertIn('未跟踪文件超过 45 秒', self.request()['error'])
+        with patch.object(host.sp, 'run', side_effect=sp.TimeoutExpired(['git'], 45)):
             with self.assertRaisesRegex(ValueError, '写入.*未确认'):
                 host.git(Path(host.__file__).parent, 'commit', '-F', '-', message='test')
 
     def test_timeout_and_missing_git_never_return_a_clean_snapshot(self):
         for problem, detail in [(sp.TimeoutExpired(['git'], 45), '45 秒'),
                                 (FileNotFoundError(), 'PATH')]:
-            with self.subTest(problem=problem), patch.object(host.sp, 'run', side_effect=problem):
+            with self.subTest(problem=problem), patch.object(host, 'run_git_show', side_effect=problem):
                 response = self.request()
                 self.assertNotIn('data', response)
                 self.assertIn(detail, response['error'])
 
     def test_file_history_scoped_show_and_blame(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        # Restoring empty GIT_CONFIG_VALUE_* on Windows can leave a child
+        # with GIT_CONFIG_COUNT but missing values. Isolate Git and the helper.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        clean.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clean, clear=True):
             repo = Path(tmp)
             env = dict(os.environ, GIT_AUTHOR_NAME='Alice', GIT_AUTHOR_EMAIL='a@example.com',
                        GIT_COMMITTER_NAME='Alice', GIT_COMMITTER_EMAIL='a@example.com')

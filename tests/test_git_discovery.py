@@ -258,7 +258,7 @@ class GitDiscovery(unittest.TestCase):
 
     def test_python_36_compatible_git_call_and_nonempty_errors(self):
         ast.parse(Path(host.__file__).read_text(encoding='utf8'), feature_version=(3, 6))
-        with patch.object(host.sp, 'run', return_value=sp.CompletedProcess(
+        with patch.object(host, 'run_git_show', return_value=sp.CompletedProcess(
                 [], 2, b'', b'')) as run:
             with self.assertRaisesRegex(ValueError, '2'):
                 host.git(self.root, 'status', '--porcelain=v1', '-z', '-uno')

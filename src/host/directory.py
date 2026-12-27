@@ -25,7 +25,7 @@ def directory(root, p, q, cache=None, retry=True):
             and cache['path'] == str(p) and cache['stamp'] == stamp
             and time.monotonic() < cache['expires']):
         page = slice_page(root, cache['items'], cache['revision'], anchor, offset, limit,
-                          verify_at=p if reveal else None)
+                          verify_at=p, retry_missing=reveal)
         if page is not None:
             return page
     # Expanding a small child should not evict its paginated parent.
@@ -69,21 +69,26 @@ def directory(root, p, q, cache=None, retry=True):
     return slice_page(root, items, current, anchor, offset, limit, fallback=fallback)
 
 
-def slice_page(root, items, current, anchor, offset, limit, verify_at=None, fallback=False):
+def slice_page(root, items, current, anchor, offset, limit, verify_at=None, fallback=False,
+               retry_missing=False):
     anchor_missing = False
     if anchor is not None:
         index = next((i for i, item in enumerate(items) if item[0] == anchor), None)
-        if verify_at is not None:
-            # An unversioned reveal may target a new or replaced entry on a
-            # filesystem with coarse timestamps. Fall back to a fresh listing.
-            if index is None:
-                return None
+        # A reveal can target a new entry. A versioned lookup can also
+        # lose an existing entry without changing a coarse directory stamp.
+        if index is None and retry_missing:
+            return None
+        if verify_at is not None and index is not None:
             name, folder = items[index]
             try:
-                mode = (verify_at / name).lstat().st_mode
-            except OSError:
-                return None
-            if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) != folder:
+                entry = verify_at / name
+                mode = entry.lstat().st_mode
+                if stat.S_ISLNK(mode) or stat.S_ISDIR(mode) != folder:
+                    return None
+                # On Windows lstat can still succeed after a case-only rename.
+                if os.name == 'nt' and entry.resolve(strict=True).name != name:
+                    return None
+            except (OSError, RuntimeError):
                 return None
         if index is None:
             if not fallback:

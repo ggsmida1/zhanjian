@@ -1,5 +1,5 @@
 def run_git_show(command, timeout, **options):
-    """Stop producing a large patch once its preview is full, even on Windows."""
+    """Bound read-only Git output without waiting for a large result to finish."""
     import queue
     import threading
 
@@ -30,7 +30,7 @@ def run_git_show(command, timeout, **options):
             if isinstance(data, OSError):
                 raise data
             if stream is proc.stdout and len(data) > LIMIT:
-                # The caller labels this as an incomplete preview.
+                # The caller labels patch previews and rejects incomplete structured data.
                 return sp.CompletedProcess(command, 0, data, b'')
             output[stream] = data
         code = proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -58,11 +58,18 @@ def git(folder, *args, missing_ok=False, report_warnings=False, deadline=None, m
         env.pop(key, None)
     # Python 3.6 on older BSP hosts predates subprocess.run(capture_output=...).
     preview_op = args[0] in ('show', 'diff')
+    # Use the actual subcommand after our read-only options. Never terminate
+    # a Git write merely because it emitted more output than the UI can show.
+    command = args[1:] if args[0] == '--no-optional-locks' else args
+    if command and command[0] == '-c':
+        command = command[2:]
+    bounded_read = preview_op or (command and command[0] in (
+        'blame', 'for-each-ref', 'log', 'status', 'ls-files'))
     timeout = 45 if deadline is None else min(45, deadline - time.monotonic())
     if timeout <= 0:
         raise ValueError('批量查询超时，请单独重试此仓库')
     try:
-        run = run_git_show if preview_op else sp.run
+        run = run_git_show if bounded_read else sp.run
         stdin = {'stdin': sp.DEVNULL} if message is None else {'input': message.encode('utf8')}
         p = run(['git', '--no-pager', '-c', 'core.quotePath=false', '-c', 'color.ui=false',
                  '-c', 'log.showSignature=false', '-c', 'diff.autoRefreshIndex=false', *args],
@@ -566,16 +573,22 @@ def switch_branch(folder, requested, remote_ref=None):
     # Treat staged, unstaged, conflicted and untracked paths alike. Git's
     # normal untracked mode reports a whole untracked directory as one item,
     # avoiding a costly recursive walk through large BSP trees.
-    dirty = git(folder, 'status', '--porcelain=v1', '-z', '--untracked-files=normal')
+    dirty, warning = git(folder, 'status', '--porcelain=v1', '-z', '--untracked-files=normal',
+                         report_warnings=True)
+    if warning:
+        # Git can return zero after skipping an unreadable subtree.
+        raise ValueError('无法确认工作区干净，已阻止切换分支：' + warning[:500])
     if dirty:
         count = len([entry for entry in dirty.split('\0') if entry])
         raise ValueError(f'工作区有 {count} 项未提交改动，已阻止切换分支。请先自行提交或处理改动后重试')
 
+    # A clean status omits ignored settings and build outputs. Let checkout
+    # check for collisions against the destination tree before it writes.
     if remote_ref is not None:
         # -b refuses to replace a branch created since the listing. Never fetch here.
-        git(folder, 'checkout', '--quiet', '--track', '-b', requested, remote_ref)
+        git(folder, 'checkout', '--quiet', '--no-overwrite-ignore', '--track', '-b', requested, remote_ref)
     else:
-        git(folder, 'checkout', '--quiet', '--no-guess', requested)
+        git(folder, 'checkout', '--quiet', '--no-overwrite-ignore', '--no-guess', requested)
     current = read_head_branch(folder)
     if current != requested:
         raise ValueError('Git 命令已返回，但当前分支未能核实，请刷新 Git 状态')
@@ -690,12 +703,52 @@ def validate_file_name(name):
         raise ValueError('Git 文件路径无效，请刷新')
 
 
+@contextmanager
+def git_write_guard(folder):
+    # Git locks the index during individual commands. Hold our own per-worktree
+    # guard across the snapshot checks and command so another helper cannot
+    # stage unreviewed files between the last check and commit.
+    meta = resolve_git_dir(folder)
+    if meta is None:
+        raise ValueError('未识别 Git 仓库，请刷新后重试')
+    busy = '此仓库正在执行其他 Git 写入，请刷新后重试'
+    if os.name == 'nt':
+        try:
+            fd = os.open(meta / 'workbench-write.lock',
+                         os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
+        except FileExistsError as exc:
+            raise ValueError(busy) from exc
+    else:
+        import fcntl
+        fd = os.open(meta, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if os.name != 'nt':
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError(busy) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def check_snapshot(folder, expected):
     branch = read_head_branch(folder)
     if (not isinstance(expected, dict) or not branch or branch == '分支名不是 UTF-8' or
             expected.get('branch') != branch or expected.get('index') != index_identity(folder) or
             expected.get('tip') != current_tip(folder)):
         raise ValueError('分支、基线或暂存区已变化，请刷新 Git 后重新核对')
+
+
+def exact_git_paths(names):
+    # A literal pathspec still matches descendants if a file is replaced
+    # with a directory. Keep the exclusion in the Git command itself.
+    specs = []
+    for name in names:
+        validate_file_name(name)
+        escaped = name.translate(str.maketrans({'[': '[[]', '*': '[*]', '?': '[?]', '\\': '\\\\'}))
+        specs.extend([':(literal)' + name, ':(exclude,glob)' + escaped + '/**'])
+    return specs
 
 
 def change_index(folder, q):
@@ -736,7 +789,28 @@ def change_index(folder, q):
         if not adding and state[0] == 'R':
             validate_file_name(item['old'])
             selected.add(item['old'])
-    paths = [':(literal)' + name for name in sorted(selected)]
+    if not adding:
+        # Resetting a literal path can restore a whole subtree, even if the
+        # directory no longer exists on disk. A rename also resets its old path.
+        staged = {}
+        for item in status['items']:
+            layer = item['state'][0]
+            if layer not in ' ?':
+                staged[item['name']] = layer
+                if layer == 'R':
+                    staged[item['old']] = 'D'
+        for path, layer in staged.items():
+            parent = path.rpartition('/')[0]
+            while parent:
+                # Restoring a deleted child forces Git to remove an index
+                # file at its parent. Removing a newly added child doesn't.
+                if ((parent in selected and path not in selected) or
+                        (path in selected and layer == 'D' and parent in staged and parent not in selected)):
+                    raise ValueError('撤销暂存会影响未选择的文件，请核对相关路径后重试')
+                parent = parent.rpartition('/')[0]
+    paths = exact_git_paths(sorted(selected)) if adding else [':(literal)' + name for name in sorted(selected)]
+    if sum(len(spec.encode('utf8')) + 3 for spec in paths) > (26000 if os.name == 'nt' else 524288):
+        raise ValueError('一次选择的路径过多，请分批处理')
     check_snapshot(folder, expected)
     if adding:
         git(folder, 'add', '-A', '--', *paths)
@@ -824,8 +898,9 @@ def read_git_blob(folder, rev, name):
         raise ValueError('二进制文件不支持全文对比')
     try:
         return data.decode('utf8')
-    except UnicodeDecodeError:
-        return data.decode('utf8', 'replace')
+    except UnicodeDecodeError as exc:
+        # Replacement characters can hide a real change between two Git blobs.
+        raise ValueError('文件编码非 UTF-8，无法全文对比') from exc
 
 
 def read_worktree_blob(folder, name):
@@ -1039,12 +1114,6 @@ def git_diff(p, q):
         options.append('--find-renames' if layer == 'R' else '--find-copies')
     # Even a literal pathspec includes descendants. A file replaced by a
     # directory can otherwise show unrelated additions on its deletion row.
-    specs = []
-    for name in paths:
-        validate_file_name(name)
-        # "name/" also excludes the gitlink itself. Match only children
-        # and escape metacharacters in the literal portion of the glob.
-        escaped = name.translate(str.maketrans({'[': '[[]', '*': '[*]', '?': '[?]', '\\': '\\\\'}))
-        specs.extend([':(literal)' + name, ':(exclude,glob)' + escaped + '/**'])
+    specs = exact_git_paths(paths)
     return git(p, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
                '--src-prefix=a/', '--dst-prefix=b/', *options, '--', *specs)

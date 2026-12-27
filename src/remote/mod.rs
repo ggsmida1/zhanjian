@@ -69,12 +69,15 @@ pub(super) fn run_inner(
     } else {
         (None, None)
     };
+    let (sent, written) = mpsc::channel();
     thread::spawn(move || {
-        if input.write_all(&data).is_ok() {
+        let result = input.write_all(&data);
+        if result.is_ok() {
             if let Some(keep) = keep {
                 let _ = keep.send(input);
             }
         }
+        let _ = sent.send(result);
     });
     thread::spawn(move || {
         let mut buf = Vec::new();
@@ -108,6 +111,12 @@ pub(super) fn run_inner(
     loop {
         if let Some(status) = child.check()? {
             if status.success() {
+                // A helper may exit zero without draining stdin. Do not acknowledge
+                // a truncated request even if its response looks valid.
+                written
+                    .recv_timeout(remaining()?)
+                    .map_err(|_| msg)?
+                    .map_err(|e| format!("请求未完整发送，请先核实执行状态：{e}"))?;
                 return Ok(bytes);
             }
             let _ = stderr_done.recv_timeout(Duration::from_millis(80));
