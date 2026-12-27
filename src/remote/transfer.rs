@@ -201,14 +201,22 @@ fn run_controller_with_timeout(
             mpsc::RecvTimeoutError::Timeout => "传输控制器启动超时",
             mpsc::RecvTimeoutError::Disconnected => "传输连接已断开",
         })??;
-        let controls = control_writer(input)?;
-        jobs.lock().unwrap().insert(id.into(), Some(controls));
+        let mut pending = Some(input);
         loop {
             if let Some(message) = event["error"].as_str() {
                 return Err(message.to_owned());
             }
             if event["result"].is_object() {
                 return Ok(event["result"].clone());
+            }
+            // A terminal reply needs no control channel. Only an explicit
+            // ready frame may switch from timed startup to streaming events.
+            if let Some(input) = pending.take() {
+                if event["ready"] != true {
+                    return Err("传输控制器未确认就绪".into());
+                }
+                let controls = control_writer(input)?;
+                jobs.lock().unwrap().insert(id.into(), Some(controls));
             }
             progress(event);
             event = controller_event(&mut output)?;
@@ -244,6 +252,33 @@ fn controller_startup_budget_covers_both_blocked_write_and_missing_ready() {
             .unwrap_err();
         assert!(err.contains("启动超时"), "{err}");
         assert!(start.elapsed() < Duration::from_millis(1500));
+        assert!(!TRANSFERS.get().unwrap().lock().unwrap().contains_key(id));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_controller_handshake_cannot_disable_the_startup_deadline() {
+    let id = "invalid-handshake";
+    for frame in [r#"{}"#, r#"{"ready":false}"#, r#"{"done":0,"total":10}"#] {
+        let mut cmd = Command::new("python.exe");
+        cmd.args(["-I", "-u", "-c", &format!(
+            r#"import sys,time
+sys.stdin.buffer.read({})
+sys.stdin.buffer.readline()
+print('{frame}')
+time.sleep(2)
+print('{{"result":{{}}}}')"#, TRANSFER.len()
+        )]);
+        let start = Instant::now();
+        let forwarded = Mutex::new(Vec::new());
+        let result = run_controller_with_timeout(
+            cmd, Duration::from_millis(500), id, &serde_json::json!({}),
+            |event| forwarded.lock().unwrap().push(event),
+        );
+        assert!(result.is_err(), "accepted {frame} after {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        assert!(forwarded.into_inner().unwrap().is_empty());
         assert!(!TRANSFERS.get().unwrap().lock().unwrap().contains_key(id));
     }
 }
