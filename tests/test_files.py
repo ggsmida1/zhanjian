@@ -211,6 +211,24 @@ class Files(unittest.TestCase):
                 self.assertEqual(result['text'], 'echo building\r\n')
                 self.assertFalse(result['readonly'])
 
+    def test_read_rejects_premature_eof_even_at_a_valid_utf8_boundary(self):
+        open_path = Path.open
+        before = self.path.read_bytes()
+
+        def short_open(path, mode='r', *args, **kwargs):
+            stream = open_path(path, mode, *args, **kwargs)
+            if path == self.path and mode == 'rb':
+                read = stream.read
+                stream.read = lambda count: read(min(count, max(0, len(before) - 2 - stream.tell())))
+            return stream
+
+        with patch.object(Path, 'open', short_open):
+            for options in ({}, {'view': 'editor'}, {'view': 'head'}, {'exactPath': True}):
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, '读取期间'):
+                    self.call('read', path=self.path.name, **options)
+        restored = self.call('read', path=self.path.name)
+        self.assertEqual(restored['text'].encode(), before)
+
     def test_read_rejects_a_torn_snapshot_from_the_same_file(self):
         open_path = Path.open
         original = b'a' * 65536

@@ -88,7 +88,8 @@ def read_checked(p, info, count):
         # A read can span several system calls. Do not return mixed bytes
         # as an editable version when a concurrent writer changed the inode.
         after = os.fstat(stream.fileno())
-        if (after.st_size != opened.st_size or after.st_mtime_ns != opened.st_mtime_ns
+        if (len(data) < min(opened.st_size, count)
+                or after.st_size != opened.st_size or after.st_mtime_ns != opened.st_mtime_ns
                 # Windows path stat infers execute bits for .cmd/.bat, fstat does not.
                 or after.st_nlink != info.st_nlink or (after.st_mode ^ info.st_mode) & 0o222):
             raise ValueError('读取期间文件已变化，请重新打开')
