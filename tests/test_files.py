@@ -198,7 +198,7 @@ class Files(unittest.TestCase):
             os.replace(other, path)
             return old
         with patch.object(host, 'read', replace_after_read):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, '外部修改'):
                 self.call('save', path=self.path.name, text='oops', hash=a['hash'])
         self.assertEqual(self.path.read_bytes(), b'external')
         self.assertEqual(list(self.root.glob('.wb-*')), [])
@@ -317,6 +317,32 @@ class Files(unittest.TestCase):
                     chmod.assert_not_called()
                 self.assertEqual(self.path.read_bytes(), before)
                 self.assertEqual(list(self.root.glob('.wb-*')), [])
+
+    def test_save_preserves_same_stamp_source_edit_during_draft_verification(self):
+        version = self.call('read', path=self.path.name)['hash']
+        before = self.path.stat()
+        external = self.path.read_bytes().replace(b'int a;', b'int b;')
+        open_path = Path.open
+
+        def edit_during_check(path, mode='r', *args, **kwargs):
+            if path.name.startswith('.wb-') and mode == 'rb':
+                with open_path(self.path, 'wb') as out:
+                    out.write(external)
+                os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                current = self.path.stat()
+                self.assertTrue(os.path.samestat(current, before))
+                self.assertEqual(current.st_size, before.st_size)
+                self.assertEqual(current.st_mtime_ns, before.st_mtime_ns)
+            return open_path(path, mode, *args, **kwargs)
+
+        with patch.object(Path, 'open', edit_during_check):
+            with self.assertRaisesRegex(ValueError, '外部修改'):
+                self.call('save', path=self.path.name, text='draft', hash=version)
+        self.assertEqual(self.path.read_bytes(), external)
+        self.assertEqual(list(self.root.glob('.wb-*')), [])
+        refreshed = self.call('read', path=self.path.name)
+        self.call('save', path=self.path.name, text='reviewed', hash=refreshed['hash'])
+        self.assertEqual(self.path.read_bytes(), b'reviewed')
 
     def test_save_does_not_publish_wrong_bytes_with_identical_temp_metadata(self):
         before = self.path.read_bytes()

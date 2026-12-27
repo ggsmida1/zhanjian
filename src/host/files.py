@@ -217,20 +217,26 @@ def save(p, q):
         # Windows may finalize the write timestamp only when the handle closes.
         written = os.lstat(tmp)
         version = file_version(data, identity)
-        # Check identity *after* the potentially slow read. A second editor
-        # can replace the path while our descriptor still reads the old file.
-        original = file_version(read(p), meta)
+        source = read(p)
+        original = file_version(source, meta)
         # Coarse filesystem timestamps can hide a same-length rewrite. Keep
         # this bounded read outside the lock, then recheck both paths inside.
         if (not os.path.samestat(identity, written) or written.st_size != len(data)
                 or read_checked(Path(tmp), written, len(data) + 1) != data):
             raise ValueError('保存临时文件已被外部修改。草稿仍保留，请重试')
         with save_guard(p, meta):
+            # A sync tool can preserve both size and mtime while we verify
+            # the draft. Compare bytes again, then check the path identity
+            # in case another editor replaced it during this last read.
+            try:
+                changed = original != q['hash'] or read_checked(p, meta, len(source) + 1) != source
+            except ValueError:
+                changed = True  # Report the same save conflict for a replaced file.
             now = p.lstat()
-            if (not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
+            if (changed or not os.path.samestat(meta, now) or now.st_mtime_ns != meta.st_mtime_ns
                     or now.st_mode != meta.st_mode or now.st_nlink != 1
                     or now.st_uid != meta.st_uid or now.st_gid != meta.st_gid
-                    or now.st_size != meta.st_size or original != q['hash']):
+                    or now.st_size != meta.st_size):
                 raise ValueError('文件已被外部修改。草稿仍保留，请复制后重新打开文件比对')
             staged = os.lstat(tmp)
             if (not os.path.samestat(identity, staged)
