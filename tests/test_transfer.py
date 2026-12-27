@@ -237,6 +237,40 @@ class TransferTests(unittest.TestCase):
                                     lambda *a: None, io.BytesIO(), token)
                 self.assertEqual(dst.read_bytes(), b"original")
 
+    def test_verified_bytes_must_match_the_checkpoint_even_if_metadata_matches(self):
+        dst = self.local / "boot.img"
+        dst.write_bytes(b"original")
+        payload = b"prefix-body"
+        token = "b" * 64
+        checkpoint = self.local / (".wb-resume-" + token + ".part")
+
+        def reply(_):
+            nonlocal negotiating
+            if negotiating:
+                negotiating = False
+                return dict(resume=True)
+            part, = self.local.glob("*.part")
+            before = part.stat()
+            with part.open("r+b") as f:
+                f.seek(1)  # Leave the Windows lock byte untouched.
+                f.write(b"X")
+            os.utime(part, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(part.stat().st_size, len(payload))
+            self.assertEqual(part.stat().st_mtime_ns, before.st_mtime_ns)
+            return dict(sha256=hashlib.sha256(payload).hexdigest())
+
+        for offset in (0, len(b"prefix"), len(payload)):
+            negotiating = bool(offset)
+            if offset:
+                checkpoint.write_bytes(payload[:offset])
+            wire = io.BytesIO(payload[offset:])
+            with self.subTest(offset=offset), patch.object(tr, "read", reply):
+                with self.assertRaisesRegex(ValueError, "校验失败|缓存文件已变化"):
+                    tr.receive_file(wire, str(dst), len(payload), "overwrite",
+                                    lambda *a, **kw: None, io.BytesIO(), token if offset else None)
+                self.assertEqual(dst.read_bytes(), b"original")
+                self.assertFalse(list(self.local.glob("*.part")))
+
     def test_windows_console_device_names_are_never_destinations(self):
         with patch.object(tr.os, "name", "nt"):
             for name in ("CONIN$", "conout$.txt", "ConIn$ .log"):

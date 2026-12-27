@@ -265,7 +265,6 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
     try:
         with tmp:
             identity = os.fstat(tmp.fileno())
-            digest = hashlib.sha256()
             if out is not None:
                 length = identity.st_size
                 if 0 < length <= size:
@@ -273,7 +272,6 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
                     prefix = prefix_digest(tmp, length, tick)
                     send(out, dict(skip=False, offset=length, prefix=prefix.hexdigest()))
                     if read(inp)["resume"] is True:
-                        digest = prefix
                         offset = length
                         size -= offset
                     tick(resumed=offset)
@@ -288,19 +286,26 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
                 if not data:
                     raise EOFError("文件传输中断")
                 tmp.write(data)
-                digest.update(data)
                 tick(len(data))
                 size -= len(data)
-            # Keep the checkpoint locked until the peer confirms the digest.
-            # The digest covers received bytes, not edits by a second writer.
+            # Hash the actual checkpoint after negotiation, including any
+            # resumed prefix. A same-size edit can preserve its timestamps.
             tmp.flush()
             written = os.fstat(tmp.fileno())
-            if read(inp)["sha256"] != digest.hexdigest():
-                keep = False
-                raise ValueError("文件校验失败 " + path)
+            expected_hash = read(inp)["sha256"]
             tick()
             current = os.fstat(tmp.fileno())
             if current.st_size != expected_size or current.st_mtime_ns != written.st_mtime_ns:
+                raise ValueError("传输期间缓存文件已变化")
+            # Discard buffered prefix reads even for a fully resumed file.
+            tmp.seek(0, os.SEEK_END)
+            tmp.seek(0)
+            digest = prefix_digest(tmp, expected_size, tick)
+            if digest.hexdigest() != expected_hash:
+                keep = False
+                raise ValueError("文件校验失败 " + path)
+            after = os.fstat(tmp.fileno())
+            if after.st_size != expected_size or after.st_mtime_ns != written.st_mtime_ns:
                 raise ValueError("传输期间缓存文件已变化")
         info = os.lstat(tmp.name)
         if (not os.path.samestat(info, identity) or linked(info) or info.st_nlink != 1
