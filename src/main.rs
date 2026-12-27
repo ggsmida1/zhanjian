@@ -31,12 +31,22 @@ pub(crate) fn quote(s: &str) -> String {
 }
 
 pub(crate) fn unpack(out: Vec<u8>) -> Result<Value, String> {
-    let data: Value = serde_json::from_slice(&out)
-        .map_err(|_| "主机没有返回有效结果，请检查 Python 3 和 SSH 配置".to_string())?;
-    if let Some(e) = data["error"].as_str() {
-        return Err(e.to_owned());
+    const INVALID: &str = "主机没有返回有效结果，请检查 Python 3 和 SSH 配置";
+    // Both one-shot helpers finish a reply with LF. A closed transport can
+    // otherwise look like a successful write even when the frame was cut off.
+    if !out.ends_with(b"\n") {
+        return Err(INVALID.into());
     }
-    Ok(data["data"].clone())
+    let mut reply: Value = serde_json::from_slice(&out).map_err(|_| INVALID.to_owned())?;
+    match reply.get("error") {
+        Some(Value::String(message)) => Err(message.clone()),
+        Some(_) => Err(INVALID.into()),
+        None => reply
+            .get_mut("data")
+            .filter(|data| !data.is_null())
+            .map(Value::take)
+            .ok_or_else(|| INVALID.to_owned()),
+    }
 }
 
 pub(crate) fn request(q: Value) -> Result<Value, String> {

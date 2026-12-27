@@ -16,6 +16,25 @@ use std::{
 };
 
     #[test]
+    fn one_shot_helper_needs_a_complete_success_or_error_reply() {
+        for invalid in [
+            "{}\n", "true\n", "[]\n", r#"{"data":true}"#, "{\"data\":null}\n",
+            "{\"error\":false}\n", "{\"data\":true,\"error\":false}\n",
+            "{\"data\":true}\n{\"data\":false}\n",
+        ] {
+            assert!(unpack(invalid.as_bytes().to_vec()).is_err(), "{invalid:?}");
+        }
+        for data in [json!(false), json!(0), json!(""), json!([]), json!({"code":null})] {
+            for end in ["\n", "\r\n"] {
+                let raw = format!("{}{end}", json!({"data":data}));
+                assert_eq!(unpack(raw.into_bytes()).unwrap(), data);
+            }
+        }
+        let error = "{\"error\":\"文件已被外部修改\"}\n";
+        assert_eq!(unpack(error.as_bytes().to_vec()).unwrap_err(), "文件已被外部修改");
+    }
+
+    #[test]
     fn search_ipc_handles_early_cancel_and_legacy_calls() {
         tauri::async_runtime::block_on(async {
             let q = json!({"op":"search","root":env!("CARGO_MANIFEST_DIR"),"scope":"src","term":"host.py"});
