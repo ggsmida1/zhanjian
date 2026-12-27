@@ -177,11 +177,16 @@ pub(super) fn dispatch_git(
         return Err("工作台正在退出".into());
     }
     let spawn = queue.enqueue(host, (q.clone(), tx, deadline))?;
-    drop(queue);
     if let Some((i, job)) = spawn {
         let pool = pool.clone();
-        thread::spawn(move || git_worker(pool, i, job, idle, start));
+        // Roll back the reservation before another caller can queue behind
+        // a worker that never started.
+        if let Err(e) = thread::Builder::new().spawn(move || git_worker(pool, i, job, idle, start)) {
+            queue.workers[i] = GitWorker::Free;
+            return Err(format!("无法启动 Git 工作线程：{e}"));
+        }
     }
+    drop(queue);
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| GIT_TIMEOUT)?
 }
@@ -200,15 +205,24 @@ pub(super) fn git_worker(pool: GitPool, i: usize, mut job: Job, idle: Duration, 
                 pipe = None;
                 host = requested.to_owned();
             }
-            let result = read_reply(
-                &mut pipe,
-                &host,
-                &q,
-                deadline,
-                GIT_BUDGET,
-                GIT_TIMEOUT,
-                start,
-            );
+            // A helper panic must discard its pipe without stranding this
+            // worker's Busy slot or replaying a possibly completed write.
+            let mut current = pipe.take();
+            let request = &q;
+            let name = host.as_str();
+            let result = match std::panic::catch_unwind(move || {
+                let result = read_reply(
+                    &mut current, name, request, deadline, GIT_BUDGET, GIT_TIMEOUT, start,
+                );
+                (current, result)
+            }) {
+                Ok((cached, result)) => {
+                    pipe = cached;
+                    result
+                }
+                Err(_) if git_write(&q) => Err("Git 写入结果未确认，请先核对当前仓库".into()),
+                Err(_) => Err("Git 查询中断，请重试".into()),
+            };
             // Startup can consume the last of a queued job's budget before
             // its first write. Never offer that unconfirmed pipe for reuse.
             if Instant::now() >= deadline {

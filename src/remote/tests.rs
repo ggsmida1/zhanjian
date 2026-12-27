@@ -1110,6 +1110,31 @@ for line in sys.stdin:
         }
     }
     #[test]
+    fn git_pool_recovers_after_repeated_worker_launch_panics() {
+        use std::sync::atomic::AtomicUsize;
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        fn launch(host: &str) -> Result<Pipe, String> {
+            if host == "failed" {
+                ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                panic!("simulated helper thread creation failure");
+            }
+            echo(host)
+        }
+        let pool = GitPool::default();
+        let call = |host, op| dispatch_git(
+            &pool, &json!({"host":host, "op":op, "n":"next"}),
+            Duration::ZERO, Duration::from_secs(2), launch,
+        );
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            errors.push(call("failed", "commitStaged").unwrap_err());
+        }
+        assert_eq!(call("healthy", "status").unwrap()[1], "next");
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 3);
+        assert!(errors.iter().all(|e| e.contains("结果未确认")));
+    }
+
+    #[test]
     fn git_pool_reuses_only_matching_hosts_and_recovers_stale_transport() {
         let pool = GitPool::default();
         let first = mock_git(&pool, "a", "start").unwrap();
