@@ -101,6 +101,33 @@ class GitStream(unittest.TestCase):
         self.call('unstageFiles', names=[name], expected=self.snapshot()['snapshot'])
         self.assertEqual(self.git(self.root, 'diff', '--cached'), b'')
 
+    def test_same_branch_tip_move_during_status_cannot_authorize_unseen_changes(self):
+        self.init_writes()
+        self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'base')
+        (self.root / 'previous.c').write_bytes(b'already committed')
+        self.git(self.root, 'add', 'previous.c')
+        self.git(self.root, 'commit', '-qm', 'previous')
+        (self.root / 'reviewed.c').write_bytes(b'new draft')
+        self.git(self.root, 'add', 'reviewed.c')
+        invoke = host.git
+
+        def move_tip(folder, *args, **kwargs):
+            result = invoke(folder, *args, **kwargs)
+            if 'status' in args:
+                # This disposable repo keeps the same index and branch name.
+                self.git(self.root, 'update-ref', 'HEAD', 'HEAD^')
+            return result
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(host, 'git', move_tip):
+            state = host.handle(dict(op='status', root=str(self.root), branch=True,
+                                     reportWarnings=True, writeSnapshot=True))
+        self.assertEqual([row['name'] for row in state['items']], ['reviewed.c'])
+        self.assertNotIn('snapshot', state)
+        self.assertIn('变化', state['warning'])
+        fresh = self.snapshot()
+        self.assertEqual([row['name'] for row in fresh['items']], ['previous.c', 'reviewed.c'])
+        self.assertEqual(fresh['snapshot']['tip'], self.git(self.root, 'rev-parse', 'HEAD').decode().strip())
+
     def test_parallel_stage_cannot_enter_after_the_last_commit_snapshot_check(self):
         self.init_writes()
         (self.root / 'reviewed.c').write_bytes(b'approved\n')

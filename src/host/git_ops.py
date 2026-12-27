@@ -637,12 +637,31 @@ def current_tip(folder, deadline=None):
                 deadline=deadline) or '').strip()
 
 
+def tip_before_status(folder, branch, deadline):
+    # Avoid an extra Git process for the common loose local branch. Let Git
+    # resolve packed refs, linked worktrees, symbolic refs and unborn HEAD.
+    meta = resolve_git_dir(folder)
+    if meta is not None and branch and not branch.startswith('HEAD ('):
+        try:
+            validate_file_name(branch)
+            ref = meta / 'refs' / 'heads' / branch
+            if stat.S_ISREG(ref.lstat().st_mode):
+                with ref.open('rb') as stream:
+                    oid = stream.read(66).strip().decode('ascii')
+                if COMMIT_ID.fullmatch(oid):
+                    return oid
+        except (OSError, ValueError):
+            pass
+    return current_tip(folder, deadline)
+
+
 def changes(p, tracked_only=False, report_warnings=False, branch=False, deadline=None,
             write_snapshot=False, names=()):
     mode = '-uno' if tracked_only else '-uall' if names else '-unormal'
     write_snapshot = write_snapshot and report_warnings and branch and not tracked_only and not names
     initial_index = index_identity(p) if write_snapshot else None
     fast_branch = read_head_branch(p) if branch else None
+    initial_tip = tip_before_status(p, fast_branch, deadline) if write_snapshot else None
     # Fall back to status --branch only when .git/HEAD could not be read directly.
     need_git_branch = branch and fast_branch is None
     args = ['-c', 'status.aheadBehind=false', 'status', '--branch'] if need_git_branch else ['status']
@@ -685,10 +704,13 @@ def changes(p, tracked_only=False, report_warnings=False, branch=False, deadline
     if branch:
         result['branch'] = branch_name
     if write_snapshot and out and not warning and branch_name:
-        # Do not spawn an extra rev-parse for each of thousands of clean repositories.
+        # Moving the tip alone changes what a commit would contain without
+        # replacing the index or changing the current branch name.
         tip = current_tip(p, deadline)
         if initial_index != index_identity(p) or read_head_branch(p) != branch_name:
             result['warning'] = '查询期间暂存区或分支已变化，请刷新后核对'
+        elif tip != initial_tip:
+            result['warning'] = '查询期间基线已变化，请刷新后核对'
         else:
             result['snapshot'] = dict(branch=branch_name, tip=tip, index=initial_index)
     return result
