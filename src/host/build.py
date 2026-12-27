@@ -159,8 +159,30 @@ def pulse():
         stop_pulse.wait(3)
 pt=threading.Thread(target=pulse,daemon=True)
 pt.start()
+def abort_launch(proc,job):
+    # No published PID means no other helper can stop this build. The
+    # unreaped session leader still owns its process group on POSIX.
+    try:
+        if os.name!='nt':
+            os.killpg(proc.pid,signal.SIGKILL)
+        elif not job or not job[0].TerminateJobObject(job[1],1):
+            if proc.poll() is None:
+                subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)],
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),timeout=5)
+    except (OSError,subprocess.SubprocessError):
+        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    proc.wait()
+
 with open(folder/'output','ab',buffering=0) as log:
     job=None
+    proc=None
+    published=False
     try:
         # EOF can also mean the launching helper was interrupted. Never run
         # a partial command, even when its prefix is a valid shell script.
@@ -184,14 +206,18 @@ with open(folder/'output','ab',buffering=0) as log:
                 k32.TerminateJobObject.argtypes=[ctypes.c_void_p,ctypes.c_uint]
                 k32.CloseHandle.argtypes=[ctypes.c_void_p]
                 h=k32.CreateJobObjectW(None,None)
-                if h and k32.AssignProcessToJobObject(h,int(proc._handle)):
-                    job=(k32,h)
-                elif h:
-                    k32.CloseHandle(h)
+                if h:
+                    try:
+                        if k32.AssignProcessToJobObject(h,int(proc._handle)):
+                            job=(k32,h)
+                    finally:
+                        if not job:
+                            k32.CloseHandle(h)
             except Exception:
                 job=None
         record('pid',{'runner':os.getpid(),'child':proc.pid,'pgid':proc.pid if os.name!='nt' else None,
                       'job':bool(job)})
+        published=True
         # Only the runner owns the job handle. Observe stop requests even
         # after launch, including when taskkill is unavailable to the caller.
         if job:
@@ -223,6 +249,8 @@ with open(folder/'output','ab',buffering=0) as log:
             if code==0:
                 code=-15
     except Exception as e:
+        if proc is not None and not published:
+            abort_launch(proc,job)
         log.write(str(e).encode())
         code=127
     finally:
@@ -231,10 +259,11 @@ with open(folder/'output','ab',buffering=0) as log:
                 job[0].CloseHandle(job[1])
             except Exception:
                 pass
-        try:
-            (folder/'pid').unlink()
-        except OSError:
-            pass
+        if published:
+            try:
+                (folder/'pid').unlink()
+            except OSError:
+                pass
 stop_pulse.set()
 pt.join(timeout=1)
 record('exit',code)

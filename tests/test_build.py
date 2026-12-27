@@ -84,6 +84,43 @@ class BuildTests(unittest.TestCase):
                     self.request(op)
                 self.assertEqual((self.folder / 'output').read_bytes(), b'keep this diagnostic')
 
+    def test_runner_reaps_child_before_reporting_pid_publication_failure(self):
+        import io
+        from types import SimpleNamespace
+        self.folder.mkdir(parents=True)
+        (self.folder / 'pid').mkdir()  # atomic rename fails after Popen
+        spawn, replace = subprocess.Popen, os.replace
+        children, at_exit = [], []
+
+        def launch(args, **kwargs):
+            if args[0] == 'taskkill':
+                self.assertEqual(args[-1], str(children[0].pid))
+                return spawn(args, **kwargs)
+            child = spawn([sys.executable, '-I', '-c', 'import time; time.sleep(10)'], **kwargs)
+            children.append(child)
+            return child
+
+        def publish(source, target):
+            if target == self.folder / 'exit':
+                at_exit.append(children[0].returncode)
+            replace(source, target)
+
+        try:
+            with patch.object(sys, 'argv', ['-c', str(self.folder), '4']), \
+                    patch.object(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(b'test'))), \
+                    patch.object(subprocess, 'Popen', launch), patch.object(os, 'replace', publish):
+                exec(host.RUN, {})
+            self.assertEqual((self.folder / 'exit').read_text(), '127')
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].poll(), 'build still running after exit 127')
+            self.assertEqual(at_exit, [children[0].returncode], 'exit published before reaping the child')
+            self.assertTrue((self.folder / 'pid').is_dir())
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=3)
+
     def test_runner_never_launches_a_truncated_command(self):
         import io
         from types import SimpleNamespace
