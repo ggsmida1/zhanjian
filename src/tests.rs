@@ -188,6 +188,40 @@ use std::{
     }
 
     #[test]
+    fn shell_exit_drains_slow_ipc_even_if_the_output_pipe_stays_open() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                let bytes = STANDARD.decode(s.trim_matches('"')).unwrap();
+                let first = bytes == b"first";
+                let _ = tx.send(bytes);
+                if first {
+                    let _ = wait.lock().unwrap().recv();
+                }
+            }
+            Ok(())
+        });
+        let store = fake_terminal(reader, ch);
+        let stop = store.lock().unwrap()["pty"].stop.clone();
+        let timeout = Duration::from_secs(2);
+        writer.write_all(b"first").unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), b"first");
+        writer.write_all(b"last").unwrap();
+        let registry = store.clone();
+        let waiter = thread::spawn(move || crate::session::finish_terminal(&registry, "pty", &stop));
+        thread::sleep(Duration::from_millis(650));
+        release.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), b"last");
+        assert!(rx.recv_timeout(timeout).expect("missing EOF after process exit").is_empty());
+        waiter.join().unwrap();
+        assert!(store.lock().unwrap().is_empty());
+        assert!(writer.write_all(b"x").is_err());
+    }
+
+    #[test]
     fn terminal_close_does_not_cancel_an_ipc_send() {
         let (ipc, mut release) = std::io::pipe().unwrap();
         let ipc = Mutex::new(ipc);
@@ -356,6 +390,45 @@ use std::{
             }
         }
         (id, chunk.is_empty())
+    }
+
+    #[test]
+    fn parallel_shells_report_independent_exit_and_final_output() {
+        let store = Store::default();
+        let (tx, rx) = mpsc::channel();
+        let mut screens = HashMap::new();
+        let start = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            for id in ["first", "second"] {
+                screens.insert(id, Screen::default());
+                let (tx, store, start) = (tx.clone(), store.clone(), &start);
+                scope.spawn(move || {
+                    start.wait();
+                    open_shell(json!({"id":id, "root":std::env::temp_dir()}), id, &store, tx);
+                });
+            }
+        });
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while screens.values().any(|s| !s.prompt) {
+            let (id, eof) = shell_event(&store, &rx, &mut screens, deadline, "startup");
+            assert!(!eof, "{id} exited during startup");
+        }
+        for id in ["first", "second"] {
+            let writer = store.lock().unwrap()[id].write.clone();
+            writer.lock().unwrap().write_all(b"Write-Output ('DONE_' + (2+3)); exit\r").unwrap();
+            drop(writer);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (ended, eof) = shell_event(&store, &rx, &mut screens, deadline, id);
+                if eof {
+                    assert_eq!(ended, id);
+                    assert!(!store.lock().unwrap().contains_key(id));
+                    assert!(String::from_utf8_lossy(&screens[id].output).contains("DONE_5"));
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
