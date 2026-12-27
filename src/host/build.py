@@ -426,15 +426,35 @@ def task(q, root):
             return dict(stopped=False, alreadyFinished=True, code=code)
         # A stale PID can now belong to an unrelated process. Missing or
         # non-finite timestamps cannot establish that the runner is live.
-        last = read_num(pulse, float, 0.0)
-        if not abs(time.time() - last) <= 30:
-            raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
+        def check_pulse():
+            last = read_num(pulse, float, 0.0)
+            if not abs(time.time() - last) <= 30:
+                raise ValueError('构建进程心跳已超时，无法安全定位原进程，请在主机确认进程状态')
+
+        check_pulse()
         info = read_pid_info(pid_file) if pid_file.exists() else None
         if info is None:
             raise ValueError('无法获取构建进程信息，可能由旧版本启动或已退出')
         flag = folder/f'stopped.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp'
-        flag.write_text(str(time.time()), encoding='utf8')
-        os.replace(flag, folder/'stopped')
+        try:
+            flag.write_text(str(time.time()), encoding='utf8')
+            # Slow storage can outlive the original runner. Recheck before
+            # publishing a marker that the runner acts on independently.
+            current = read_pid_info(pid_file) if pid_file.exists() else None
+            code = exit_code()
+            if code is not None:
+                return dict(stopped=False, alreadyFinished=True, code=code)
+            if current != info:
+                raise ValueError('构建进程信息已变化，请刷新后核对')
+            check_pulse()
+            os.replace(flag, folder/'stopped')
+            flag = None
+        finally:
+            if flag is not None:
+                try:
+                    flag.unlink()
+                except FileNotFoundError:
+                    pass
         kill_build_tree(info, done)
         return dict(stopped=True, alreadyFinished=False, code=exit_code())
     offset = int(q['offset'])

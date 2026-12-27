@@ -286,6 +286,37 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.request('stop', id='b'*32)
 
+    def test_stop_rechecks_the_runner_after_preparing_the_stop_flag(self):
+        self.folder.mkdir(parents=True)
+        (self.folder / 'project').write_text(str(self.root), encoding='utf8')
+        (self.folder / 'pulse').write_text(str(time.time()))
+        pid = self.folder / 'pid'
+        done = self.folder / 'exit'
+        write = Path.write_text
+
+        def finish_or_replace(path, *args, **kwargs):
+            result = write(path, *args, **kwargs)
+            if path.name.startswith('stopped.'):
+                if finished:
+                    pid.unlink()
+                    write(done, '0')
+                else:
+                    write(pid, json.dumps(dict(runner=201, child=202)))
+            return result
+
+        for finished in (False, True):
+            pid.write_text(json.dumps(dict(runner=101, child=102)))
+            with self.subTest(finished=finished), patch.object(Path, 'home', return_value=self.home), \
+                    patch.object(Path, 'write_text', finish_or_replace), patch.object(host, 'kill_build_tree') as kill:
+                q = dict(op='stop', id=self.ident)
+                if finished:
+                    self.assertEqual(host.task(q, self.root), dict(stopped=False, alreadyFinished=True, code=0))
+                else:
+                    with self.assertRaisesRegex(ValueError, '进程信息'):
+                        host.task(q, self.root)
+                kill.assert_not_called()
+                self.assertFalse(list(self.folder.glob('stopped*')))
+
     def test_stop_requires_a_valid_heartbeat_before_using_pid(self):
         self.folder.mkdir(parents=True)
         (self.folder / 'project').write_text(str(self.root), encoding='utf8')
