@@ -189,6 +189,36 @@ class TransferTests(unittest.TestCase):
             self.assertEqual(dst.read_bytes(), b"original")
             self.assertEqual(list(self.local.iterdir()), [dst])
 
+    def test_overwrite_preserves_concurrent_destination_changes(self):
+        payload = b"firmware"
+        for change in ("created", "edited", "replaced", "deleted"):
+            dst = self.local / (change + ".img")
+            if change != "created":
+                dst.write_bytes(b"old")
+
+            def finish_transfer(_):
+                if change == "deleted":
+                    dst.unlink()
+                elif change == "replaced":
+                    other = self.local / "new.img"
+                    other.write_bytes(b"new")
+                    stamp = dst.stat().st_mtime_ns
+                    os.utime(other, ns=(stamp, stamp))
+                    os.replace(other, dst)
+                else:
+                    dst.write_bytes(b"external change")
+                return dict(sha256=hashlib.sha256(payload).hexdigest())
+
+            with self.subTest(change=change), patch.object(tr, "read", finish_transfer):
+                with self.assertRaisesRegex(ValueError, "目标文件已变化"):
+                    tr.receive_file(io.BytesIO(payload), str(dst), len(payload), "overwrite",
+                                    lambda *a: None)
+                if change == "deleted":
+                    self.assertFalse(dst.exists())
+                else:
+                    self.assertEqual(dst.read_bytes(), b"new" if change == "replaced" else b"external change")
+                self.assertFalse(list(self.local.glob("*.part")))
+
     def test_cache_mutation_while_waiting_for_digest_preserves_destination(self):
         dst = self.local / "boot.img"
         dst.write_bytes(b"original")

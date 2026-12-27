@@ -243,9 +243,21 @@ def partial_file(path, token):
         raise
 
 
+def overwrite_snapshot(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if linked(info) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("目标文件已变化，请刷新后重试 " + path)
+    return (info.st_mode, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_nlink, info.st_uid, info.st_gid)
+
+
 def receive_file(inp, path, size, policy, tick, out=None, token=None):
     # Negotiate only when there is a prefix. Fresh files cost no extra round trip.
     expected_size = size
+    target = overwrite_snapshot(path) if policy == "overwrite" else None
     tmp = partial_file(path, token)
     keep = bool(token)
     identity = None
@@ -294,10 +306,13 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
         if (not os.path.samestat(info, identity) or linked(info) or info.st_nlink != 1
                 or info.st_size != expected_size):
             raise ValueError("传输期间缓存文件已变化")
-        # Only publish a verified file. Hard-link creation is exclusive on POSIX.
-        if policy == "overwrite":
-            if os.name != "nt" and os.path.isfile(path) and not os.path.islink(path):
-                os.chmod(tmp.name, os.stat(path).st_mode & 0o777)
+        # Overwrite covers only the file selected before negotiation. Use
+        # exclusive publication for new files even under the overwrite policy.
+        if policy == "overwrite" and overwrite_snapshot(path) != target:
+            raise ValueError("目标文件已变化，请刷新后重试 " + path)
+        if target is not None:
+            if os.name != "nt":
+                os.chmod(tmp.name, target[0] & 0o777)
             os.replace(tmp.name, path)
         elif os.name == "nt":
             os.rename(tmp.name, path)
