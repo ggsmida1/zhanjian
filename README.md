@@ -74,6 +74,6 @@ node --test --test-concurrency=4 tests/ui/*.test.cjs tests/layout.mjs tests/diag
 
 1. 核对 Cargo、npm 清单和锁文件、Tauri 窗口标题、欢迎页及说明中的版本。在一致的源码上执行 `npm run ui` 和 `cargo build --release --locked --features custom-protocol`。
 2. 完成自动化和桌面回归，把程序、[使用指南](docs/guide.md)（包内命名为 `README.md`）和第三方声明放入新的版本目录。核对压缩包、版本和标签，记录测试环境及待验收项。保留已发布的历史目录。
-3. 更新本机程序前备份旧文件。可直接运行一键脚本 `.\scripts\release-local.ps1` 自动完成前端构建、全量回归（Python + Node + Rust + Playwright）、Release 编译、旧版备份、更新 `dist\v0.3.1-dock\Workbench.exe`、同步使用指南与第三方声明，并原位更新与核对根目录和任务栏两个「打开工作台」快捷方式及 SHA-256。已打开的工作台需要重新启动才会加载新版。
+3. 更新本机程序前备份旧文件。可直接运行一键脚本 `.\scripts\release-local.ps1` 自动完成前端构建、轻量校验（`bundle-host.py --check` + 快速 Node 单元测试）、Release 编译、旧版备份、更新 `dist\v0.3.1-dock\Workbench.exe`、同步使用指南与第三方声明，并原位更新与核对根目录和任务栏两个「打开工作台」快捷方式及 SHA-256。正式发版或大重构收尾需要全量回归（Python + Node + Rust + Playwright）时附加 `-FullTests` 参数。已打开的工作台需要重新启动才会加载新版。
 
 历次发布时的说明可通过 Git 标签查阅，例如 `git show v0.2.20:README.md`。

@@ -1,13 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Workbench (栈间) 一键本机构建、回归测试、备份部署与快捷方式同步脚本。
+    Workbench (栈间) 一键本机构建、部署与快捷方式同步脚本。
+    默认仅执行轻量校验（宿主同步检查 + 快速 Node 单测），发版时可通过 -FullTests 跑全量回归。
 .EXAMPLE
     .\scripts\release-local.ps1
-    .\scripts\release-local.ps1 -SkipPlaywright
+    .\scripts\release-local.ps1 -FullTests
     .\scripts\release-local.ps1 -SkipTests -SkipBuild
 #>
 [CmdletBinding()]
 param(
+    [switch]$FullTests,
     [switch]$SkipTests,
     [switch]$SkipPlaywright,
     [switch]$SkipBuild,
@@ -85,11 +87,7 @@ try {
             python scripts/bundle-host.py --check
         }
 
-        Invoke-Step "运行 Python 单元测试" {
-            python -m unittest discover tests -v
-        }
-
-        Invoke-Step "运行 Node 单元测试" {
+        Invoke-Step "运行快速 Node 单元测试" {
             node --test `
                 tests/layout.mjs `
                 tests/diagnostic.mjs `
@@ -100,15 +98,21 @@ try {
                 tests/serial-format.mjs
         }
 
-        Invoke-Step "运行 Rust 单元测试" {
-            Invoke-Cargo "test --locked --features custom-protocol -- --test-threads=1"
-        }
+        if ($FullTests) {
+            Invoke-Step "运行 Python 单元测试" {
+                python -m unittest discover tests -v
+            }
 
-        if (-not $SkipPlaywright) {
-            Invoke-Step "运行全量 Playwright UI 回归测试" {
-                $globalRoot = (npm root -g).Trim()
-                if (-not $env:NODE_PATH) { $env:NODE_PATH = $globalRoot }
-                node --test tests/ui/*.test.cjs
+            Invoke-Step "运行 Rust 单元测试" {
+                Invoke-Cargo "test --locked --features custom-protocol -- --test-threads=1"
+            }
+
+            if (-not $SkipPlaywright) {
+                Invoke-Step "运行全量 Playwright UI 回归测试" {
+                    $globalRoot = (npm root -g).Trim()
+                    if (-not $env:NODE_PATH) { $env:NODE_PATH = $globalRoot }
+                    node --test --test-concurrency=4 tests/ui/*.test.cjs
+                }
             }
         }
     }
