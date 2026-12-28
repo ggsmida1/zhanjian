@@ -175,11 +175,13 @@ function getDiffEditor() {
     scrollBeyondLastLine: false,
     renderLineHighlight: "all",
     lineNumbersMinChars: 4,
+    overviewRulerLanes: 0,
+    overviewRulerBorder: false,
     wordWrap: editorWordWrap ? "on" : "off",
     fixedOverflowWidgets: true,
     links: false,
     unicodeHighlight: { ambiguousCharacters: false },
-    scrollbar: { verticalScrollbarSize: 12, horizontalScrollbarSize: 10 },
+    scrollbar: { vertical: "hidden", verticalScrollbarSize: 0, horizontalScrollbarSize: 10 },
   });
   diffEd.getModifiedEditor().onDidChangeCursorPosition(() => {
     if (w?.file?.fullDiffActive) footer();

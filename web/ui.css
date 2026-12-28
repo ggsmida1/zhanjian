@@ -1487,6 +1487,40 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .monaco-editor .gitSourceDeletedEnd::before { top: 100%; }
 .monaco-editor .gitSourceDeletedEnd::after { top: calc(100% - 1px); }
 
+/* Single sleek diff scrollbar + overview ruler (avoid duplicate 12px + 30px thumbs) */
+#diffEditorHost .monaco-diff-editor .diffOverview {
+  width: 16px !important;
+  left: auto !important;
+  right: 0 !important;
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+}
+#diffEditorHost .monaco-diff-editor .diffOverview canvas.original.diffOverviewRuler {
+  width: 6px !important;
+  right: 8px !important;
+  left: auto !important;
+  pointer-events: none;
+}
+#diffEditorHost .monaco-diff-editor .diffOverview canvas.modified.diffOverviewRuler {
+  width: 6px !important;
+  right: 1px !important;
+  left: auto !important;
+  pointer-events: none;
+}
+#diffEditorHost .monaco-diff-editor .diffOverview .diffViewport {
+  width: 12px !important;
+  left: 2px !important;
+  min-height: 28px;
+  border-radius: 3px;
+  background: var(--vscode-scrollbarSlider-background);
+}
+#diffEditorHost .monaco-diff-editor .diffOverview .diffViewport:hover {
+  background: var(--vscode-scrollbarSlider-hoverBackground);
+}
+#diffEditorHost .monaco-diff-editor .diffOverview .diffViewport:active {
+  background: var(--vscode-scrollbarSlider-activeBackground);
+}
+
 /* Keep the cyan outline on the main panes and focused controls. */
 .dark header, .dark footer { border: 0; }
 .dark header > svg { color: var(--accent); }
