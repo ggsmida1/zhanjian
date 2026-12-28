@@ -3778,3 +3778,50 @@ test("wave-41 font zoom & Alt+Z work without an open project, Ctrl+S/Ctrl+G on W
   });
   assert.equal(await p.locator("#welcome").isHidden(), true, "stale tab action must not blank active editor to Welcome");
 });
+
+test("wave-42 resize grips validate persisted sizes on boot, expose separator ARIA, and double-click resets default dimensions", async (t) => {
+  const ui = await app(t);
+  const { p, open, click } = ui;
+  await open();
+
+  // 1. Out-of-range persisted --side / --git-side / gitLogHeight values are ignored on boot
+  await p.evaluate(() => {
+    localStorage.setItem("--side", JSON.stringify(99999));
+    localStorage.setItem("--git-side", JSON.stringify(-50));
+    localStorage.setItem("gitLogHeight", JSON.stringify("invalid"));
+  });
+  await p.reload();
+  await p.locator("#sidebar .sidegrip").waitFor();
+  const bootVars = await p.evaluate(() => ({
+    side: document.body.style.getPropertyValue("--side"),
+    gitSide: document.body.style.getPropertyValue("--git-side"),
+    gitLog: document.body.style.getPropertyValue("--git-log-height"),
+    sideRole: document.querySelector("#sidebar .sidegrip")?.getAttribute("role"),
+    gitSideRole: document.querySelector("#gitSideHost .sidegrip")?.getAttribute("role"),
+  }));
+  assert.equal(bootVars.side, "");
+  assert.equal(bootVars.gitSide, "");
+  assert.equal(bootVars.gitLog, "");
+  assert.equal(bootVars.sideRole, "separator");
+  assert.equal(bootVars.gitSideRole, "separator");
+
+  // 2. Double-clicking sideGrip & #gitDivider clears custom size & localStorage
+  await p.evaluate(() => {
+    document.body.style.setProperty("--side", "320px");
+    localStorage.setItem("--side", "320");
+    mock.gitDirs = ["."];
+  });
+  await p.locator("#sidebar .sidegrip").dblclick();
+  assert.equal(await p.evaluate(() => document.body.style.getPropertyValue("--side")), "");
+  assert.equal(await p.evaluate(() => localStorage.getItem("--side")), null);
+
+  await click("git");
+  const divider = p.locator("#gitDivider");
+  await divider.waitFor();
+  await divider.focus();
+  await p.keyboard.press("ArrowUp");
+  assert.ok(await p.evaluate(() => !!localStorage.getItem("gitLogHeight")));
+  await divider.dblclick();
+  assert.equal(await p.evaluate(() => localStorage.getItem("gitLogHeight")), null);
+  assert.equal(await p.evaluate(() => document.body.style.getPropertyValue("--git-log-height")), "");
+});

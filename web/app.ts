@@ -2843,19 +2843,31 @@ function setLogHeight(height, persist = true) {
   }
   if (persist) put("gitLogHeight", size);
 }
-if (read("gitLogHeight", 0)) document.body.style.setProperty("--git-log-height", read("gitLogHeight", 0) + "px");
+const savedGitLogH = Number(read("gitLogHeight", 0));
+if (Number.isFinite(savedGitLogH) && savedGitLogH >= 75 && savedGitLogH <= 900) {
+  document.body.style.setProperty("--git-log-height", savedGitLogH + "px");
+}
 $("gitList").addEventListener("pointerdown", (event) => {
   const bar = event.target as HTMLElement;
   if (bar.id !== "gitDivider" || event.button !== 0) return;
   bar.setPointerCapture(event.pointerId);
   bar.onpointermove = (e) => {
-    if (bar.hasPointerCapture(e.pointerId))
+    if (bar.hasPointerCapture(e.pointerId) && bar.parentElement)
       setLogHeight(bar.parentElement.getBoundingClientRect().bottom - e.clientY, false);
   };
   bar.onlostpointercapture = () => {
     bar.onpointermove = null;
     if (pendingLogHeight) put("gitLogHeight", pendingLogHeight);
   };
+});
+$("gitList").addEventListener("dblclick", (event) => {
+  const bar = event.target as HTMLElement;
+  if (bar.id !== "gitDivider") return;
+  pendingLogHeight = 0;
+  document.body.style.removeProperty("--git-log-height");
+  bar.ownerDocument.body.style.removeProperty("--git-log-height");
+  localStorage.removeItem("gitLogHeight");
+  bar.removeAttribute("aria-valuenow");
 });
 $("gitList").addEventListener("keydown", (event) => {
   if ((event.target as HTMLElement).id !== "gitDivider" || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
@@ -2864,9 +2876,23 @@ $("gitList").addEventListener("keydown", (event) => {
 });
 const sideGrip = document.createElement("div");
 sideGrip.className = "grip sidegrip";
+sideGrip.setAttribute("role", "separator");
+sideGrip.setAttribute("aria-orientation", "vertical");
+sideGrip.setAttribute("aria-label", "调整文件栏宽度（双击恢复默认）");
+sideGrip.title = "拖动调整文件栏宽度，双击恢复默认";
 $("sidebar").append(sideGrip);
-if (read("--side",0)) document.body.style.setProperty("--side",read("--side",0)+"px");
+const savedSideW = Number(read("--side", 0));
+if (Number.isFinite(savedSideW) && savedSideW >= 215 && savedSideW <= 900) {
+  document.body.style.setProperty("--side", savedSideW + "px");
+}
 let pendingSideWidth = 0, sideDragStart = null, sideDrawFrame = 0;
+sideGrip.ondblclick = () => {
+  pendingSideWidth = 0;
+  document.body.style.removeProperty("--side");
+  sideGrip.ownerDocument.body.style.removeProperty("--side");
+  localStorage.removeItem("--side");
+  dock.draw();
+};
 sideGrip.onpointerdown = e => {
   if (e.button !== 0) return;
   sideDragStart = { x: e.clientX, width: $("sidebar").getBoundingClientRect().width };
@@ -2896,9 +2922,22 @@ sideGrip.onlostpointercapture = () => {
 };
 const gitSideGrip = document.createElement("div");
 gitSideGrip.className = "grip sidegrip";
+gitSideGrip.setAttribute("role", "separator");
+gitSideGrip.setAttribute("aria-orientation", "vertical");
+gitSideGrip.setAttribute("aria-label", "调整 Git 侧栏宽度（双击恢复默认）");
+gitSideGrip.title = "拖动调整 Git 侧栏宽度，双击恢复默认";
 $("gitSideHost").append(gitSideGrip);
-if (read("--git-side", 0)) document.body.style.setProperty("--git-side", read("--git-side", 0) + "px");
+const savedGitSideW = Number(read("--git-side", 0));
+if (Number.isFinite(savedGitSideW) && savedGitSideW >= 215 && savedGitSideW <= 900) {
+  document.body.style.setProperty("--git-side", savedGitSideW + "px");
+}
 let pendingGitSideWidth = 0, gitSideDragStart = null, gitSideDrawFrame = 0;
+gitSideGrip.ondblclick = () => {
+  pendingGitSideWidth = 0;
+  document.body.style.removeProperty("--git-side");
+  localStorage.removeItem("--git-side");
+  dock.draw();
+};
 gitSideGrip.onpointerdown = e => {
   if (e.button !== 0) return;
   gitSideDragStart = { x: e.clientX, width: $("gitSideHost").getBoundingClientRect().width };
