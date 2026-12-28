@@ -1539,17 +1539,18 @@ function renderSidebarHeader(force = false) {
   const badge = gitLabel
     ? '<span class="sidebarTabBadge' + (gitAlert ? " bad" : "") + '">' + esc(gitLabel) + "</span>"
     : "";
+  panelEl.dataset.drag = gitDock === "in-files" ? (sidebarTab === "git" ? "git" : "files") : "files";
   if (gitDock === "in-files") {
     html(
       "panel",
       '<div class="sidebarTabs">' +
         '<button type="button" class="sidebarTab' + (sidebarTab === "tree" ? " on" : "") +
           '" aria-pressed="' + (sidebarTab === "tree") +
-          '" data-action="sidebarTab" data-value="tree" data-drag="files" title="文件树（拖动可左右移动）">' +
+          '" data-action="sidebarTab" data-value="tree" data-drag="files" title="文件树（拖出可拆分到侧栏或源码两侧）">' +
           ICONS.Folder + '<span>文件</span></button>' +
         '<button type="button" class="sidebarTab' + (sidebarTab === "git" ? " on" : "") +
           '" aria-pressed="' + (sidebarTab === "git") +
-          '" data-action="sidebarTab" data-value="git" data-drag="git" title="Git（拖出可恢复独立面板或放到文件栏右侧）">' +
+          '" data-action="sidebarTab" data-value="git" data-drag="git" title="Git（拖出可拆分到侧栏或工作区）">' +
           ICONS.GitGraph + '<span>Git</span>' + badge + "</button>" +
       "</div>" + fill +
       btn("dock", "", left ? "PanelRight" : "PanelLeft", "dockControl", "侧栏移到" + (left ? "右侧" : "左侧")) +
@@ -1559,7 +1560,7 @@ function renderSidebarHeader(force = false) {
   } else {
     html(
       "panel",
-      '<span class="line fileHeading" data-drag="files" title="拖动标题栏可左右移动文件栏">' +
+      '<span class="line fileHeading" data-drag="files" title="拖动标题栏可停靠到源码或 Git 两侧，拖到 Git 标题栏可合并为标签">' +
         ICONS.Folder + "文件</span>" + nameHint +
       btn("dock", "", left ? "PanelRight" : "PanelLeft", "dockControl", "文件栏移到" + (left ? "右侧" : "左侧")) +
       btn("refresh", "", "RefreshCw", "dockControl", "刷新") +
@@ -1579,14 +1580,19 @@ function setGitDock(nextDock, opts: { tab?: string; open?: boolean } = {}) {
     gitSideOpen = !!opts.open;
     put("gitSideOpen", gitSideOpen);
   }
+  if (prev === "in-files" && nextDock !== "in-files") {
+    displayedPanel = null;
+  }
   if (gitDock === "in-files") {
     side = "tree";
-    if (!dock.visible("source")) dock.show("source");
+    if (dock.scene === "git") dock.select("source");
+    else if (!dock.visible("source")) dock.show("source");
     if (dock.visible("git") && !dock.floating("git")) dock.hide("git");
   } else if (isGitSideHost()) {
     gitSideOpen = true;
     put("gitSideOpen", true);
-    if (!dock.visible("source")) dock.show("source");
+    if (dock.scene === "git") dock.select("source");
+    else if (!dock.visible("source")) dock.show("source");
     if (dock.visible("git") && !dock.floating("git")) dock.hide("git");
   } else if (prev !== "workspace") {
     const gitEl = $("gitSidebar"), gitPane = $("gitPane");
@@ -1597,6 +1603,7 @@ function setGitDock(nextDock, opts: { tab?: string; open?: boolean } = {}) {
     }
   }
   displayTool(false);
+  dock.draw();
   head();
 }
 function saveWorkspaceSide() {
@@ -2113,20 +2120,50 @@ async function action(a, v = "", trigger = null) {
   if (a.startsWith("transfer")) return transfers.action(a,v);
   if (a === "scene") {
     if (!w && (v === "git" || v === "build")) return projects();
-    if (v === "git" && gitDock !== "workspace" && !dock.floating("git")) {
-      if (!isGitShown()) gitPanel.followFile(w);
-      if (!dock.visible("source")) dock.select("source");
-      if (gitDock === "in-files") {
-        side = "tree";
-        sidebarTab = "git";
-        put("sidebarTab", "git");
-      } else {
-        gitSideOpen = true;
-        put("gitSideOpen", true);
+    if (v === "git" && !dock.floating("git")) {
+      if (gitDock !== "workspace") {
+        if (isGitShown()) {
+          if (gitDock === "in-files") {
+            sidebarTab = "tree";
+            put("sidebarTab", "tree");
+          } else {
+            gitSideOpen = false;
+            put("gitSideOpen", false);
+          }
+          if (dock.scene === "git") dock.select("source");
+          displayTool(false);
+          dock.draw();
+          head();
+          return;
+        }
+        gitPanel.followFile(w);
+        if (!dock.visible("source")) dock.select("source");
+        if (gitDock === "in-files") {
+          side = "tree";
+          sidebarTab = "git";
+          put("sidebarTab", "git");
+        } else {
+          gitSideOpen = true;
+          put("gitSideOpen", true);
+        }
+        displayTool(false);
+        dock.draw();
+        gitPanel.checkActive();
+        head();
+        return;
       }
-      displayTool(false);
+      if (isGitShown()) {
+        if (dock.scene === "git") {
+          dock.select("source");
+          if (dock.visible("git")) dock.hide("git");
+        } else {
+          dock.hide("git");
+        }
+        return;
+      }
+      gitPanel.followFile(w);
+      dock.select("git");
       gitPanel.checkActive();
-      head();
       return;
     }
     if (v === "git" && !isGitShown()) gitPanel.followFile(w);
@@ -3173,45 +3210,50 @@ dock = createDock({
     const sr = shell.getBoundingClientRect();
     const rel = (r) => ({ x: r.left - sr.left, y: r.top - sr.top, width: r.width, height: r.height });
     const inside = (r) => e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    const tabSlotPreview = (headEl, headingSelector, actionsSelector) => {
+      if (!headEl) return null;
+      const pr = headEl.getBoundingClientRect();
+      if (pr.width <= 0 || pr.height <= 0) return null;
+      if (e.clientY < pr.top || e.clientY > pr.bottom + 4 || e.clientX < pr.left || e.clientX > pr.right) return null;
+      const heading = headEl.querySelector(headingSelector);
+      const hr = heading ? heading.getBoundingClientRect() : pr;
+      const actionsLeft = headEl.querySelector(actionsSelector)?.getBoundingClientRect().left ?? (pr.right - 6);
+      if (e.clientX < hr.left || e.clientX > actionsLeft) return null;
+      const slotX = Math.min(hr.right + 4, Math.max(pr.left + 4, actionsLeft - 52));
+      const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
+      return {
+        x: slotX - sr.left,
+        y: pr.top - sr.top + 3,
+        width: slotW,
+        height: Math.max(24, pr.height - 6),
+      };
+    };
     if (id === "git") {
+      if (gh && !gh.hidden && inside(gh.getBoundingClientRect())) return { cancel: true };
       if (sb && !sb.hidden && sb.parentElement === shell) {
         const r = sb.getBoundingClientRect();
-        const inSidebar = e.clientY >= r.top - 4 && e.clientY <= innerHeight + 4 &&
-          (left
-            ? e.clientX >= -4 && e.clientX <= r.right + 5
-            : e.clientX >= r.left - 5 && e.clientX <= innerWidth + 4);
+        const atLeftEdge = r.left <= sr.left + 8;
+        const atRightEdge = r.right >= sr.right - 8;
+        const inSidebar = e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4 &&
+          e.clientX >= (atLeftEdge ? -4 : r.left - 5) &&
+          e.clientX <= (atRightEdge ? innerWidth + 4 : r.right + 5);
         if (inSidebar) {
-          const panelEl = $("panel");
-          const pr = panelEl?.getBoundingClientRect();
-          if (pr && pr.width > 0 && pr.height > 0 &&
-              e.clientY >= pr.top && e.clientY <= pr.bottom + 4 &&
-              e.clientX >= pr.left && e.clientX <= pr.right) {
-            const heading = panelEl.querySelector(".fileHeading, .sidebarTabs");
-            const hr = heading ? heading.getBoundingClientRect() : pr;
-            const actionsLeft = panelEl.querySelector("button:not(.sidebarTab)")?.getBoundingClientRect().left ?? (pr.right - 6);
-            const slotX = Math.min(hr.right + 4, Math.max(pr.left + 4, actionsLeft - 52));
-            const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
-            if (e.clientX >= hr.left && e.clientX <= actionsLeft) {
-              if (gitDock === "in-files") return { cancel: true };
-              return {
-                shell: true,
-                kind: "git-in-files",
-                preview: {
-                  x: slotX - sr.left,
-                  y: pr.top - sr.top + 3,
-                  width: slotW,
-                  height: Math.max(24, pr.height - 6),
-                },
-                label: "Git · 合并到「文件」栏标签",
-              };
-            }
+          const slot = tabSlotPreview($("panel"), ".fileHeading, .sidebarTabs", "button:not(.sidebarTab)");
+          if (slot) {
+            if (gitDock === "in-files") return { cancel: true };
+            return {
+              shell: true,
+              kind: "git-in-files",
+              preview: slot,
+              label: "Git · 合并到「文件」栏标签",
+            };
           }
           const rx = (e.clientX - r.left) / Math.max(1, r.width);
           const box = rel(r);
           if (rx < 0.5) {
             return {
               shell: true,
-              kind: left ? "git-left-outer" : "git-workspace-right",
+              kind: left ? "git-left-outer" : "git-right-inner",
               preview: { ...box, width: box.width / 2 },
               label: "Git · 放到「文件」左侧",
             };
@@ -3224,64 +3266,148 @@ dock = createDock({
           };
         }
       }
-      if (gh && !gh.hidden && inside(gh.getBoundingClientRect())) return { cancel: true };
       return null;
     }
     if (id === "files") {
-      if (!inside(sr)) return null;
+      if (!sb || sb.hidden || sb.parentElement !== shell || !inside(sr)) return null;
       const srcEl = $("sourcePane");
       const srcR = srcEl && !srcEl.hidden && srcEl.ownerDocument === document ? srcEl.getBoundingClientRect() : null;
-      const gitEl = gp && !gp.hidden && gp.ownerDocument === document ? gp : gh && !gh.hidden ? gh : null;
-      const gitR = gitEl ? gitEl.getBoundingClientRect() : null;
-      const wSide = Math.min(sr.width * 0.32, Math.max(215, sb?.getBoundingClientRect().width || 248));
-      // Allow dropping 文件 directly between 源码 and Git (either side)
-      if (srcR && gitR) {
-        const gitOnRight = gitR.left >= srcR.left + srcR.width / 2;
-        if (gitOnRight) {
-          const seamLeft = Math.max(srcR.left + srcR.width * 0.72, srcR.right - wSide * 0.75);
-          const seamRight = gitR.left + gitR.width * 0.48;
-          if (e.clientX >= seamLeft && e.clientX <= seamRight) {
+      const sbR = sb.getBoundingClientRect();
+      // When merged in #sidebar ([文件 | Git]), allow dragging 文件 tab onto left/right half of #sidebar to split apart.
+      if (gitDock === "in-files") {
+        const panelEl = $("panel");
+        const pr = panelEl?.getBoundingClientRect();
+        if (pr && e.clientY >= pr.top && e.clientY <= pr.bottom + 4 && e.clientX >= pr.left && e.clientX <= pr.right) {
+          return { cancel: true };
+        }
+        if (inside(sbR)) {
+          const rx = (e.clientX - sbR.left) / Math.max(1, sbR.width);
+          const box = rel(sbR);
+          if (rx < 0.5) {
             return {
               shell: true,
-              kind: "files-between-source-and-right-git",
-              preview: { x: Math.max(0, gitR.left - sr.left - wSide * 0.55), y: 0, width: wSide * 0.75, height: sr.height },
-              label: "文件 · 放到「源码」和「Git」中间",
-            };
-          }
-          if (e.clientX > seamRight && e.clientX <= sr.right + 4) {
-            return {
-              shell: true,
-              kind: "files-right-of-right-git",
-              preview: { x: sr.width - wSide * 0.75, y: 0, width: wSide * 0.75, height: sr.height },
-              label: "文件 · 放到「Git」右侧",
-            };
-          }
-        } else {
-          const seamLeft = gitR.left + gitR.width * 0.52;
-          const seamRight = Math.min(srcR.right - srcR.width * 0.72, srcR.left + wSide * 0.75);
-          if (e.clientX >= seamLeft && e.clientX <= seamRight) {
-            return {
-              shell: true,
-              kind: "files-between-left-git-and-source",
-              preview: { x: Math.max(0, gitR.right - sr.left - wSide * 0.2), y: 0, width: wSide * 0.75, height: sr.height },
-              label: "文件 · 放到「Git」和「源码」中间",
-            };
-          }
-          if (e.clientX >= sr.left - 4 && e.clientX < seamLeft) {
-            return {
-              shell: true,
-              kind: "files-left-of-left-git",
-              preview: { x: 0, y: 0, width: wSide * 0.75, height: sr.height },
+              kind: left ? "files-left-of-left-git" : "files-left-of-right-git",
+              preview: { ...box, width: box.width / 2 },
               label: "文件 · 放到「Git」左侧",
             };
           }
+          return {
+            shell: true,
+            kind: left ? "files-right-of-left-git" : "files-right-of-right-git",
+            preview: { ...box, x: box.x + box.width / 2, width: box.width / 2 },
+            label: "文件 · 放到「Git」右侧",
+          };
+        }
+      } else if (inside(sbR)) {
+        return { cancel: true };
+      }
+      // Mirror Git -> 文件 docking: when hovering over Git (#gitSideHost or #gitPane), allow header tab-merge or crisp left/right 50% split.
+      const gitInSide = gh && !gh.hidden;
+      const gitInPane = !gitInSide && gp && !gp.hidden && gp.ownerDocument === document;
+      if (gitInSide || gitInPane) {
+        const gitHeadEl = gitInSide
+          ? $("gitSideHead")
+          : $("dockChrome")?.querySelector<HTMLElement>('.dockStrip[data-drag="git"]') || null;
+        const bodyR = (gitInSide ? gh : gp).getBoundingClientRect();
+        const headR = gitHeadEl ? gitHeadEl.getBoundingClientRect() : null;
+        const gitR = headR && headR.width > 0 && headR.height > 0
+          ? {
+              left: Math.min(headR.left, bodyR.left),
+              top: Math.min(headR.top, bodyR.top),
+              right: Math.max(headR.right, bodyR.right),
+              bottom: Math.max(headR.bottom, bodyR.bottom),
+              width: Math.max(headR.right, bodyR.right) - Math.min(headR.left, bodyR.left),
+              height: Math.max(headR.bottom, bodyR.bottom) - Math.min(headR.top, bodyR.top),
+            }
+          : bodyR;
+        const gitAtLeftEdge = gitR.left <= sr.left + 8;
+        const gitAtRightEdge = gitR.right >= sr.right - 8;
+        const inGit = e.clientY >= gitR.top - 4 && e.clientY <= gitR.bottom + 4 &&
+          e.clientX >= (gitAtLeftEdge ? -4 : gitR.left - 5) &&
+          e.clientX <= (gitAtRightEdge ? innerWidth + 4 : gitR.right + 5);
+        if (inGit) {
+          const gitCenter = gitR.left + gitR.width / 2;
+          const refCenter = srcR ? srcR.left + srcR.width / 2 : sr.left + sr.width / 2;
+          const gitOnRight = gitCenter >= refCenter;
+          const slot = tabSlotPreview(gitHeadEl, ".dockTabs button:last-of-type", ".dockControl");
+          if (slot) {
+            return {
+              shell: true,
+              kind: gitOnRight ? "files-in-git-right" : "files-in-git-left",
+              preview: slot,
+              label: "文件 · 合并到「Git」栏标签",
+            };
+          }
+          const rx = (e.clientX - gitR.left) / Math.max(1, gitR.width);
+          const box = rel(gitR);
+          if (rx < 0.5) {
+            return {
+              shell: true,
+              kind: gitOnRight ? "files-left-of-right-git" : "files-left-of-left-git",
+              preview: { ...box, width: box.width / 2 },
+              label: "文件 · 放到「Git」左侧",
+            };
+          }
+          return {
+            shell: true,
+            kind: gitOnRight ? "files-right-of-right-git" : "files-right-of-left-git",
+            preview: { ...box, x: box.x + box.width / 2, width: box.width / 2 },
+            label: "文件 · 放到「Git」右侧",
+          };
         }
       }
-      const toLeft = e.clientX < sr.left + sr.width / 2;
+      // Otherwise dock 文件 to the left or right edge of 源码 (or workspaceShell).
+      const targetR = srcR && inside(srcR) ? srcR : sr;
+      const toLeft = e.clientX < targetR.left + targetR.width / 2;
+      const wSide = Math.min(targetR.width * 0.45, Math.max(215, sbR.width || 248));
+      const box = rel(targetR);
+      const preview = {
+        x: toLeft ? box.x : box.x + box.width - wSide,
+        y: box.y,
+        width: wSide,
+        height: box.height,
+      };
+      const refCenter = srcR ? srcR.left + srcR.width / 2 : sr.left + sr.width / 2;
+      if (gitDock === "in-files") {
+        if (toLeft) {
+          return {
+            shell: true,
+            kind: left ? "files-right-of-left-git" : "files-left-keep-right-git",
+            preview,
+            label: "文件 · 放到「源码」左侧",
+          };
+        }
+        return {
+          shell: true,
+          kind: left ? "files-right-keep-left-git" : "files-left-of-right-git",
+          preview,
+          label: "文件 · 放到「源码」右侧",
+        };
+      }
+      const gitEl = gitInSide ? gh : gitInPane ? gp : null;
+      if (gitEl) {
+        const gitOnRight = gitEl.getBoundingClientRect().left + gitEl.getBoundingClientRect().width / 2 >= refCenter;
+        if (!toLeft && gitOnRight) {
+          return {
+            shell: true,
+            kind: "files-left-of-right-git",
+            preview,
+            label: "文件 · 放到「源码」和「Git」中间",
+          };
+        }
+        if (toLeft && !gitOnRight) {
+          return {
+            shell: true,
+            kind: "files-right-of-left-git",
+            preview,
+            label: "文件 · 放到「Git」和「源码」中间",
+          };
+        }
+      }
       return {
         shell: true,
         kind: toLeft ? "files-left" : "files-right",
-        preview: { x: toLeft ? 0 : sr.width - wSide, y: 0, width: wSide, height: sr.height },
+        preview,
         label: toLeft ? "文件 · 移到左侧" : "文件 · 移到右侧",
       };
     }
@@ -3320,6 +3446,10 @@ dock = createDock({
         setGitDock("right-outer", { open: true });
         gitPanel.checkActive();
         break;
+      case "git-right-inner":
+        setGitDock("right-inner", { open: true });
+        gitPanel.checkActive();
+        break;
       case "git-left-outer":
         setGitDock("left-outer", { open: true });
         gitPanel.checkActive();
@@ -3328,35 +3458,37 @@ dock = createDock({
         setGitDock("left-inner", { open: true });
         gitPanel.checkActive();
         break;
-      case "git-workspace-right":
-        setGitDock("workspace");
-        if (dock.visible("source")) dock.move("git", "source", "right");
-        else dock.show("git");
-        gitPanel.checkActive();
+      case "files-in-git-right":
+        setLeft(false);
+        setGitDock("in-files", { tab: "tree" });
         break;
-      case "files-between-source-and-right-git":
+      case "files-in-git-left":
+        setLeft(true);
+        setGitDock("in-files", { tab: "tree" });
+        break;
+      case "files-left-of-right-git":
         setLeft(false);
         setGitDock("right-outer", { open: true });
         break;
       case "files-right-of-right-git":
         setLeft(false);
-        if (gitDock === "right-outer") setGitDock("right-inner", { open: true });
-        else {
-          dock.draw();
-          head();
-        }
-        break;
-      case "files-between-left-git-and-source":
-        setLeft(true);
-        setGitDock("left-outer", { open: true });
+        setGitDock("right-inner", { open: true });
         break;
       case "files-left-of-left-git":
         setLeft(true);
-        if (gitDock === "left-outer") setGitDock("left-inner", { open: true });
-        else {
-          dock.draw();
-          head();
-        }
+        setGitDock("left-inner", { open: true });
+        break;
+      case "files-right-of-left-git":
+        setLeft(true);
+        setGitDock("left-outer", { open: true });
+        break;
+      case "files-left-keep-right-git":
+        setLeft(true);
+        setGitDock("right-outer", { open: true });
+        break;
+      case "files-right-keep-left-git":
+        setLeft(false);
+        setGitDock("left-outer", { open: true });
         break;
       case "files-left":
       case "files-right": {

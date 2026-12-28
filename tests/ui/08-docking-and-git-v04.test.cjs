@@ -3196,6 +3196,7 @@ test("wave-29 in-files Git alert badge & sidebarTab/dockStrip aria-pressed, and 
   // 2. dockStrip tab & zoom carry aria-pressed
   await p.evaluate(() => {
     localStorage.setItem("gitDock", JSON.stringify("workspace"));
+    localStorage.removeItem("workspaceSides");
   });
   await p.reload();
   await open();
@@ -3824,4 +3825,162 @@ test("wave-42 resize grips validate persisted sizes on boot, expose separator AR
   await divider.dblclick();
   assert.equal(await p.evaluate(() => localStorage.getItem("gitLogHeight")), null);
   assert.equal(await p.evaluate(() => document.body.style.getPropertyValue("--git-log-height")), "");
+});
+
+test("Git nav button toggles open/closed and 文件/Git drag symmetrically in all directions", async (t) => {
+  const { p, open } = await app(t);
+  await open();
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
+  });
+
+  // 1. Clicking Git nav toggles Git open and closed in workspace mode
+  await scene(p, "git").click();
+  await pane(p, "git").waitFor({ state: "visible" });
+  assert.equal(await scene(p, "git").getAttribute("aria-pressed"), "true");
+  await scene(p, "git").click();
+  await pane(p, "git").waitFor({ state: "hidden" });
+  assert.equal(await scene(p, "git").getAttribute("aria-pressed"), "false");
+  assert.equal(await scene(p, "source").getAttribute("aria-pressed"), "true");
+
+  // Reopen Git (workspace mode) and drag 文件 directly onto Git's workspace header -> merges into [文件 | Git]
+  await scene(p, "git").click();
+  await pane(p, "git").waitFor({ state: "visible" });
+  const wsGitStrip = p.locator('#dockChrome .dockStrip[data-drag="git"]');
+  const wsGitTab = wsGitStrip.locator(".dockTabs button").first();
+  const wsStripBox = await wsGitStrip.boundingBox();
+  const wsTabBox = await wsGitTab.boundingBox();
+  const panelBox0 = await p.locator("#panel").boundingBox();
+  await p.mouse.move(panelBox0.x + 40, panelBox0.y + panelBox0.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(wsTabBox.x + wsTabBox.width + 20, wsStripBox.y + wsStripBox.height / 2, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const wsSlotHint = await p.locator("#dropHint").boundingBox();
+  assert.ok(
+    wsSlotHint.height <= wsStripBox.height + 4 && wsSlotHint.width <= 90 && wsSlotHint.y >= wsStripBox.y - 2,
+    `expected compact tab-slot hint on workspace Git header, got ${JSON.stringify(wsSlotHint)} vs strip ${JSON.stringify(wsStripBox)}`,
+  );
+  await p.mouse.up();
+  await p.locator('#panel .sidebarTab[data-value="tree"].on').waitFor({ state: "visible" });
+  assert.equal(await p.locator("#list").isVisible(), true);
+  assert.equal(await p.locator("#gitPane").isVisible(), false);
+
+  // 2. Clicking Git nav toggles Git tab on/off when merged (in-files)
+  await scene(p, "git").click();
+  await p.locator('#panel .sidebarTab[data-value="git"].on').waitFor({ state: "visible" });
+  assert.equal(await p.locator("#gitSidebar").isVisible(), true);
+  assert.equal(await p.locator("#list").isVisible(), false);
+  await scene(p, "git").click();
+  await p.locator('#panel .sidebarTab[data-value="tree"].on').waitFor({ state: "visible" });
+  assert.equal(await p.locator("#list").isVisible(), true);
+  assert.equal(await p.locator("#gitSidebar").isVisible(), false);
+
+  // 3. Drag 文件 tab out of merged [文件 | Git] onto left half of #sidebar -> splits into [源码 | 文件 | Git]
+  const mergedBox = await p.locator("#sidebar").boundingBox();
+  const filesTab = p.locator('#panel .sidebarTab[data-value="tree"]');
+  const filesTabBox = await filesTab.boundingBox();
+  await p.mouse.move(filesTabBox.x + filesTabBox.width / 2, filesTabBox.y + filesTabBox.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(mergedBox.x + mergedBox.width * 0.25, mergedBox.y + mergedBox.height * 0.5, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const splitLeftHint = await p.locator("#dropHint").boundingBox();
+  assert.ok(
+    Math.abs(splitLeftHint.x - mergedBox.x) <= 3 && Math.abs(splitLeftHint.width - mergedBox.width / 2) <= 4,
+    `expected crisp left 50% hint on merged sidebar, got ${JSON.stringify(splitLeftHint)} vs ${JSON.stringify(mergedBox)}`,
+  );
+  await p.mouse.up();
+  await p.locator("#gitSideHost").waitFor({ state: "visible" });
+  await p.locator("#panel .fileHeading").waitFor({ state: "visible" });
+  assert.equal(await p.locator("#list").isVisible(), true);
+  let sbBox = await p.locator("#sidebar").boundingBox();
+  let ghBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(sbBox.x + sbBox.width <= ghBox.x + 8, `expected [源码 | 文件 | Git], got sb=${JSON.stringify(sbBox)} gh=${JSON.stringify(ghBox)}`);
+
+  // 4. Clicking Git nav toggles #gitSideHost closed and open
+  await scene(p, "git").click();
+  await p.locator("#gitSideHost").waitFor({ state: "hidden" });
+  assert.equal(await scene(p, "git").evaluate((el) => el.classList.contains("pinned") || el.classList.contains("on")), false);
+  await scene(p, "git").click();
+  await p.locator("#gitSideHost").waitFor({ state: "visible" });
+  assert.equal(await scene(p, "git").evaluate((el) => el.classList.contains("pinned")), true);
+
+  // 5. Drag 文件 onto Git's right half -> crisp exact right 50% preview on #gitSideHost, drops to [源码 | Git | 文件]
+  sbBox = await p.locator("#sidebar").boundingBox();
+  ghBox = await p.locator("#gitSideHost").boundingBox();
+  const panelBox1 = await p.locator("#panel").boundingBox();
+  await p.mouse.move(panelBox1.x + 40, panelBox1.y + panelBox1.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(ghBox.x + ghBox.width * 0.78, ghBox.y + ghBox.height * 0.5, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const rightHalfHint = await p.locator("#dropHint").boundingBox();
+  assert.ok(
+    Math.abs(rightHalfHint.x - (ghBox.x + ghBox.width / 2)) <= 4 &&
+      Math.abs(rightHalfHint.width - ghBox.width / 2) <= 4 &&
+      Math.abs(rightHalfHint.height - ghBox.height) <= 4,
+    `expected crisp right 50% preview on Git, got ${JSON.stringify(rightHalfHint)} vs gh=${JSON.stringify(ghBox)}`,
+  );
+  await p.mouse.up();
+  sbBox = await p.locator("#sidebar").boundingBox();
+  ghBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(ghBox.x + ghBox.width <= sbBox.x + 8, `expected [源码 | Git | 文件], got gh=${JSON.stringify(ghBox)} sb=${JSON.stringify(sbBox)}`);
+
+  // 6. Drag 文件 onto Git's left half -> crisp exact left 50% preview, drops back to [源码 | 文件 | Git]
+  const panelBox2 = await p.locator("#panel").boundingBox();
+  await p.mouse.move(panelBox2.x + 40, panelBox2.y + panelBox2.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(ghBox.x + ghBox.width * 0.22, ghBox.y + ghBox.height * 0.5, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const leftHalfHint = await p.locator("#dropHint").boundingBox();
+  assert.ok(
+    Math.abs(leftHalfHint.x - ghBox.x) <= 4 && Math.abs(leftHalfHint.width - ghBox.width / 2) <= 4,
+    `expected crisp left 50% preview on Git, got ${JSON.stringify(leftHalfHint)} vs gh=${JSON.stringify(ghBox)}`,
+  );
+  await p.mouse.up();
+  sbBox = await p.locator("#sidebar").boundingBox();
+  ghBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(sbBox.x + sbBox.width <= ghBox.x + 8, `expected [源码 | 文件 | Git], got sb=${JSON.stringify(sbBox)} gh=${JSON.stringify(ghBox)}`);
+
+  // 7. Drag Git over #gitSideHost itself cancels cleanly (no false highlight on #sidebar)
+  const gitHeadBtn = p.locator('#gitSideHead [data-drag="git"]');
+  const gitHeadBtnBox = await gitHeadBtn.boundingBox();
+  await p.mouse.move(gitHeadBtnBox.x + gitHeadBtnBox.width / 2, gitHeadBtnBox.y + gitHeadBtnBox.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(ghBox.x + ghBox.width * 0.6, ghBox.y + ghBox.height * 0.5, { steps: 6 });
+  assert.equal(await p.locator("#dropHint").isVisible(), false, "dragging Git over itself must not show a drop hint");
+  await p.mouse.up();
+
+  // 8. Drag 文件 onto #gitSideHead header -> compact cyan tab-slot preview and merges into [文件 | Git]
+  const gitSideHeadBox = await p.locator("#gitSideHead").boundingBox();
+  const gitTabBtnBox = await p.locator('#gitSideHead .dockTabs button').boundingBox();
+  const panelBox3 = await p.locator("#panel").boundingBox();
+  await p.mouse.move(panelBox3.x + 40, panelBox3.y + panelBox3.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(gitTabBtnBox.x + gitTabBtnBox.width + 20, gitSideHeadBox.y + gitSideHeadBox.height / 2, { steps: 6 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
+  const sideSlotHint = await p.locator("#dropHint").boundingBox();
+  assert.ok(
+    sideSlotHint.height <= gitSideHeadBox.height + 4 && sideSlotHint.width <= 90 && sideSlotHint.y >= gitSideHeadBox.y - 2,
+    `expected compact tab-slot hint on #gitSideHead, got ${JSON.stringify(sideSlotHint)} vs head ${JSON.stringify(gitSideHeadBox)}`,
+  );
+  await p.mouse.up();
+  await p.locator('#panel .sidebarTab[data-value="tree"].on').waitFor({ state: "visible" });
+  assert.equal(await p.locator("#gitSideHost").isVisible(), false);
+  assert.equal(await p.locator("#list").isVisible(), true);
+
+  // 9. From merged [文件 | Git] on right, drag 文件 tab to left of 源码 -> [文件 | 源码 | Git]
+  const filesTab2 = await p.locator('#panel .sidebarTab[data-value="tree"]').boundingBox();
+  const srcBox = await pane(p, "source").boundingBox();
+  await p.mouse.move(filesTab2.x + filesTab2.width / 2, filesTab2.y + filesTab2.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(srcBox.x + srcBox.width * 0.15, srcBox.y + srcBox.height * 0.5, { steps: 6 });
+  await p.mouse.up();
+  await p.locator("#gitSideHost").waitFor({ state: "visible" });
+  sbBox = await p.locator("#sidebar").boundingBox();
+  const srcAfter = await pane(p, "source").boundingBox();
+  ghBox = await p.locator("#gitSideHost").boundingBox();
+  assert.ok(
+    sbBox.x + sbBox.width <= srcAfter.x + 8 && srcAfter.x + srcAfter.width <= ghBox.x + 8,
+    `expected [文件 | 源码 | Git], got sb=${JSON.stringify(sbBox)} src=${JSON.stringify(srcAfter)} gh=${JSON.stringify(ghBox)}`,
+  );
 });
