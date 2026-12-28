@@ -24,6 +24,9 @@
             </div>
           </section>
         </main>
+        <aside id="sidebar" data-pane="files" hidden>
+          <div id="list"></div>
+        </aside>
         <section id="gitPane" data-pane="git" hidden>
           <aside id="gitSidebar"><div id="gitList"></div></aside>
         </section>
@@ -38,13 +41,6 @@
         </section>
         <div id="dockChrome"></div>
       </div>
-      <aside id="sidebar">
-        <div id="panel" data-drag="files"></div>
-        <div id="list"></div>
-      </aside>
-      <aside id="gitSideHost" hidden>
-        <div id="gitSideHead" class="dockStrip" data-drag="git"></div>
-      </aside>
       <div id="dropHint" hidden></div>
     </div>
     <footer id="status" inert></footer>

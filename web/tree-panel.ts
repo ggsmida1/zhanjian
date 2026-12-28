@@ -16,9 +16,6 @@ export interface TreePanelDeps {
   getWorkspace: () => any;
   getSide: () => string;
   setSide: (s: string) => void;
-  getGitDock: () => string;
-  getSidebarTab: () => string;
-  setSidebarTab: (t: string) => void;
   getTabSeq: () => number;
   nextTabRequest: () => number;
   bumpHistorySeq: () => number;
@@ -33,8 +30,6 @@ export interface TreePanelDeps {
   getDisplayedGit: () => any;
   project: (x: any) => string;
   saveWorkspaceSide: () => void;
-  syncShellOrder: () => void;
-  renderSidebarHeader: (force?: boolean) => void;
   updateGitBadge: (x: any) => void;
   head: () => void;
   form: (title: string, body: string, ok?: string, fn?: ((d: any) => any) | null) => void;
@@ -48,9 +43,6 @@ export function createTreePanel(deps: TreePanelDeps) {
     getWorkspace,
     getSide,
     setSide,
-    getGitDock,
-    getSidebarTab,
-    setSidebarTab,
     getTabSeq,
     nextTabRequest,
     bumpHistorySeq,
@@ -65,8 +57,6 @@ export function createTreePanel(deps: TreePanelDeps) {
     getDisplayedGit,
     project,
     saveWorkspaceSide,
-    syncShellOrder,
-    renderSidebarHeader,
     updateGitBadge,
     head,
     form,
@@ -337,15 +327,8 @@ export function createTreePanel(deps: TreePanelDeps) {
     }
     setDisplayedPanel(null);
     saveWorkspaceSide();
-    syncShellOrder();
-    const sidebarEl = $("sidebar")!;
     const dock = getDock();
-    const showSidebar = !!w && getSide() === "tree" && (dock.visible("git") || dock.visible("source"));
-    const wasHidden = sidebarEl.hidden;
-    sidebarEl.hidden = !showSidebar;
-    if (wasHidden !== sidebarEl.hidden && sidebarEl.parentElement === $("workspaceShell")) {
-      dock.draw();
-    }
+    const showSidebar = !!w && dock.visible("files");
     if (!showSidebar) {
       if (w) updateGitBadge(w);
       return;
@@ -353,15 +336,8 @@ export function createTreePanel(deps: TreePanelDeps) {
     w.positions ??= {};
     const currentPanel = (w.positions.tree ??= { top: 0 });
     setDisplayedPanel(currentPanel);
-    renderSidebarHeader();
-    const showTreeList = getGitDock() !== "in-files" || getSidebarTab() === "tree";
-    list.hidden = !showTreeList;
-    if (getGitDock() === "in-files") {
-      const gitSidebar = $("gitSidebar");
-      if (gitSidebar) gitSidebar.hidden = showTreeList;
-    }
+    list.hidden = false;
     updateGitBadge(w);
-    if (!showTreeList) return;
     const top = currentPanel.top;
     const warning =
       w.pending.has("") && w.pages.get("")?.loading == null
@@ -626,13 +602,8 @@ export function createTreePanel(deps: TreePanelDeps) {
 
   async function revealPath(path: string, folder = false): Promise<void> {
     const dock = getDock();
-    if (!dock.visible("source")) dock.show("source");
-    if (getGitDock() === "in-files") {
-      setSidebarTab("tree");
-      put("sidebarTab", "tree");
-      dock.draw();
-    }
-    if (dock.visible("git") && !dock.floating("git")) dock.hide("git", true);
+    if (!dock.visible("source")) dock.select("source");
+    dock.openTool("files");
     const x = getWorkspace();
     const request = nextTabRequest();
     const token = bumpHistorySeq();
@@ -640,7 +611,7 @@ export function createTreePanel(deps: TreePanelDeps) {
       request !== getTabSeq() ||
       token !== getHistorySeq() ||
       getWorkspace() !== x ||
-      getSide() !== "tree";
+      !dock.visible("files");
     setSide("tree");
     panel();
     head();

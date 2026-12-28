@@ -6,13 +6,31 @@ import {
   place,
   remove,
   scenes,
+  slotOf,
   split,
+  toolPanes,
   validateLayout,
   zoneAt,
 } from "./layout.mjs";
 
-export const names = { source: "源码", git: "Git", build: "编译", transfer: "传输", serial: "串口", shell: "终端" };
-const symbols = { source: "FileCode2", git: "GitGraph", build: "Hammer", transfer: "ArrowLeftRight", serial: "Usb", shell: "Terminal" };
+export const names = {
+  source: "源码",
+  files: "文件",
+  git: "Git",
+  shell: "终端",
+  build: "编译",
+  transfer: "传输",
+  serial: "串口",
+};
+const symbols = {
+  source: "FileCode2",
+  files: "Folder",
+  git: "GitGraph",
+  shell: "Terminal",
+  build: "Hammer",
+  transfer: "ArrowLeftRight",
+  serial: "Usb",
+};
 const zoneNames = { left: "左侧", right: "右侧", top: "上方", bottom: "下方", center: "合并为标签" };
 const box = (element, r) =>
   Object.assign(element.style, {
@@ -24,7 +42,7 @@ const box = (element, r) =>
 const node = (tag, cls) => Object.assign(document.createElement(tag), { className: cls });
 
 // Panes are long-lived DOM nodes. Only split handles and tab strips are rebuilt.
-export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide, shellZone, shellDrop, isPinned }) {
+export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide, isHiddenPane, tabBadge }) {
   const area = document.getElementById("workspace"),
     shell = document.getElementById("workspaceShell") || area,
     chrome = document.getElementById("dockChrome");
@@ -32,7 +50,9 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     nav = document.getElementById("tools");
   const elements = new Map([...area.querySelectorAll("[data-pane]")].map((el) => [el.dataset.pane, el]));
   const floats = new Map(),
-    regions = new Map();
+    regions = new Map(),
+    strips = new Map(),
+    rememberedSlots = new Map();
   let project = "",
     scene = "source",
     layouts = {},
@@ -49,19 +69,20 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     else delete layouts[scene];
     if (project) {
       try {
-        localStorage.setItem(storageKey(), JSON.stringify({...layouts, buildScene: true}));
+        localStorage.setItem(storageKey(), JSON.stringify({ ...layouts, buildScene: true, unifiedPanels: true }));
       } catch {
         notify("无法保存布局，本次运行内仍然有效");
       }
     }
   }
   const visible = (id) => floats.has(id) || regions.has(id);
-  // Dividers resize the original tree even when some panes are floating.
+  const inTree = (id) => floats.has(id) || !!group(currentTree(), id);
+  // Dividers resize the original tree even when some panes are floating or temporarily hidden.
   function currentTree(t = tree()) {
-    if (zoom && !floats.has(zoom) && group(t, zoom)) return leaf(zoom);
-    if (!floats.size) return t;
+    if (zoom && !floats.has(zoom) && !isHiddenPane?.(zoom) && group(t, zoom)) return leaf(zoom);
+    if (!floats.size && !isHiddenPane) return t;
     if (t.tabs) {
-      const tabs = t.tabs.filter((id) => !floats.has(id));
+      const tabs = t.tabs.filter((id) => !floats.has(id) && !isHiddenPane?.(id));
       return tabs.length ? { tabs, active: tabs.includes(t.active) ? t.active : tabs[0] } : null;
     }
     const a = currentTree(t.a),
@@ -69,7 +90,10 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     return a && b ? { ...t, a, b, original: t } : a || b;
   }
   function paneActions(id) {
-    return id === "git" ? button("refresh", "", "RefreshCw", "dockControl", "刷新 Git") : "";
+    if (id === "git") return button("refresh", "", "RefreshCw", "dockControl", "刷新 Git");
+    if (id === "files")
+      return '<small class="ellipsis nameHint" role="status"></small>' + button("refresh", "", "RefreshCw", "dockControl", "刷新文件树");
+    return "";
   }
   function strip(t) {
     const id = t.active;
@@ -77,19 +101,27 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     header.dataset.drag = id;
     const tabs = node("div", "dockTabs");
     tabs.innerHTML = t.tabs
-      .map(
-        (k) =>
+      .map((k) => {
+        const badgeInfo = tabBadge?.(k);
+        const badge = badgeInfo?.label
+          ? '<span class="dockTabBadge' + (badgeInfo.alert ? " bad" : "") + '">' + badgeInfo.label + "</span>"
+          : "";
+        return (
           '<button type="button" data-drag="' +
           k +
           '" data-dock="tab" aria-pressed="' +
           (k === id) +
           '" class="' +
           (k === id ? "on" : "") +
-          '" title="拖动停靠，双击放大或恢复">' +
+          '" title="拖动可调整顺序、合并或拆分，双击放大或恢复">' +
           icons[symbols[k]] +
+          "<span>" +
           names[k] +
-          "</button>",
-      )
+          "</span>" +
+          badge +
+          "</button>"
+        );
+      })
       .join("");
     header.append(tabs);
     header.insertAdjacentHTML("beforeend", paneActions(id));
@@ -113,6 +145,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     const root = currentTree();
     const old = new Set(regions.keys());
     regions.clear();
+    strips.clear();
     const keep = new Set();
     function add(key, make, rect) {
       let el = chrome.querySelector('[data-part="' + key + '"]');
@@ -145,33 +178,45 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       }
       const id = t.active,
         pane = elements.get(id);
-      const compact = !zoom && t === root && t.tabs.length === 1 && id === "source";
-      const h = compact ? 0 : 30;
+      const compact = !zoom && t.tabs.length === 1 && id === "source";
+      const h = compact ? 0 : 32;
       if (h) {
         const header = add("tabs-" + t.tabs.join("-") + "-" + id + (zoom ? "-zoom" : ""), () => strip(t), {
           ...r,
           height: h,
         });
-        if (!old.has(id)) header.querySelector(".on").scrollIntoView({ block: "nearest", inline: "nearest" });
+        strips.set(id, { el: header, group: t });
+        if (!old.has(id)) header.querySelector(".on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
       regions.set(id, r);
       pane.hidden = false;
       pane.classList.toggle("solo", t === root && t.tabs.length === 1);
+      pane.classList.toggle("headless", h === 0);
       box(pane, { ...r, y: r.y + h, height: Math.max(0, r.height - h) });
     }
     walk(root, { x: 0, y: 0, width: area.clientWidth, height: area.clientHeight }, "");
     for (const el of [...chrome.children]) if (!keep.has(el)) el.remove();
-    for (const [id, pane] of elements) if (!visible(id) && !pane.hidden) {
-      beforeHide?.(pane);
-      pane.hidden = true;
+    for (const [id, pane] of elements) {
+      if (!visible(id) && !pane.hidden) {
+        beforeHide?.(pane);
+        pane.hidden = true;
+      }
     }
     area.classList.toggle("multiple", !!root && (!root.tabs || root.tabs.length > 1));
     area.classList.toggle("emptyDock", !root);
     for (const el of nav.querySelectorAll("[data-drag]")) {
       const id = el.dataset.drag;
-      el.classList.toggle("on", id === scene);
-      el.classList.toggle("pinned", (visible(id) || !!isPinned?.(id)) && id !== scene);
-      el.setAttribute("aria-pressed", String(id === scene));
+      if (toolPanes.includes(id)) {
+        const open = visible(id);
+        const mergedHidden = !open && !!group(root, id);
+        el.classList.toggle("on", open);
+        el.classList.toggle("pinned", mergedHidden);
+        el.setAttribute("aria-pressed", String(open));
+      } else {
+        el.classList.toggle("on", id === scene);
+        el.classList.toggle("pinned", visible(id) && id !== scene);
+        el.setAttribute("aria-pressed", String(id === scene));
+      }
     }
   }
   function refresh() {
@@ -188,9 +233,44 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     hint.hidden = true;
     document.body.classList.remove("draggingPane");
   }
+  function migrateLegacySource() {
+    let t = layouts.source || leaf("source");
+    let legacyLeft = false;
+    let legacyGitDock = "workspace";
+    let legacyGitOpen = true;
+    try {
+      legacyLeft = JSON.parse(localStorage.getItem("left") || "false") === true;
+      legacyGitDock = JSON.parse(localStorage.getItem("gitDock") || '"workspace"');
+      legacyGitOpen = JSON.parse(localStorage.getItem("gitSideOpen") || "true") !== false;
+    } catch {
+      /* Ignore unreadable legacy preferences. */
+    }
+    if (!group(t, "files")) {
+      t = place(t, "files", "source", legacyLeft ? "left" : "right", legacyLeft ? 0.22 : 0.78);
+    }
+    if (!group(t, "git")) {
+      if (legacyGitDock === "in-files") {
+        t = place(t, "git", "files", "center");
+        const g = group(t, "files");
+        if (g) g.active = "files";
+      } else if (legacyGitOpen) {
+        if (legacyGitDock === "right-outer" || legacyGitDock === "after-files") {
+          t = place(t, "git", "files", "right", 0.5);
+        } else if (legacyGitDock === "right-inner" || legacyGitDock === "before-files") {
+          t = place(t, "git", "files", "left", 0.5);
+        } else if (legacyGitDock === "left-outer") {
+          t = place(t, "git", "files", "left", 0.5);
+        } else if (legacyGitDock === "left-inner") {
+          t = place(t, "git", "files", "right", 0.5);
+        }
+      }
+    }
+    return t;
+  }
   function projectChanged(key) {
     cancel();
     closeWindows();
+    rememberedSlots.clear();
     project = key;
     scene = "source";
     zoom = "";
@@ -199,25 +279,93 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     try {
       const saved = key && JSON.parse(localStorage.getItem(storageKey()));
       for (const k of scenes) {
-        // Older layouts may still contain the retired terminal's build slot.
         if (!validateLayout(saved?.[k])) continue;
         const savedLayout = saved.buildScene ? saved[k] : remove(saved[k], "build");
         if (savedLayout) layouts[k] = savedLayout;
+      }
+      if (saved && !saved.unifiedPanels) {
+        layouts.source = migrateLegacySource(saved);
       }
     } catch {
       /* Damaged layout data must not block project startup. */
     }
     draw();
   }
+  function splitRatio(id, target, where) {
+    if ((id === "git" || id === "files") && target === "source" && (where === "left" || where === "right")) {
+      const targetW = regions.get(target)?.width || area.clientWidth || 1000;
+      const desired =
+        id === "files"
+          ? parseFloat(getComputedStyle(document.body).getPropertyValue("--side")) || 260
+          : parseFloat(getComputedStyle(document.body).getPropertyValue("--git-side")) || 300;
+      const frac = Math.min(0.36, Math.max(0.16, desired / Math.max(1, targetW)));
+      return where === "left" ? frac : 1 - frac;
+    }
+    if (id === "shell" && target === "source" && where === "bottom") {
+      const h = Number(localStorage.getItem("--height"));
+      const targetH = regions.get(target)?.height || area.clientHeight || 600;
+      return h ? Math.max(0.28, Math.min(0.84, 1 - h / Math.max(1, targetH))) : 0.66;
+    }
+    return 0.5;
+  }
+  function defaultToolPlacement(t, id) {
+    const hasSource = !!group(t, "source");
+    if (id === "shell") {
+      return hasSource
+        ? place(t, "shell", "source", "bottom", splitRatio("shell", "source", "bottom"))
+        : split("y", t, leaf("shell"), 0.66);
+    }
+    if (id === "git") {
+      const targetW = area.clientWidth || 1000;
+      const gitW = parseFloat(getComputedStyle(document.body).getPropertyValue("--git-side")) || 300;
+      const frac = Math.min(0.32, Math.max(0.2, gitW / Math.max(1, targetW)));
+      return split("x", t, leaf("git"), 1 - frac);
+    }
+    // id === "files"
+    return hasSource
+      ? place(t, "files", "source", "right", splitRatio("files", "source", "right"))
+      : split("x", t, leaf("files"), 0.78);
+  }
+  function openTool(id) {
+    if (floats.has(id)) {
+      dockBack(id, false);
+    }
+    if (zoom && zoom !== id) zoom = "";
+    if (!scenes.includes(scene) || (scene !== "source" && !group(tree(), id))) {
+      scene = "source";
+      transient = null;
+    }
+    const t = tree();
+    const g = group(t, id);
+    if (g) {
+      g.active = id;
+      save(t);
+      refresh();
+      return;
+    }
+    const remembered = rememberedSlots.get(id);
+    let next;
+    if (remembered?.target && group(t, remembered.target)) {
+      next = place(t, id, remembered.target, remembered.zone, remembered.ratio, remembered.insertIndex);
+    } else {
+      next = defaultToolPlacement(t, id);
+    }
+    save(next);
+    refresh();
+  }
   function select(id) {
+    if (toolPanes.includes(id)) {
+      openTool(id);
+      return;
+    }
     if (floats.has(id)) dockBack(id, false);
-    scene = id;
+    scene = scenes.includes(id) ? id : "source";
     zoom = "";
     transient = null;
     const t = tree(),
-      g = group(t, id);
-    if (g) g.active = id;
-    else transient = split("x", leaf(id), t);
+      g = group(t, scene);
+    if (g) g.active = scene;
+    else transient = split("x", leaf(scene), t);
     refresh();
   }
   function show(id, quick = false) {
@@ -231,9 +379,11 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       g = group(t, id);
     if (g) g.active = id;
     else if (group(base(), id)) {
-      // A temporary hide (such as revealing a file) leaves its saved slot intact.
       transient = null;
       group(base(), id).active = id;
+    } else if (toolPanes.includes(id)) {
+      openTool(id);
+      return;
     } else if (quick) {
       const h = Number(localStorage.getItem("--height"));
       const ratio = h ? Math.max(0.28, Math.min(0.84, 1 - h / Math.max(1, area.clientHeight))) : 0.64;
@@ -245,11 +395,14 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     refresh();
   }
   function hide(id, temporary = false) {
-    zoom = "";
+    if (zoom === id) zoom = "";
     if (floats.has(id)) dockBack(id, false);
+    const cur = tree();
+    const savedSlot = slotOf(cur, id);
+    if (savedSlot) rememberedSlots.set(id, savedSlot);
     if (transient && !group(base(), id)) transient = null;
     else {
-      const t = remove(tree(), id);
+      const t = remove(cur, id);
       if (!t) {
         if (!temporary) save(null);
         scene = "source";
@@ -263,21 +416,10 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     zoom = zoom === id ? "" : id;
     refresh();
   }
-  function splitRatio(id, target, where) {
-    if (id === "git" && (where === "left" || where === "right")) {
-      const targetW = regions.size <= 2 && regions.has(id)
-        ? area.clientWidth
-        : regions.get(target)?.width || area.clientWidth || 1000;
-      const gitW = parseFloat(getComputedStyle(document.body).getPropertyValue("--git-side")) || 300;
-      const frac = Math.min(0.34, Math.max(0.16, gitW / Math.max(1, targetW)));
-      return where === "left" ? frac : 1 - frac;
-    }
-    return 0.5;
-  }
-  function move(id, target, where) {
+  function move(id, target, where, insertIndex = -1) {
     if (floats.has(id)) dockBack(id, false);
     zoom = "";
-    const t = place(tree(), id, target, where, splitRatio(id, target, where));
+    const t = place(tree(), id, target, where, splitRatio(id, target, where), insertIndex);
     save(t);
     refresh();
   }
@@ -291,8 +433,12 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     if (!info.win.closed) info.win.close();
     if (update) {
       zoom = "";
-      if (!group(tree(), id)) transient = split("x", tree(), leaf(id));
-      group(tree(), id).active = id;
+      if (!group(tree(), id)) {
+        const next = defaultToolPlacement(tree(), id);
+        save(next);
+      } else {
+        group(tree(), id).active = id;
+      }
       refresh();
     }
   }
@@ -356,6 +502,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       doc.body.append(top, pane);
       pane.hidden = false;
       pane.classList.add("solo");
+      pane.classList.remove("headless");
       try {
         info.cleanup = attachWindow(win, id);
       } catch (error) {
@@ -387,44 +534,94 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       shellRect = shell.getBoundingClientRect();
     let x = e.clientX - rect.left,
       y = e.clientY - rect.top;
-    if (e.clientX < -4 || e.clientY < -4 || e.clientX > innerWidth + 4 || e.clientY > innerHeight + 4)
-      return dragId === "files" ? null : { out: true };
-    const custom = shellZone?.(e, dragId);
-    if (custom) return custom.cancel ? null : custom;
-    if (dragId === "files") return null;
-    // When the cursor slides slightly onto the outer file sidebar beside the
-    // docking area, snap cleanly to the adjacent workspace edge instead of
-    // dropping the preview or covering the folder panel.
+    if (e.clientX < -4 || e.clientY < -4 || e.clientX > innerWidth + 4 || e.clientY > innerHeight + 4) {
+      return { out: true };
+    }
+    // 1. Check every visible .dockStrip header for exact tab-slot insertion & in-group tab reordering.
+    for (const [, info] of strips) {
+      const stripEl = info.el;
+      const headR = stripEl.getBoundingClientRect();
+      if (headR.width <= 0 || headR.height <= 0) continue;
+      if (e.clientY < headR.top - 4 || e.clientY > headR.bottom + 4) continue;
+      const actionsLeft = stripEl.querySelector(".dockControl")?.getBoundingClientRect().left ?? headR.right - 6;
+      if (e.clientX < headR.left - 2 || e.clientX > headR.right + 2) continue;
+      const tabBtns = [...stripEl.querySelectorAll('.dockTabs [data-dock="tab"]')];
+      if (!tabBtns.length) continue;
+      const rects = tabBtns.map((b) => b.getBoundingClientRect());
+      let insertIndex = rects.length;
+      for (let i = 0; i < rects.length; i++) {
+        if (e.clientX < rects[i].left + rects[i].width / 2) {
+          insertIndex = i;
+          break;
+        }
+      }
+      const tabs = info.group.tabs;
+      const curIdx = dragId ? tabs.indexOf(dragId) : -1;
+      if (curIdx !== -1) {
+        if (tabs.length === 1) return null;
+        if (insertIndex === curIdx || insertIndex === curIdx + 1) return null;
+      }
+      let preview;
+      const slotH = Math.max(22, headR.height - 6);
+      const slotY = headR.top - shellRect.top + 3;
+      if (insertIndex === rects.length) {
+        const lastR = rects[rects.length - 1];
+        const slotX = Math.min(lastR.right + 4, Math.max(headR.left + 4, actionsLeft - 52));
+        const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
+        preview = { x: slotX - shellRect.left, y: slotY, width: slotW, height: slotH };
+      } else if (insertIndex === 0) {
+        const firstR = rects[0];
+        const slotW = Math.min(48, Math.max(28, Math.round(firstR.width * 0.55)));
+        preview = { x: Math.max(headR.left + 2, firstR.left) - shellRect.left, y: slotY, width: slotW, height: slotH };
+      } else {
+        const leftR = rects[insertIndex - 1];
+        const rightR = rects[insertIndex];
+        const midX = (leftR.right + rightR.left) / 2;
+        const slotW = 36;
+        preview = { x: Math.max(headR.left + 2, midX - slotW / 2) - shellRect.left, y: slotY, width: slotW, height: slotH };
+      }
+      const label =
+        curIdx !== -1
+          ? names[dragId] + " · 调整标签顺序"
+          : names[dragId] + " · 合并到「" + names[info.group.active] + "」标签栏";
+      return { where: "center", target: info.group.active, insertIndex, preview, label };
+    }
+    // 2. Check pane bodies for edge splits and cross-group center merges.
     if (y >= 0 && y <= rect.height && (x < 0 || x > rect.width) && rect.width > 0) {
       x = Math.max(1, Math.min(rect.width - 1, x));
     }
     const ox = rect.left - shellRect.left,
       oy = rect.top - shellRect.top;
+    const cur = currentTree();
     for (const [target, r] of regions) {
       if (r.width <= 0 || r.height <= 0) continue;
       const rx = (x - r.x) / r.width,
         ry = (y - r.y) / r.height;
       if (rx < 0 || rx > 1 || ry < 0 || ry > 1) continue;
-      if (dragId && target === dragId && group(tree(), target)?.tabs.length === 1) return null;
-      const where = zoneAt(rx, ry),
-        preview = { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height };
+      const g = group(cur, target);
+      if (dragId && g?.tabs.includes(dragId) && g.tabs.length === 1) return null;
+      const where = zoneAt(rx, ry);
+      if (where === "center" && dragId && g?.tabs.includes(dragId)) return null;
+      const preview = { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height };
       if (where === "left" || where === "right") {
         const ratio = dragId ? splitRatio(dragId, target, where) : 0.5;
         const frac = where === "left" ? ratio : 1 - ratio;
         preview.width = Math.round(r.width * frac);
         if (where === "right") preview.x += r.width - preview.width;
       } else if (where !== "center") {
-        preview.height /= 2;
-        if (where === "bottom") preview.y += preview.height;
+        const ratio = dragId ? splitRatio(dragId, target, where) : 0.5;
+        const frac = where === "top" ? ratio : 1 - ratio;
+        preview.height = Math.round(r.height * frac);
+        if (where === "bottom") preview.y += r.height - preview.height;
       }
-      return { where, target, preview };
+      return { where, target, insertIndex: -1, preview };
     }
     return null;
   }
   function start(e) {
     if (e.button !== 0 || !e.isPrimary || gesture || !canChange()) return;
     const el = e.target?.closest?.(".dockDivider,[data-drag]");
-    if (!el || e.target?.closest?.(".dockControl") || (!nav.contains(el) && !chrome.contains(el) && !shell.contains(el))) return;
+    if (!el || e.target?.closest?.(".dockControl") || (!nav.contains(el) && !chrome.contains(el))) return;
     skipClick = null;
     gesture = { el, pointer: e.pointerId, id: el.dataset.drag, x: e.clientX, y: e.clientY };
     el.setPointerCapture(e.pointerId);
@@ -490,20 +687,11 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     skipClick = e.pointerId;
     setTimeout(() => (skipClick = null), 0);
     const dest = zone(e, id);
-    if (dest?.shell) shellDrop?.(id, dest);
-    else if (dest?.out) {
-      if (id !== "files") {
-        shellDrop?.(id, { out: true });
-        pop(id, e.screenX, e.screenY);
-      }
-    } else if (dest) {
-      shellDrop?.(id, { toWorkspace: true, target: dest.target, where: dest.where });
-      move(id, dest.target, dest.where);
-    }
+    if (dest?.out) pop(id, e.screenX, e.screenY);
+    else if (dest) move(id, dest.target, dest.where, dest.insertIndex ?? -1);
   }
   nav.addEventListener("pointerdown", start);
   chrome.addEventListener("pointerdown", start);
-  shell.addEventListener("pointerdown", start);
   document.addEventListener("pointermove", drag, true);
   document.addEventListener("pointerup", end, true);
   document.addEventListener("pointercancel", cancel, true);
@@ -586,30 +774,39 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     draw();
   };
   new ResizeObserver(draw).observe(area);
-  const navButton = (id, a, label = names[id]) =>
-    button(a, label, id === "git" ? "GitBranch" : symbols[id], "sceneButton", label + " · 拖动到面板边缘分屏，中央合并", id).replace(
-      "<button ",
-      '<button data-drag="' + id + '" ',
-    );
+  const navButton = (id, a, cls = "sceneButton", label = names[id]) =>
+    button(
+      a,
+      label,
+      id === "git" ? "GitBranch" : symbols[id],
+      cls,
+      label + (toolPanes.includes(id) ? " · 点击展开/收起，拖动到任意面板合并或分屏" : " · 拖动到面板边缘分屏，中央合并"),
+      id,
+    ).replace("<button ", '<button data-drag="' + id + '" ');
   nav.innerHTML =
     navButton("source", "scene") +
-    navButton("git", "scene") +
-    navButton("shell", "shell") +
     navButton("build", "scene") +
     navButton("transfer", "scene") +
     '<div class="scenePair">' +
     navButton("serial", "scene") +
     button("serial", "", "PanelBottom", "quick", "快速连接或在下方显示串口") +
     "</div>" +
-    '<span class="grow"></span>';
+    '<span class="grow"></span>' +
+    '<div class="toolToggles" role="group" aria-label="自由面板开关">' +
+    navButton("files", "panelToggle", "toolToggle") +
+    navButton("git", "panelToggle", "toolToggle") +
+    navButton("shell", "shell", "toolToggle") +
+    "</div>";
   return {
     select,
+    openTool,
     show,
     hide,
     maximize,
     move,
     pop,
     visible,
+    inTree,
     floating: (id) => floats.has(id),
     projectChanged,
     draw,
@@ -627,7 +824,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       transient: transient && structuredClone(transient),
     }),
     restore(s) {
-      scene = s?.scene || "source";
+      scene = scenes.includes(s?.scene) ? s.scene : "source";
       zoom = s?.zoom || "";
       transient = s?.transient || null;
       for (const id of s?.active || []) {
@@ -639,6 +836,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     reset() {
       zoom = "";
       transient = null;
+      rememberedSlots.clear();
       closeWindows();
       save(null);
       refresh();

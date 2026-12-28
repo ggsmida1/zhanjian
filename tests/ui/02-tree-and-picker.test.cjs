@@ -428,7 +428,7 @@ test("tree name fragment can backspace a matching digit without opening anything
   await p.keyboard.press("Backspace");
   await p.keyboard.press("2");
   assert.equal(await p.evaluate(() => document.activeElement.dataset.value), "src/folder182");
-  const hint = p.locator("#panel [role=status]");
+  const hint = p.locator('.dockStrip[data-drag="files"] [role=status]');
   assert.equal(await hint.count(), 1);
   assert.equal(await hint.textContent(), "182");
   await p.keyboard.press("x");

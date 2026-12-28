@@ -84,3 +84,29 @@ test("edge hit-testing and nested rectangles respect the parent origin", () => {
     assert.equal(b[length], axis === "x" ? 215 : 125);
   }
 });
+
+test("tab insertion respects exact slot order and in-group drag reorders freely", async () => {
+  const { slotOf } = await import("../web/layout.mjs");
+  // [source | files] -> add git right of files -> [source | [files | git]]
+  let t = defaultLayout("source");
+  t = place(t, "git", "files", "right");
+  // Drop files AFTER git (insertIndex = 1) -> [git, files] (not forced to [files, git]!)
+  t = place(t, "files", "git", "center", 0.5, 1);
+  assert.deepEqual(group(t, "git"), { tabs: ["git", "files"], active: "files" });
+  // Drag shell BETWEEN git and files (insertIndex = 1) -> [git, shell, files]
+  t = place(t, "shell", "git", "center", 0.5, 1);
+  assert.deepEqual(group(t, "git"), { tabs: ["git", "shell", "files"], active: "shell" });
+  // Reorder within same group: drag git (index 0) AFTER files (insertIndex = 3) -> [shell, files, git]
+  t = place(t, "git", "git", "center", 0.5, 3);
+  assert.deepEqual(group(t, "git"), { tabs: ["shell", "files", "git"], active: "git" });
+  // Reorder within same group: drag files (index 1) BEFORE shell (insertIndex = 0) -> [files, shell, git]
+  t = place(t, "files", "files", "center", 0.5, 0);
+  assert.deepEqual(group(t, "git"), { tabs: ["files", "shell", "git"], active: "files" });
+  // slotOf remembers exact index inside tab group and restores it cleanly
+  const slot = slotOf(t, "shell");
+  assert.deepEqual(slot, { target: "files", zone: "center", ratio: 0.5, insertIndex: 1 });
+  const withoutShell = remove(t, "shell");
+  assert.deepEqual(group(withoutShell, "files"), { tabs: ["files", "git"], active: "files" });
+  const restored = place(withoutShell, "shell", slot.target, slot.zone, slot.ratio, slot.insertIndex);
+  assert.deepEqual(group(restored, "files"), { tabs: ["files", "shell", "git"], active: "shell" });
+});
