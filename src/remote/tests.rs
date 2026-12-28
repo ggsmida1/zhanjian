@@ -2,7 +2,7 @@ use super::{
     git_pool::{
         dispatch_git, git_worker, GitPool, GitQueue, GitWorker, GIT_BUDGET, GIT_POOL, GIT_TIMEOUT,
     },
-    pipe::Pipe,
+    pipe::{wake_channel, Pipe},
     process::children,
     read_pool::{
         dispatch, local_slot, prewarm_pool, volume, Pool, Queue, LOCAL_KEYS, QUEUE_LIMIT,
@@ -79,6 +79,102 @@ use std::{
         let err = receive_build_file(fail, &json!({}), &dest, 4, |_| {}).unwrap_err();
         assert!(err.contains("ssh auth denied"), "{err}");
 
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn build_download_does_not_resynchronize_inside_a_payload_or_banner() {
+        let dir = std::env::temp_dir().join(format!("wb-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, payload) in [
+            ("changed.img", r"b'WB:7\nWB:2\nok'"),
+            ("banner.img", r"b'x'*4096 + b'WB:2\nok'"),
+        ] {
+            let dest = dir.join(file);
+            let cmd = local(&format!(
+                "import sys;sys.stdin.buffer.read();sys.stdout.buffer.write({payload})"
+            ));
+            let result = receive_build_file(cmd, &json!({}), &dest, 2, |_| {});
+            assert!(result.is_err(), "{file} was published");
+            assert!(!dest.exists());
+        }
+        let cmd = local(
+            r"import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'x'*8192+b'\nWB:2\nok')",
+        );
+        let dest = dir.join("valid.img");
+        receive_build_file(cmd, &json!({}), &dest, 2, |_| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ok");
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stalled_build_download_times_out_before_header_or_during_payload() {
+        let dir = std::env::temp_dir().join(format!("wb-stalled-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("stalled.img");
+        for prefix in [r"banner\n", r"WB:4\nab"] {
+            let cmd = local(&format!(
+                r"import sys,time;sys.stdin.buffer.read();sys.stdout.buffer.write(b'{prefix}');time.sleep(2)"
+            ));
+            let start = Instant::now();
+            let result = transfer::receive_build_file_with_timeout(
+                cmd, Duration::from_millis(350), &json!({}), &dest, 4, |_| {},
+            );
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(result.unwrap_err().contains("超时"));
+            assert!(start.elapsed() < Duration::from_millis(1500));
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn build_download_rejects_a_reply_before_the_request_is_sent() {
+        let dir = std::env::temp_dir().join(format!("wb-unread-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("boot.img");
+        let cmd = local(r"import sys;sys.stdout.buffer.write(b'WB:2\nok')");
+        let result = receive_build_file(cmd, &json!({}), &dest, 2, |_| {});
+        let published = dest.exists();
+        if published {
+            std::fs::remove_file(dest).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+        assert!(result.is_err() && !published, "{result:?}");
+    }
+
+    #[test]
+    fn build_download_protects_the_in_progress_file() {
+        let dir = std::env::temp_dir().join(format!("wb-private-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("固件.img");
+        let cmd = local(r"import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'WB:2\nok')");
+        receive_build_file(cmd, &json!({}), &dest, 2, |_| {
+            let part = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+            let _ = std::fs::write(&part, b"xx");
+            let _ = std::fs::remove_file(&part);
+            if !part.exists() {
+                std::fs::write(&part, b"yy").unwrap();
+            }
+        }).unwrap();
+        let bytes = std::fs::read(&dest).unwrap();
+        std::fs::remove_file(dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(bytes, b"ok");
+    }
+
+    #[test]
+    fn build_download_keeps_a_destination_created_during_transfer() {
+        let dir = std::env::temp_dir().join(format!("wb-collision-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let dest = dir.join("boot.img");
+        let cmd = local(r"import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(b'WB:2\nok')");
+        let result = receive_build_file(cmd, &json!({}), &dest, 2, |_| {
+            std::fs::write(&dest, b"other firmware").unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"other firmware");
+        std::fs::remove_file(dest).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -249,7 +345,7 @@ for raw in sys.stdin.buffer:
     #[test]
     fn ssh_search_stream_matches_host_and_honors_eof() {
         let mut p = Pipe::spawn(command_for("", HELPER.len(), "search-stream")).unwrap();
-        p.requests.send(HELPER.to_vec()).unwrap();
+        p.requests.send((HELPER.to_vec(), None)).unwrap();
         let q =
             json!({"op":"search","root":env!("CARGO_MANIFEST_DIR"),"scope":"src","term":"host.py"});
         let budget = Duration::from_secs(5);
@@ -263,7 +359,7 @@ for raw in sys.stdin.buffer:
         let mut bytes = HELPER.to_vec();
         serde_json::to_writer(&mut bytes, &q).unwrap();
         bytes.push(b'\n');
-        p.requests.send(bytes).unwrap();
+        p.requests.send((bytes, None)).unwrap();
         drop(p.requests);
         let reply = p.lines.recv_timeout(budget).unwrap();
         let value: Value = serde_json::from_slice(&reply[3..]).unwrap();
@@ -272,6 +368,29 @@ for raw in sys.stdin.buffer:
             p.lines.recv_timeout(budget),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn ssh_search_replaces_a_disconnected_worker_even_when_its_queue_is_full() {
+        for count in [0, SEARCH_QUEUE_LIMIT] {
+            let (wake, rx) = wake_channel(SEARCH_QUEUE_LIMIT);
+            let mut queue = SearchQueue {
+                wake,
+                jobs: VecDeque::new(),
+            };
+            for _ in 0..count {
+                queue.push(SearchJob {
+                    q: Value::Null,
+                    flag: Default::default(),
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reply: mpsc::channel().0,
+                }).unwrap();
+            }
+            let pool = Arc::new(Mutex::new(Some(queue)));
+            drop(rx);
+            let result = mock_search(&pool, "reconnect", "live", Duration::from_secs(4));
+            assert_eq!(result.unwrap()[2], "live");
+        }
     }
 
     #[test]
@@ -353,7 +472,7 @@ for raw in sys.stdin.buffer:
 
     #[test]
     fn cancelled_search_still_returns_null_when_its_slot_is_reclaimed() {
-        let (wake, _rx) = mpsc::sync_channel(SEARCH_QUEUE_LIMIT);
+        let (wake, _rx) = wake_channel(SEARCH_QUEUE_LIMIT);
         let pool = Arc::new(Mutex::new(Some(SearchQueue {
             wake,
             jobs: VecDeque::new(),
@@ -383,7 +502,7 @@ for raw in sys.stdin.buffer:
 
     #[test]
     fn search_queue_reclaims_stale_jobs_in_order_without_losing_wakes() {
-        let (wake, rx) = mpsc::sync_channel(SEARCH_QUEUE_LIMIT);
+        let (wake, rx) = wake_channel(SEARCH_QUEUE_LIMIT);
         let mut queue = SearchQueue {
             wake,
             jobs: VecDeque::new(),
@@ -515,6 +634,46 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn disconnected_local_worker_cannot_keep_expired_or_live_slots() {
+        for expired in [true, false] {
+            let pool = Pool::default();
+            let (mut queue, rx) = Queue::new();
+            queue.running = Some("Q".into());
+            let deadline = if expired {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(25)
+            };
+            for _ in 0..QUEUE_LIMIT {
+                let read = json!({"op":"read","root":"Q:/board"});
+                queue.push((read, mpsc::channel().0, deadline)).unwrap();
+            }
+            pool.lock().unwrap().insert(LOCAL_KEYS[0].into(), queue);
+            drop(rx);
+            let q = json!({"op":"ls","root":"Q:/board","n":"next","queueWaitMs":23000});
+            let result = dispatch(&pool, "", &q, Duration::ZERO, echo);
+            assert_eq!(result.unwrap()[1], "next", "expired={expired}");
+        }
+    }
+
+    #[test]
+    fn expired_local_reads_cannot_block_an_idle_slot_on_another_volume() {
+        let pool = Pool::default();
+        let (mut stuck, _held) = Queue::new();
+        stuck.running = Some("Q".into());
+        for _ in 0..QUEUE_LIMIT {
+            let q = json!({"op":"read","root":"Q:/board"});
+            stuck.push((q, mpsc::channel().0, Instant::now())).unwrap();
+        }
+        pool.lock().unwrap().insert(LOCAL_KEYS[0].into(), stuck);
+        let q = json!({"op":"ls","root":"W:/other","n":"live","queueWaitMs":22000});
+        let result = dispatch(&pool, "", &q, Duration::from_secs(1), echo).unwrap();
+        assert_eq!(result[1], "live");
+        let map = pool.lock().unwrap();
+        assert_eq!(map[LOCAL_KEYS[0]].files.len(), QUEUE_LIMIT);
+    }
+
+    #[test]
     fn unrelated_local_volume_bypasses_busy_worker() {
         let pool = Pool::default();
         // Simulate a worker with an outstanding request. Its wake token is
@@ -587,7 +746,7 @@ for line in sys.stdin:
             assert!(cmd.get_args().map(|s| s.len()).sum::<usize>() < 512);
         }
         let mut pipe = Pipe::spawn(helper_command("", source.len(), true)).unwrap();
-        pipe.requests.send(source).unwrap();
+        pipe.requests.send((source, None)).unwrap();
         let timeout = Duration::from_secs(5);
         let q = json!({"op":"ls", "root":env!("CARGO_MANIFEST_DIR"), "path":"src", "extra":"目录"});
         let once: Value = serde_json::from_slice(&run_helper("", &q).unwrap()).unwrap();
@@ -682,6 +841,16 @@ for line in sys.stdin:
         panic!("idle worker was not removed")
     }
     #[test]
+    fn incomplete_request_cannot_be_acknowledged_by_early_exit() {
+        let send = |code| run(local(code), vec![42; 1024 * 1024], Duration::from_secs(5));
+        let result = send(r#"print('WB:{"data":true}')"#);
+        assert!(matches!(result, Err(ref e) if e.contains("请求未完整发送")), "{result:?}");
+        // A failed SSH launch should still surface its own diagnostics.
+        let failure = send("import sys; sys.exit('handshake failed')").unwrap_err();
+        assert_eq!(failure, "handshake failed");
+    }
+
+    #[test]
     fn timeout_covers_blocked_stdin_and_stdout() {
         let start = Instant::now();
         let result = run(
@@ -707,6 +876,49 @@ for result in (b'valid', b'damaged\xff'):
         let q = json!({"op": "status"});
         assert_eq!(pipe.call(&q, timeout).unwrap()["data"], "valid");
         assert!(pipe.call(&q, timeout).is_err());
+    }
+    #[test]
+    fn stream_requires_a_complete_request_before_confirming_a_git_write() {
+        fn early_reply(_host: &str) -> Result<Pipe, String> {
+            Pipe::spawn(local(r#"print('WB:{"data":true}')"#))
+        }
+        let result = dispatch_git(
+            &GitPool::default(),
+            &json!({"op":"commitStaged","host":"mock","message":"x".repeat(1024 * 1024)}),
+            Duration::ZERO,
+            Duration::from_secs(5),
+            early_reply,
+        );
+        assert!(matches!(result, Err(ref e) if e.contains("结果未确认")), "{result:?}");
+    }
+    #[test]
+    fn stream_requires_a_complete_frame_before_confirming_a_git_write() {
+        fn incomplete(_host: &str) -> Result<Pipe, String> {
+            Pipe::spawn(local(
+                r#"import sys
+sys.stdin.buffer.readline()
+sys.stdout.buffer.write(b'\nW\nWB\n' + b'x'*1048576 + b'\nWB:{"data":true}')"#,
+            ))
+        }
+        let result = dispatch_git(
+            &GitPool::default(),
+            &json!({"op":"commitStaged","host":"mock"}),
+            Duration::ZERO,
+            Duration::from_secs(5),
+            incomplete,
+        );
+        assert!(result.unwrap_err().contains("结果未确认"));
+    }
+    #[test]
+    fn stream_discards_long_and_short_banner_lines_before_a_reply() {
+        let mut pipe = Pipe::spawn(local(
+            r#"import sys
+sys.stdin.buffer.readline()
+sys.stdout.buffer.write(b'\nW\nWB\nABC\n\xff' + b'x'*1048576 + b'WB:{"data":false}\nWB:{"data":true}\r\n')"#,
+        ))
+        .unwrap();
+        let reply = pipe.call(&json!({"op":"ls"}), Duration::from_secs(5)).unwrap();
+        assert_eq!(reply["data"], true);
     }
     #[test]
     fn stream_returns_stderr_when_the_helper_exits_early() {
@@ -898,6 +1110,31 @@ for line in sys.stdin:
         }
     }
     #[test]
+    fn git_pool_recovers_after_repeated_worker_launch_panics() {
+        use std::sync::atomic::AtomicUsize;
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        fn launch(host: &str) -> Result<Pipe, String> {
+            if host == "failed" {
+                ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                panic!("simulated helper thread creation failure");
+            }
+            echo(host)
+        }
+        let pool = GitPool::default();
+        let call = |host, op| dispatch_git(
+            &pool, &json!({"host":host, "op":op, "n":"next"}),
+            Duration::ZERO, Duration::from_secs(2), launch,
+        );
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            errors.push(call("failed", "commitStaged").unwrap_err());
+        }
+        assert_eq!(call("healthy", "status").unwrap()[1], "next");
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 3);
+        assert!(errors.iter().all(|e| e.contains("结果未确认")));
+    }
+
+    #[test]
     fn git_pool_reuses_only_matching_hosts_and_recovers_stale_transport() {
         let pool = GitPool::default();
         let first = mock_git(&pool, "a", "start").unwrap();
@@ -1020,6 +1257,33 @@ for line in sys.stdin:
         for rx in receivers {
             assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
+    }
+    #[test]
+    fn read_timeout_during_launch_reaps_the_unconfirmed_child() {
+        use std::sync::atomic::AtomicU32;
+        static PID: AtomicU32 = AtomicU32::new(0);
+        fn slow_start(host: &str) -> Result<Pipe, String> {
+            let pipe = echo(host)?;
+            PID.store(pipe._child.0, Ordering::Release);
+            thread::sleep(Duration::from_millis(100));
+            Ok(pipe)
+        }
+        let mut cached = None;
+        let q = json!({"op":"read","n":"launch"});
+        let result = pipe::read_reply(
+            &mut cached,
+            "a",
+            &q,
+            Instant::now() + Duration::from_millis(50),
+            Duration::from_secs(5),
+            "expired",
+            slow_start,
+        );
+        assert_eq!(result.unwrap_err(), "expired");
+        let pid = PID.load(Ordering::Acquire);
+        assert_ne!(pid, 0);
+        assert!(cached.is_none());
+        assert!(!children().lock().unwrap().contains_key(&pid));
     }
     #[test]
     fn git_timeout_during_launch_reaps_the_unconfirmed_child() {

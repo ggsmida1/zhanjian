@@ -5,7 +5,7 @@ use super::{
 use crate::error;
 use serde_json::Value;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
     process::{Command, Stdio},
     sync::{
@@ -19,9 +19,48 @@ use std::{
 pub(super) type Job = (Value, mpsc::Sender<Result<Value, String>>, Instant);
 pub(super) type StartPipe = fn(&str) -> Result<Pipe, String>;
 
+// Both queues can reclaim a pending job without sending a fresh wake.
+// Track receiver lifetime independently of try_send and queue capacity.
+pub(super) struct WakeSender {
+    tx: mpsc::SyncSender<()>,
+    worker: std::sync::Weak<()>,
+}
+
+impl WakeSender {
+    pub(super) fn disconnected(&self) -> bool {
+        self.worker.strong_count() == 0
+    }
+
+    pub(super) fn notify(&self) -> Result<(), mpsc::TrySendError<()>> {
+        self.tx.try_send(())
+    }
+}
+
+pub(super) struct WakeReceiver {
+    rx: mpsc::Receiver<()>,
+    _alive: Arc<()>,
+}
+
+impl std::ops::Deref for WakeReceiver {
+    type Target = mpsc::Receiver<()>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
+pub(super) fn wake_channel(limit: usize) -> (WakeSender, WakeReceiver) {
+    let (tx, rx) = mpsc::sync_channel(limit);
+    let alive = Arc::new(());
+    let worker = Arc::downgrade(&alive);
+    (WakeSender { tx, worker }, WakeReceiver { rx, _alive: alive })
+}
+
+type WriteRequest = (Vec<u8>, Option<mpsc::Sender<()>>);
+
 pub(super) struct Pipe {
     pub(super) _child: Tracked,
-    pub(super) requests: mpsc::Sender<Vec<u8>>,
+    pub(super) requests: mpsc::Sender<WriteRequest>,
     pub(super) lines: mpsc::Receiver<Vec<u8>>,
     errors: Arc<Mutex<Vec<u8>>>,
     stderr_done: mpsc::Receiver<()>,
@@ -39,7 +78,7 @@ impl Pipe {
     pub(super) fn with_helper(command: Command) -> Result<Self, String> {
         let pipe = Self::spawn(command)?;
         pipe.requests
-            .send(HELPER.to_vec())
+            .send((HELPER.to_vec(), None))
             .map_err(|_| pipe.failure_message(Instant::now()))?;
         Ok(pipe)
     }
@@ -57,11 +96,14 @@ impl Pipe {
         let (errors, stderr_done) = diagnostics(proc.stderr.take().unwrap());
         let child = Tracked::add(proc)?;
         // Also bound the write when a remote helper stops consuming input.
-        let (requests, rx) = mpsc::channel::<Vec<u8>>();
+        let (requests, rx) = mpsc::channel::<WriteRequest>();
         thread::spawn(move || {
-            for bytes in rx {
+            for (bytes, written) in rx {
                 if input.write_all(&bytes).is_err() {
                     break;
+                }
+                if let Some(ack) = written {
+                    let _ = ack.send(());
                 }
             }
         });
@@ -72,11 +114,23 @@ impl Pipe {
             let mut buf = Vec::new();
             loop {
                 buf.clear();
-                if matches!(reader.read_until(b'\n', &mut buf), Ok(0) | Err(_)) {
+                // Drain non-protocol lines without buffering an entire SSH banner.
+                let prefix = reader.by_ref().take(3).read_until(b'\n', &mut buf);
+                if matches!(prefix, Ok(0) | Err(_)) {
                     break;
                 }
-                // Preserve WB bytes for strict JSON decoding, including paths.
-                if buf.starts_with(b"WB:") && tx.send(std::mem::take(&mut buf)).is_err() {
+                if buf != b"WB:" {
+                    if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                // EOF can return valid JSON without the frame terminator.
+                // Do not acknowledge a write on that interrupted transport.
+                if reader.read_until(b'\n', &mut buf).is_err() || !buf.ends_with(b"\n") {
+                    break;
+                }
+                if tx.send(std::mem::take(&mut buf)).is_err() {
                     break;
                 }
             }
@@ -128,10 +182,29 @@ impl Pipe {
                 return Err(SEARCH_TIMEOUT.into());
             }
         }
-        if Instant::now() >= deadline || self.requests.send(data).is_err() {
+        let (ack, written) = mpsc::channel();
+        if Instant::now() >= deadline || self.requests.send((data, Some(ack))).is_err() {
             return Err(self.failure_message(deadline));
         }
-        let result = loop {
+        // The helper and request share one ordered writer. A reply is only
+        // usable once the entire request reached stdin, within the same budget.
+        self.receive(&written, deadline, cancel)?;
+        let line = self.receive(&self.lines, deadline, cancel)?;
+        let reply: Value = serde_json::from_slice(&line[3..]).map_err(error)?;
+        match (reply.get("data"), reply.get("error")) {
+            (Some(data), None) if !data.is_null() => Ok(reply),
+            (None, Some(Value::String(_))) => Ok(reply),
+            _ => Err("只读请求响应格式不正确，请重试".into()),
+        }
+    }
+
+    fn receive<T>(
+        &self,
+        receiver: &mpsc::Receiver<T>,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<T, String> {
+        loop {
             let wait = if let Some(flag) = cancel {
                 if flag.load(Ordering::Acquire) {
                     return Err("搜索已取消".into());
@@ -143,21 +216,11 @@ impl Pipe {
             } else {
                 deadline.saturating_duration_since(Instant::now())
             };
-            match self.lines.recv_timeout(wait) {
+            match receiver.recv_timeout(wait) {
                 Err(mpsc::RecvTimeoutError::Timeout) if cancel.is_some() => continue,
-                other => break other,
+                Ok(value) => return Ok(value),
+                Err(_) => return Err(self.failure_message(deadline)),
             }
-        };
-        match result {
-            Ok(line) => {
-                let reply: Value = serde_json::from_slice(&line[3..]).map_err(error)?;
-                match (reply.get("data"), reply.get("error")) {
-                    (Some(data), None) if !data.is_null() => Ok(reply),
-                    (None, Some(Value::String(_))) => Ok(reply),
-                    _ => Err("只读请求响应格式不正确，请重试".into()),
-                }
-            }
-            Err(_) => Err(self.failure_message(deadline)),
         }
     }
 }
@@ -183,6 +246,11 @@ pub(super) fn read_reply(
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || closing() {
+            // A slow launch can exhaust the budget before the first request.
+            // Never park that unconfirmed process in the idle pool.
+            if !reused {
+                *cached = None;
+            }
             return Err(timeout.into());
         }
         match cached.as_mut().unwrap().call(q, left.min(per_call)) {

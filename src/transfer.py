@@ -50,7 +50,10 @@ def linked(info):
 
 
 def kind(path):
-    info = os.lstat(path)
+    return classify(os.lstat(path))
+
+
+def classify(info):
     if not linked(info):
         if stat.S_ISDIR(info.st_mode):
             return "dir", 0
@@ -92,16 +95,22 @@ def component(name):
             any(c in name for c in "/\\\0") or
             (os.name == "nt" and (name.endswith((" ", ".")) or
              re.search(r'[:*?"<>|\x00-\x1f]', name) or
-             re.match(r'^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)', name, re.I)))):
+             re.match(r'^(con|conin\$|conout\$|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)', name, re.I)))):
         raise ValueError("无效的目标文件名 " + str(name))
     name.encode("utf-8")
     return name
 
 
+def source_snapshot(info):
+    t, size = classify(info)
+    # Include identity even when a rebuild preserved the size and timestamp.
+    return t, size, (info.st_dev, info.st_ino, info.st_mtime_ns if t == "file" else None)
+
+
 def walk(path, parts, tick):
     tick()
-    t, size = kind(path)
-    yield parts, t, size
+    t, size, version = source_snapshot(os.lstat(path))
+    yield parts, t, size, version
     if t == "dir":
         for name in sorted(os.listdir(path)):
             if PARTIAL.fullmatch(name):
@@ -129,16 +138,16 @@ def transmit(path, inp, out, tick, build_size=None):
     entries = list(walk(path, [root], tick))
     if entries[0][1] == "skip":
         raise ValueError("不传输链接或特殊文件")
-    total = sum(size for _, _, size in entries)
-    skipped = sum(t == "skip" for _, t, _ in entries)
+    total = sum(size for _, _, size, _ in entries)
+    skipped = sum(t == "skip" for _, t, _, _ in entries)
     send(out, dict(total=total, skipped=skipped))
     tick(total=total)
-    for parts, t, size in entries:
+    for parts, t, size, version in entries:
         tick()
         if t == "skip":
             continue
         file = os.path.join(os.path.dirname(path), *parts)
-        if kind(file) != (t, size):
+        if source_snapshot(os.lstat(file)) != (t, size, version):
             raise ValueError("源文件已变化，请重新传输")
         send(out, dict(parts=parts, kind=t, size=size))
         if t == "dir":
@@ -148,8 +157,13 @@ def transmit(path, inp, out, tick, build_size=None):
             tick(size)
             continue
         digest = hashlib.sha256()
-        with open(file, "rb") as f:
+        # Negotiation may outlive the selected file. Check the descriptor
+        # before sending any bytes or even a resume-prefix digest.
+        extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with open(file, "rb", opener=lambda p, flags: os.open(p, flags | extra)) as f:
             initial = os.fstat(f.fileno())
+            if source_snapshot(initial) != (t, size, version):
+                raise ValueError("源文件已变化，请重新传输")
             if build_size is not None and (initial.st_nlink != 1 or initial.st_size != build_size):
                 raise ValueError("编译输出已变化或是硬链接，请刷新目录")
             remaining = size
@@ -176,7 +190,7 @@ def transmit(path, inp, out, tick, build_size=None):
                 write_all(out, data)
                 tick(len(data))
                 remaining -= len(data)
-            if initial.st_size != size or os.fstat(f.fileno()).st_mtime_ns != initial.st_mtime_ns:
+            if source_snapshot(os.fstat(f.fileno())) != (t, size, version):
                 raise ValueError("源文件已变化，请重新传输")
         send(out, dict(sha256=digest.hexdigest()))
     send(out, dict(end=True))
@@ -229,8 +243,21 @@ def partial_file(path, token):
         raise
 
 
+def overwrite_snapshot(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if linked(info) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("目标文件已变化，请刷新后重试 " + path)
+    return (info.st_mode, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_nlink, info.st_uid, info.st_gid)
+
+
 def receive_file(inp, path, size, policy, tick, out=None, token=None):
     # Negotiate only when there is a prefix. Fresh files cost no extra round trip.
+    expected_size = size
+    target = overwrite_snapshot(path) if policy == "overwrite" else None
     tmp = partial_file(path, token)
     keep = bool(token)
     identity = None
@@ -238,7 +265,6 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
     try:
         with tmp:
             identity = os.fstat(tmp.fileno())
-            digest = hashlib.sha256()
             if out is not None:
                 length = identity.st_size
                 if 0 < length <= size:
@@ -246,7 +272,6 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
                     prefix = prefix_digest(tmp, length, tick)
                     send(out, dict(skip=False, offset=length, prefix=prefix.hexdigest()))
                     if read(inp)["resume"] is True:
-                        digest = prefix
                         offset = length
                         size -= offset
                     tick(resumed=offset)
@@ -261,20 +286,38 @@ def receive_file(inp, path, size, policy, tick, out=None, token=None):
                 if not data:
                     raise EOFError("文件传输中断")
                 tmp.write(data)
-                digest.update(data)
                 tick(len(data))
                 size -= len(data)
-        if read(inp)["sha256"] != digest.hexdigest():
-            keep = False
-            raise ValueError("文件校验失败 " + path)
-        tick()
+            # Hash the actual checkpoint after negotiation, including any
+            # resumed prefix. A same-size edit can preserve its timestamps.
+            tmp.flush()
+            written = os.fstat(tmp.fileno())
+            expected_hash = read(inp)["sha256"]
+            tick()
+            current = os.fstat(tmp.fileno())
+            if current.st_size != expected_size or current.st_mtime_ns != written.st_mtime_ns:
+                raise ValueError("传输期间缓存文件已变化")
+            # Discard buffered prefix reads even for a fully resumed file.
+            tmp.seek(0, os.SEEK_END)
+            tmp.seek(0)
+            digest = prefix_digest(tmp, expected_size, tick)
+            if digest.hexdigest() != expected_hash:
+                keep = False
+                raise ValueError("文件校验失败 " + path)
+            after = os.fstat(tmp.fileno())
+            if after.st_size != expected_size or after.st_mtime_ns != written.st_mtime_ns:
+                raise ValueError("传输期间缓存文件已变化")
         info = os.lstat(tmp.name)
-        if not os.path.samestat(info, identity) or linked(info) or info.st_nlink != 1:
+        if (not os.path.samestat(info, identity) or linked(info) or info.st_nlink != 1
+                or info.st_size != expected_size):
             raise ValueError("传输期间缓存文件已变化")
-        # Only publish a verified file. Hard-link creation is exclusive on POSIX.
-        if policy == "overwrite":
-            if os.name != "nt" and os.path.isfile(path) and not os.path.islink(path):
-                os.chmod(tmp.name, os.stat(path).st_mode & 0o777)
+        # Overwrite covers only the file selected before negotiation. Use
+        # exclusive publication for new files even under the overwrite policy.
+        if policy == "overwrite" and overwrite_snapshot(path) != target:
+            raise ValueError("目标文件已变化，请刷新后重试 " + path)
+        if target is not None:
+            if os.name != "nt":
+                os.chmod(tmp.name, target[0] & 0o777)
             os.replace(tmp.name, path)
         elif os.name == "nt":
             os.rename(tmp.name, path)
@@ -306,6 +349,7 @@ def receive(dest, name, policy, inp, out, tick, resume_key=None):
     single_sha256 = None
     is_dir_transfer = False
     dirs = {(): dest}
+    destinations = set()
     target = None
     while True:
         tick()
@@ -328,6 +372,13 @@ def receive(dest, name, policy, inp, out, tick, resume_key=None):
         if kind(parent)[0] != "dir" or os.path.commonpath([os.path.realpath(parent), dest]) != dest:
             raise ValueError("目标目录已变化")
         path = destination(parent, parts[-1], t == "dir", policy)
+        # Overwrite applies to pre-existing files. Distinct Linux paths may
+        # select the same name on Windows and would otherwise both count as verified.
+        if policy == "overwrite":
+            key = os.path.normcase(path)
+            if key in destinations:
+                raise ValueError("传输目标重名，请使用重命名策略 " + path)
+            destinations.add(key)
         if len(parts) == 1:
             target = path or os.path.join(parent, name)
             if t == "dir":

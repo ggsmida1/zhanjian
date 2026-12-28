@@ -63,14 +63,15 @@ def handle(q, cache=None, cancelled=None):
         return save(p, q)
     if op == 'status':
         return git_status_request(p, q)
-    if op in ('stageFiles', 'unstageFiles'):
-        return change_index(p, q)
-    if op == 'commitStaged':
-        return commit_staged(p, q)
+    if op in ('stageFiles', 'unstageFiles', 'commitStaged', 'switch'):
+        with git_write_guard(p):
+            if op == 'switch':
+                return switch_branch(p, q.get('branch'), q.get('remoteRef'))
+            if op == 'commitStaged':
+                return commit_staged(p, q)
+            return change_index(p, q)
     if op == 'branches':
         return local_branches(p)
-    if op == 'switch':
-        return switch_branch(p, q.get('branch'), q.get('remoteRef'))
     if op == 'blame':
         return blame_file(p, q.get('file', ''))
     if op == 'history':
@@ -100,10 +101,21 @@ def respond(raw, stream=False, cache=None, cancelled=None, git_stream=False):
         return json.dumps({'error': str(exc)}, ensure_ascii=False, separators=(',', ':'))
 
 
+def write_all(out, data):
+    # Python -u exposes raw stdout. A successful write can consume only
+    # part of the buffer, including part of a multibyte character.
+    view = memoryview(data)
+    while view:
+        sent = out.write(view)
+        if not sent:
+            raise BrokenPipeError('输出中断')
+        view = view[sent:]
+
+
 def write_reply(text):
     out = sys.stdout.buffer
-    out.write(text.encode('utf-8'))
-    out.write(b'\n')
+    write_all(out, text.encode('utf-8'))
+    write_all(out, b'\n')
     out.flush()
 
 

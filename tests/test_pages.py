@@ -169,6 +169,35 @@ class Pages(unittest.TestCase):
                 host.handle(dict(q, anchor='new.c'), cache)
             self.assertEqual(scan.call_count, 4)
 
+    def test_versioned_anchor_rechecks_an_existing_cached_name_on_coarse_filesystems(self):
+        q = dict(op='ls', root=str(self.root), limit=2)
+        target = self.root / 'b.c'
+        with patch.object(host, 'dir_stamp', return_value=(1, 2, 3, 4)):
+            for replacement in ('directory', 'missing'):
+                cache = {}
+                first = host.handle(q, cache)
+                anchor = dict(q, revision=first['revision'], anchor=target.name)
+                target.unlink()
+                if replacement == 'directory':
+                    target.mkdir()
+                with self.subTest(replacement=replacement), self.assertRaisesRegex(ValueError, '变化'):
+                    host.handle(anchor, cache)
+                if target.is_dir():
+                    target.rmdir()
+                target.touch()
+
+    def test_anchor_does_not_return_wrong_spelling_after_a_case_only_rename(self):
+        q = dict(op='ls', root=str(self.root), limit=2)
+        cache = {}
+        with patch.object(host, 'dir_stamp', return_value=(1, 2, 3, 4)):
+            first = host.handle(q, cache)
+            (self.root / 'b.c').rename(self.root / 'B.c')
+            with self.assertRaisesRegex(ValueError, '找不到'):
+                host.handle(dict(q, anchor='b.c'), cache)
+            page = host.handle(dict(q, anchor='B.c'), cache)
+            self.assertIn(['B.c', False], page['items'])
+            self.assertNotEqual(first['revision'], page['revision'])
+
     def test_reveal_separates_filter_path_and_directory_identity(self):
         q = dict(op='ls', root=str(self.root), limit=1, anchor='空')
         cache = {}

@@ -1,5 +1,5 @@
 use super::{
-    pipe::{read_reply, Job, Pipe, StartPipe},
+    pipe::{read_reply, wake_channel, Job, Pipe, StartPipe, WakeReceiver, WakeSender},
     process::closing,
 };
 use crate::{error, valid};
@@ -47,14 +47,12 @@ pub(super) fn local_slot(map: &HashMap<String, Queue>, root: &str) -> (&'static 
             best = best.min((0, true, i));
             continue;
         };
-        let count = q.files.len() + q.dirs.len();
+        // An expired request still owns a wake token on this worker only.
+        // It must not take shared capacity away from the other volume.
+        let mut live = q.files.iter().chain(&q.dirs).filter(|job| job.2 > now);
+        let count = live.clone().count();
         queued += count;
-        if q.running.as_deref() == Some(root)
-            || q.files
-                .iter()
-                .chain(&q.dirs)
-                .any(|job| job.2 > now && volume(&job.0) == root)
-        {
+        if q.running.as_deref() == Some(root) || live.any(|job| volume(&job.0) == root) {
             same = Some(i);
         }
         best = best.min((count + usize::from(q.running.is_some()), false, i));
@@ -66,7 +64,7 @@ pub(super) fn local_slot(map: &HashMap<String, Queue>, root: &str) -> (&'static 
 // never hold the lock while waiting on a token or doing IO. Keep one worker
 // per SSH host or local slot and alternate classes under contention, FIFO within each class.
 pub(super) struct Queue {
-    wake: mpsc::SyncSender<()>,
+    wake: WakeSender,
     pub(super) files: VecDeque<Job>,
     pub(super) dirs: VecDeque<Job>,
     prefer_dir: bool,
@@ -74,8 +72,8 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn new() -> (Self, mpsc::Receiver<()>) {
-        let (wake, rx) = mpsc::sync_channel(QUEUE_LIMIT);
+    pub(super) fn new() -> (Self, WakeReceiver) {
+        let (wake, rx) = wake_channel(QUEUE_LIMIT);
         (
             Self {
                 wake,
@@ -92,11 +90,12 @@ impl Queue {
         self.enqueue(job, false)
     }
 
-    pub(super) fn enqueue(&mut self, job: Job, local_full: bool) -> Result<(), mpsc::TrySendError<Job>> {
-        let wake = if local_full {
+    pub(super) fn enqueue(&mut self, job: Job, local: bool) -> Result<(), mpsc::TrySendError<Job>> {
+        let now = Instant::now();
+        let wake = if local && self.dirs.iter().chain(&self.files).any(|queued| queued.2 <= now) {
             Err(mpsc::TrySendError::Full(()))
         } else {
-            self.wake.try_send(())
+            self.wake.notify()
         };
         match wake {
             Ok(()) => {}
@@ -273,11 +272,23 @@ pub(super) fn dispatch(
         return Err("工作台正在退出".into());
     }
     let (key, local_full) = match root {
-        Some(root) => local_slot(&map, &root),
+        Some(root) => {
+            // Both the shared limit and reusing a stale wake token can bypass
+            // try_send, which normally detects a disconnected worker.
+            for key in LOCAL_KEYS {
+                if map.get(key).is_some_and(|q| q.wake.disconnected()) {
+                    map.remove(key);
+                }
+            }
+            local_slot(&map, &root)
+        }
         None => (host, false),
     };
+    if local_full {
+        return Err("目录请求过多，请稍后重试".into());
+    }
     if let Some(queue) = map.get_mut(key) {
-        match queue.enqueue(job, local_full) {
+        match queue.enqueue(job, transport.is_empty()) {
             Ok(()) => {
                 drop(map);
                 return rx
@@ -287,9 +298,6 @@ pub(super) fn dispatch(
             Err(mpsc::TrySendError::Full(_)) => return Err("目录请求过多，请稍后重试".into()),
             Err(mpsc::TrySendError::Disconnected(j)) => job = j,
         }
-    }
-    if local_full {
-        return Err("目录请求过多，请稍后重试".into());
     }
     let key = key.to_owned();
     let (mut queue, receive) = Queue::new();
@@ -305,7 +313,7 @@ fn spawn_read_worker(
     pool: Pool,
     key: String,
     transport: String,
-    receive: mpsc::Receiver<()>,
+    receive: WakeReceiver,
     idle: Duration,
     start: StartPipe,
     warm_up: bool,

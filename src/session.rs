@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::ipc::Channel;
 
@@ -34,19 +34,27 @@ pub(crate) struct Session {
 
 pub(crate) struct TerminalReader {
     thread: thread::JoinHandle<()>,
-    reading: Arc<Mutex<bool>>,
+    reading: Arc<Mutex<Option<Instant>>>,
 }
 
 impl TerminalReader {
-    fn retry_cancel(&self) -> bool {
+    fn retry_cancel(&self, grace: Duration) -> bool {
         use std::os::windows::io::{AsRawHandle, RawHandle};
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn CancelSynchronousIo(thread: RawHandle) -> i32;
         }
         let reading = self.reading.lock().unwrap();
-        if !*reading || self.thread.is_finished() {
+        if self.thread.is_finished() {
             return false;
+        }
+        let Some(start) = *reading else {
+            // Explicit close sets stop before reaching here. Natural exit
+            // still needs the reader to return from IPC and drain the pipe.
+            return !grace.is_zero();
+        };
+        if start.elapsed() < grace {
+            return true;
         }
         // SAFETY: the JoinHandle owns this exact thread's handle. While the
         // flag is locked, it cannot advance from ReadFile to a channel send.
@@ -60,11 +68,11 @@ pub(crate) struct ReaderGuard(pub(crate) Option<TerminalReader>);
 
 impl Drop for ReaderGuard {
     fn drop(&mut self) {
-        if let Some(reader) = self.0.take().filter(TerminalReader::retry_cancel) {
+        if let Some(reader) = self.0.take().filter(|r| r.retry_cancel(Duration::ZERO)) {
             let _ = thread::Builder::new().spawn(move || {
                 for _ in 0..64 {
                     thread::sleep(Duration::from_millis(1));
-                    if !reader.retry_cancel() {
+                    if !reader.retry_cancel(Duration::ZERO) {
                         break;
                     }
                 }
@@ -189,6 +197,13 @@ pub(crate) fn write_all_serial(
                 "连接已关闭",
             ));
         }
+        // Successful short writes also consume the overall UART budget.
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "串口写入超时",
+            ));
+        }
         match out.write(&data[written..]) {
             Ok(0) => {
                 return Err(std::io::Error::new(
@@ -197,6 +212,7 @@ pub(crate) fn write_all_serial(
                 ))
             }
             Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 if std::time::Instant::now() >= deadline {
                     return Err(e);
@@ -279,24 +295,41 @@ pub(crate) fn open(q: Value, ch: Channel<String>, store: Store) -> Result<(), St
         }
         map.insert(id.clone(), session);
     }
+    start_reader(read, stop.clone(), ch, id.clone(), store.clone(), q["port"].is_string(), recorder);
     if let Some(mut process) = process {
-        let (store, id, stop) = (store.clone(), id.clone(), stop.clone());
         thread::spawn(move || {
             // ConPTY can keep its output pipe open after the shell exits.
             // Close the console off the registry lock while the reader still
             // drains the final output. The reader owns deregistration and EOF.
             let _ = process.wait();
-            let master = store
-                .lock()
-                .unwrap()
-                .get_mut(&id)
-                .filter(|session| Arc::ptr_eq(&session.stop, &stop))
-                .and_then(|session| session.master.take());
-            drop(master);
+            finish_terminal(&store, &id, &stop);
         });
     }
-    start_reader(read, stop, ch, id, store, q["port"].is_string(), recorder);
     Ok(())
+}
+
+pub(crate) fn finish_terminal(store: &Store, id: &str, stop: &Arc<AtomicBool>) {
+    let master = store
+        .lock()
+        .unwrap()
+        .get_mut(id)
+        .filter(|session| Arc::ptr_eq(&session.stop, stop))
+        .and_then(|session| session.master.take());
+    drop(master);
+    // Closing the console does not always produce EOF. Cancel only a read
+    // that stayed blocked for a whole drain interval after console close.
+    // Each new read gets a fresh interval, even after a slow channel send.
+    let grace = Duration::from_millis(500);
+    loop {
+        thread::sleep(grace);
+        let map = store.lock().unwrap();
+        let reader = map.get(id)
+            .filter(|s| Arc::ptr_eq(&s.stop, stop))
+            .and_then(|s| s.reader.0.as_ref());
+        if !reader.is_some_and(|r| r.retry_cancel(grace)) {
+            break;
+        }
+    }
 }
 
 pub(crate) fn start_reader(
@@ -308,7 +341,7 @@ pub(crate) fn start_reader(
     serial: bool,
     recorder: Recorder,
 ) {
-    let reading = Arc::new(Mutex::new(false));
+    let reading = Arc::new(Mutex::new(None));
     let active = reading.clone();
     let (registry, key, token) = (store.clone(), id.clone(), stop.clone());
     let reader = thread::spawn(move || {
@@ -320,10 +353,10 @@ pub(crate) fn start_reader(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                *reading = true;
+                *reading = Some(Instant::now());
             }
             let result = read.read(&mut buf);
-            *active.lock().unwrap() = false;
+            *active.lock().unwrap() = None;
             match result {
                 Ok(0) => break,
                 Ok(n) => {
@@ -341,6 +374,12 @@ pub(crate) fn start_reader(
                         break;
                     }
                 }
+                // CancelSynchronousIo returns ERROR_OPERATION_ABORTED, which
+                // Rust can classify as TimedOut. Retrying would block again.
+                Err(e) if !serial && e.raw_os_error() == Some(995) => break,
+                // A transient interrupt is not EOF. The loop checks stop
+                // before retrying, including a ConPTY close racing the read.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     if dirty {
                         if let Ok(mut guard) = recorder.lock() {
@@ -363,10 +402,19 @@ pub(crate) fn start_reader(
         drop(read);
         let ended = {
             let mut map = store.lock().unwrap();
-            if map
-                .get(&id)
-                .is_some_and(|session| Arc::ptr_eq(&session.stop, &stop))
-            {
+            let remove = map.get(&id).is_some_and(|session| {
+                if !Arc::ptr_eq(&session.stop, &stop) {
+                    return false;
+                }
+                // Explicit close may already have timed out and restored the
+                // session for retry. EOF releases only the reader's lease.
+                let writer_busy = stop.load(Ordering::Acquire)
+                    && session.serial_released.as_ref().is_some_and(|rx| {
+                        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                    });
+                !writer_busy
+            });
+            if remove {
                 map.remove(&id)
             } else {
                 None

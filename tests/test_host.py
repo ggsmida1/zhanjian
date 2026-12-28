@@ -53,4 +53,89 @@ class Workbench(unittest.TestCase):
   bundler=Path(__file__).resolve().parents[1]/'scripts'/'bundle-host.py'
   res=sp.run([sys.executable,str(bundler),'--check'],capture_output=True,text=True)
   self.assertEqual(res.returncode,0,res.stderr)
+
+class HostOutput(unittest.TestCase):
+    class ShortWriter:
+        def __init__(self, limit):
+            self.limit = limit
+            self.data = bytearray()
+            self.flushed = False
+
+        def write(self, data):
+            chunk = data[:self.limit]
+            self.data.extend(chunk)
+            return len(chunk)
+
+        def flush(self):
+            self.flushed = True
+
+    def test_reply_retries_short_writes_including_split_utf8(self):
+        from src import host
+        from unittest.mock import patch
+        text = 'WB:{"data":"栈间"}'
+        output = self.ShortWriter(1)
+        with patch.object(host.sys, 'stdout') as stdout:
+            stdout.buffer = output
+            host.write_reply(text)
+        self.assertEqual(output.data, text.encode() + b'\n')
+        self.assertTrue(output.flushed)
+
+    def test_reply_does_not_acknowledge_a_stalled_output(self):
+        from src import host
+        from unittest.mock import patch
+        with patch.object(host.sys, 'stdout') as stdout:
+            stdout.buffer = self.ShortWriter(0)
+            with self.assertRaises(OSError):
+                host.write_reply('WB:{"data":true}')
+
+    def test_download_does_not_send_a_replacement_or_appended_bytes(self):
+        from src import host
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / 'boot.img'
+            replacement = Path(folder) / 'new.img'
+            q = dict(root=folder, size=4)
+            image.write_bytes(b'boot')
+            replacement.write_bytes(b'new!')
+            output = self.ShortWriter(1024)
+            open_file = Path.open
+
+            def race(path, *args, **kwargs):
+                os.replace(replacement, path)
+                return open_file(path, *args, **kwargs)
+
+            with self.subTest(stage='open'), patch.object(host, 'build_output', return_value=image), \
+                    patch.object(Path, 'open', race):
+                with self.assertRaisesRegex(ValueError, '文件已改变'):
+                    host.download_build_file(q, output)
+                self.assertEqual(output.data, b'')
+
+            class AppendAfterHeader(self.ShortWriter):
+                def write(self, data):
+                    if not self.data:
+                        with image.open('ab') as out:
+                            out.write(b'not part of the download')
+                    return super().write(data)
+
+            image.write_bytes(b'boot')
+            output = AppendAfterHeader(1024)
+            with self.subTest(stage='payload'), patch.object(host, 'build_output', return_value=image):
+                with self.assertRaisesRegex(ValueError, '下载期间'):
+                    host.download_build_file(q, output)
+                self.assertEqual(output.data, b'WB:4\nboot')
+
+    def test_download_retries_short_writes_in_header_and_payload(self):
+        from src import host
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / 'boot.img'
+            data = b'\0\xff\n' * 400000
+            image.write_bytes(data)
+            output = self.ShortWriter(5)
+            with patch.object(host, 'build_output', return_value=image):
+                host.download_build_file(dict(root=folder, size=len(data)), output)
+            self.assertEqual(len(output.data), len(data) + len(f'WB:{len(data)}\n'))
+            self.assertEqual(output.data, f'WB:{len(data)}\n'.encode() + data)
+
+
 if __name__=='__main__':unittest.main()

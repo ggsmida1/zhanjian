@@ -16,6 +16,25 @@ use std::{
 };
 
     #[test]
+    fn one_shot_helper_needs_a_complete_success_or_error_reply() {
+        for invalid in [
+            "{}\n", "true\n", "[]\n", r#"{"data":true}"#, "{\"data\":null}\n",
+            "{\"error\":false}\n", "{\"data\":true,\"error\":false}\n",
+            "{\"data\":true}\n{\"data\":false}\n",
+        ] {
+            assert!(unpack(invalid.as_bytes().to_vec()).is_err(), "{invalid:?}");
+        }
+        for data in [json!(false), json!(0), json!(""), json!([]), json!({"code":null})] {
+            for end in ["\n", "\r\n"] {
+                let raw = format!("{}{end}", json!({"data":data}));
+                assert_eq!(unpack(raw.into_bytes()).unwrap(), data);
+            }
+        }
+        let error = "{\"error\":\"文件已被外部修改\"}\n";
+        assert_eq!(unpack(error.as_bytes().to_vec()).unwrap_err(), "文件已被外部修改");
+    }
+
+    #[test]
     fn search_ipc_handles_early_cancel_and_legacy_calls() {
         tauri::async_runtime::block_on(async {
             let q = json!({"op":"search","root":env!("CARGO_MANIFEST_DIR"),"scope":"src","term":"host.py"});
@@ -105,6 +124,28 @@ use std::{
     }
 
     #[test]
+    fn serial_reader_eof_cannot_hide_a_writer_after_close_timeout() {
+        let store = Store::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (session, reader) = serial_session(std::io::empty(), std::io::sink(), stop.clone());
+        let writer = session.write.clone();
+        let recorder = session.recorder.clone();
+        store.lock().unwrap().insert("busy".into(), session);
+        assert!(close_session(&store, "busy", Duration::ZERO).is_err());
+        let (tx, rx) = mpsc::channel();
+        let ch = Channel::new(move |_| {
+            let _ = tx.send(());
+            Ok(())
+        });
+        start_reader(reader, stop, ch, "busy".into(), store.clone(), true, recorder);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(close_session(&store, "busy", Duration::ZERO).is_err());
+        drop(writer);
+        close_session(&store, "busy", Duration::ZERO).unwrap();
+        assert!(store.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn serial_recorder_streams_bytes_and_closes_cleanly() {
         let path = std::env::temp_dir().join(format!(
             "workbench-serial-rec-{}-{}.log",
@@ -163,6 +204,40 @@ use std::{
         store.lock().unwrap().insert("pty".into(), session);
         start_reader(Box::new(read), stop, ch, "pty".into(), store.clone(), false, recorder);
         store
+    }
+
+    #[test]
+    fn shell_exit_drains_slow_ipc_even_if_the_output_pipe_stays_open() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                let bytes = STANDARD.decode(s.trim_matches('"')).unwrap();
+                let first = bytes == b"first";
+                let _ = tx.send(bytes);
+                if first {
+                    let _ = wait.lock().unwrap().recv();
+                }
+            }
+            Ok(())
+        });
+        let store = fake_terminal(reader, ch);
+        let stop = store.lock().unwrap()["pty"].stop.clone();
+        let timeout = Duration::from_secs(2);
+        writer.write_all(b"first").unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), b"first");
+        writer.write_all(b"last").unwrap();
+        let registry = store.clone();
+        let waiter = thread::spawn(move || crate::session::finish_terminal(&registry, "pty", &stop));
+        thread::sleep(Duration::from_millis(650));
+        release.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), b"last");
+        assert!(rx.recv_timeout(timeout).expect("missing EOF after process exit").is_empty());
+        waiter.join().unwrap();
+        assert!(store.lock().unwrap().is_empty());
+        assert!(writer.write_all(b"x").is_err());
     }
 
     #[test]
@@ -337,6 +412,45 @@ use std::{
     }
 
     #[test]
+    fn parallel_shells_report_independent_exit_and_final_output() {
+        let store = Store::default();
+        let (tx, rx) = mpsc::channel();
+        let mut screens = HashMap::new();
+        let start = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            for id in ["first", "second"] {
+                screens.insert(id, Screen::default());
+                let (tx, store, start) = (tx.clone(), store.clone(), &start);
+                scope.spawn(move || {
+                    start.wait();
+                    open_shell(json!({"id":id, "root":std::env::temp_dir()}), id, &store, tx);
+                });
+            }
+        });
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while screens.values().any(|s| !s.prompt) {
+            let (id, eof) = shell_event(&store, &rx, &mut screens, deadline, "startup");
+            assert!(!eof, "{id} exited during startup");
+        }
+        for id in ["first", "second"] {
+            let writer = store.lock().unwrap()[id].write.clone();
+            writer.lock().unwrap().write_all(b"Write-Output ('DONE_' + (2+3)); exit\r").unwrap();
+            drop(writer);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (ended, eof) = shell_event(&store, &rx, &mut screens, deadline, id);
+                if eof {
+                    assert_eq!(ended, id);
+                    assert!(!store.lock().unwrap().contains_key(id));
+                    assert!(String::from_utf8_lossy(&screens[id].output).contains("DONE_5"));
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn closing_one_shell_preserves_others_and_stops_readers() {
         let store = Store::default();
         let (tx, rx) = mpsc::channel();
@@ -420,6 +534,88 @@ use std::{
         std::fs::remove_dir(dir.parent().unwrap()).unwrap();
         std::fs::remove_dir(root).unwrap();
         assert!(output.contains("WB_CWD_OK"), "{output}");
+    }
+
+    #[test]
+    fn serial_interrupted_write_resumes_at_the_unwritten_suffix() {
+        struct Uart(Vec<u8>, bool);
+        impl Write for Uart {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if !self.0.is_empty() && !self.1 {
+                    self.1 = true;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.0.push(bytes[0]);
+                Ok(1)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut uart = Uart(Vec::new(), false);
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        write_all_serial(&mut uart, b"uart", &stop, deadline).unwrap();
+        assert_eq!(uart.0, b"uart");
+    }
+
+    #[test]
+    fn serial_interrupted_read_is_not_an_eof() {
+        struct Reader(u8);
+        impl Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[0] = b'x';
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let ch = Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(s) = body {
+                let _ = tx.send(s.trim_matches('"').to_owned());
+            }
+            Ok(())
+        });
+        let store = Store::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (session, reader) = serial_session(Reader(0), std::io::sink(), stop.clone());
+        let recorder = session.recorder.clone();
+        store.lock().unwrap().insert("uart".into(), session);
+        start_reader(reader, stop, ch, "uart".into(), store.clone(), true, recorder);
+        let timeout = Duration::from_secs(2);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), STANDARD.encode(b"x"));
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), "");
+        assert!(store.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn serial_short_writes_cannot_extend_the_deadline() {
+        struct SlowWriter(usize);
+        impl Write for SlowWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                thread::sleep(Duration::from_millis(100));
+                Ok(1)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut uart = SlowWriter(0);
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let err = write_all_serial(&mut uart, b"ab", &stop, deadline).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(uart.0, 1);
+        let expired = write_all_serial(&mut uart, b"c", &stop, deadline).unwrap_err();
+        assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(uart.0, 1);
     }
 
     #[test]

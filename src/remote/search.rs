@@ -1,4 +1,9 @@
-use super::{command_for, pipe::Pipe, process::closing, run_inner, HELPER};
+use super::{
+    command_for,
+    pipe::{wake_channel, Pipe, WakeReceiver, WakeSender},
+    process::closing,
+    run_inner, HELPER,
+};
 use crate::{error, unpack, valid};
 use serde_json::{json, Value};
 use std::{
@@ -176,8 +181,11 @@ impl Search {
         if closing() {
             return Err("工作台正在退出".into());
         }
+        if slot.as_ref().is_some_and(|queue| queue.wake.disconnected()) {
+            slot.take();
+        }
         let queue = slot.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel(SEARCH_QUEUE_LIMIT);
+            let (tx, rx) = wake_channel(SEARCH_QUEUE_LIMIT);
             let pool = pool.clone();
             thread::spawn(move || search_worker(pool, rx, idle, command));
             SearchQueue {
@@ -219,7 +227,7 @@ pub(super) fn clear_pool() {
 }
 
 pub(super) struct SearchQueue {
-    pub(super) wake: mpsc::SyncSender<()>,
+    pub(super) wake: WakeSender,
     pub(super) jobs: VecDeque<SearchJob>,
 }
 
@@ -236,7 +244,7 @@ impl SearchQueue {
                 .ok_or("搜索请求过多，请稍后重试")?;
             self.jobs.remove(index);
         } else {
-            self.wake.try_send(()).map_err(|_| "搜索请求已关闭")?;
+            self.wake.notify().map_err(|_| "搜索请求已关闭")?;
         }
         self.jobs.push_back(job);
         Ok(())
@@ -252,7 +260,7 @@ pub(super) struct SearchJob {
 
 pub(super) fn search_worker(
     pool: SearchPool,
-    rx: mpsc::Receiver<()>,
+    rx: WakeReceiver,
     idle: Duration,
     command: SearchCommand,
 ) {
@@ -319,11 +327,7 @@ impl SearchJob {
             let reused = cached.is_some();
             let mut pipe = match cached.take() {
                 Some(p) => p,
-                None => {
-                    let p = Pipe::spawn(command(host, HELPER.len(), "search-stream"))?;
-                    p.requests.send(HELPER.to_vec()).map_err(error)?;
-                    p
-                }
+                None => Pipe::with_helper(command(host, HELPER.len(), "search-stream"))?,
             };
             if closing() {
                 return Err("工作台正在退出".into());
