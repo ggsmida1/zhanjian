@@ -214,6 +214,9 @@ function installMock() {
         if (mock.externalLink && q.allowExternalLink)
           return {text:"echo linked", hash:"link", readonly:true, link:true, externalLink:mock.externalLink};
         if (mock.deleted === q.path) throw Error("文件不存在");
+        if (mock.fileMap && q.path in mock.fileMap) {
+          return { text: mock.fileMap[q.path], hash: mock.fileHash || "fixture-" + q.path };
+        }
         return {
           text: mock.longFile || "// " + q.root + " " + q.path + "\nint line2;\nint line3;\n",
           hash: mock.fileHash || "fixture",
@@ -296,7 +299,27 @@ function installMock() {
         }
         if (mock.gitHistory) return mock.gitHistory;
         return ["a".repeat(40) + "\t2026-10-01\tTest\tCommit " + q.path];
-      case "show": return mock.gitShow || "commit delta";
+      case "show":
+        if (q.full) {
+          if (mock.gitShowFullError) throw Error(mock.gitShowFullError);
+          if (typeof mock.gitShowFull === "function") return mock.gitShowFull(q);
+          if (mock.gitShowFull !== undefined) {
+            if (mock.gitShowFull && typeof mock.gitShowFull === "object" && !("original" in mock.gitShowFull)) {
+              const key = q.file || q.old || "";
+              if (key in mock.gitShowFull) return mock.gitShowFull[key];
+            } else {
+              return mock.gitShowFull;
+            }
+          }
+          const short = String(q.commit || "").slice(0, 8) || "commit";
+          return {
+            original: "line1\nold line\nline3\n",
+            modified: q.deleted ? "" : "line1\nnew line\nline3\n",
+            originalLabel: short + "^",
+            modifiedLabel: q.deleted ? "已删除" : short,
+          };
+        }
+        return mock.gitShow || "commit delta";
       case "blame":
         if (mock.failBlame) throw Error(mock.failBlame);
         if (mock.gitBlame) return mock.gitBlame;

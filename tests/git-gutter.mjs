@@ -32,3 +32,25 @@ test("a stale, truncated or incomplete hunk invalidates the whole set", () => {
     assert.deepEqual(ranges(patch, "one\ntwo\nthree"), []);
   }
 });
+
+test("relaxed mode matches shifted commit hunks and falls back to added lines", () => {
+  const patch = "@@ -2,3 +2,4 @@\n ctx1\n-old\n+newA\n+newB\n ctx2\n";
+  const shifted = ["extra1", "extra2", "ctx1", "newA", "newB", "ctx2"].join("\n");
+  const model = {
+    getLineCount: () => shifted.split("\n").length,
+    getLineContent: line => shifted.split("\n")[line - 1],
+  };
+  assert.deepEqual(sourceRanges(patch, model), []);
+  assert.deepEqual(sourceRanges(patch, model, { relaxed: true }), [
+    { line: 4, added: 2, deleted: 1 },
+  ]);
+
+  const contextChanged = ["header", "other1", "newA", "newB", "other2"].join("\n");
+  const model2 = {
+    getLineCount: () => contextChanged.split("\n").length,
+    getLineContent: line => contextChanged.split("\n")[line - 1],
+  };
+  assert.deepEqual(sourceRanges(patch, model2, { relaxed: true }), [
+    { line: 3, added: 2, deleted: 1 },
+  ]);
+});

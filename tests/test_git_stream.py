@@ -775,6 +775,45 @@ with host.git_write_guard(pathlib.Path(sys.argv[2])):
         self.assertEqual(deleted['original'], 'int a = 1;\nint b = 20;\nint c = 3;\n')
         self.assertEqual(deleted['modified'], '')
 
+    def test_commit_full_diff_handles_root_edit_rename_delete_and_binary(self):
+        self.git(self.root, 'init', '-q')
+        (self.root / 'a.c').write_text('int v = 1;\n', encoding='utf8', newline='\n')
+        self.git(self.root, 'add', 'a.c')
+        self.git(self.root, 'commit', '-qm', 'root')
+        root_rev = self.git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        # Root commit has no parent -> original empty with label '空文件'
+        root_full = self.call('show', commit=root_rev, file='a.c', full=True)
+        self.assertEqual(root_full['original'], '')
+        self.assertEqual(root_full['modified'], 'int v = 1;\n')
+        self.assertEqual(root_full['originalLabel'], '空文件')
+        self.assertEqual(root_full['modifiedLabel'], root_rev[:8])
+
+        # Edit + rename + add binary in second commit
+        (self.root / 'a.c').unlink()
+        (self.root / 'b.c').write_text('int v = 2;\n', encoding='utf8', newline='\n')
+        (self.root / 'blob.bin').write_bytes(b'\x00\x01\x02')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'rename and bin')
+        second_rev = self.git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        renamed = self.call('show', commit=second_rev, file='b.c', old='a.c', full=True)
+        self.assertEqual(renamed['original'], 'int v = 1;\n')
+        self.assertEqual(renamed['modified'], 'int v = 2;\n')
+        self.assertEqual(renamed['originalLabel'], f'{second_rev[:8]}^')
+        self.assertEqual(renamed['modifiedLabel'], second_rev[:8])
+        bin_err = self.call('show', commit=second_rev, file='blob.bin', full=True, error=True)
+        self.assertIn('二进制', bin_err)
+
+        # Delete in third commit
+        (self.root / 'b.c').unlink()
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'delete b')
+        third_rev = self.git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        removed = self.call('show', commit=third_rev, old='b.c', deleted=True, full=True)
+        self.assertEqual(removed['original'], 'int v = 2;\n')
+        self.assertEqual(removed['modified'], '')
+        self.assertEqual(removed['originalLabel'], f'{third_rev[:8]}^')
+        self.assertEqual(removed['modifiedLabel'], '已删除')
+
 
 class GitStatusDiagnostics(unittest.TestCase):
     def test_old_git_cannot_silently_ignore_read_only_status(self):

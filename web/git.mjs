@@ -29,20 +29,20 @@ export const commitRows = rows => rows.map(line => {
 });
 
 // The diffstat can abbreviate a path or combine both names of a rename.
-// Only the new-side patch header has the full path used by the working tree.
-function newSideName(raw) {
+// Only the patch header has the full paths used by Git and the working tree.
+function patchSideName(raw, prefix) {
   let path = raw.replace(/\t$/, "");
   if (path.startsWith('"')) {
     // Git uses C quoting. Skip octal escapes and other ambiguous encodings.
     try { path = JSON.parse(path); } catch { return null; }
   }
-  if (!path.startsWith("b/") || /[:\\\x00-\x1f\ufffd]/.test(path)) return null;
-  const name = path.slice(2);
+  if (!path.startsWith(prefix) || /[:\\\x00-\x1f\ufffd]/.test(path)) return null;
+  const name = path.slice(prefix.length);
   if (name.split("/").some(part => !part || part === "." || part === ".." || /^\.(git|repo)$/i.test(part))) return null;
   return name;
 }
 
-export function commitSources(text, repo) {
+function parseCommitBlocks(text, repo) {
   const blocks = [], stats = [];
   let block, previous = "", number = 0, header = false, special = false;
   for (const line of text.split(/\r\n?|\n/)) {
@@ -59,8 +59,18 @@ export function commitSources(text, repo) {
     } else if (header) {
       if (/^(?:index \S+|new (?:file )?mode) (?:160000|120000)$/.test(line)) special = true;
       if (line.startsWith("+++ ") && /^--- (?:"?a\/|\/dev\/null$)/.test(previous)) {
-        const name = newSideName(line.slice(4));
-        if (name && !special) block.path = repo === "." ? name : repo + "/" + name;
+        const oldRel = previous === "--- /dev/null" ? null : patchSideName(previous.slice(4), "a/");
+        const relPath = line === "+++ /dev/null" ? null : patchSideName(line.slice(4), "b/");
+        if (!special) {
+          if (oldRel) block.oldRel = oldRel;
+          if (relPath) {
+            block.relPath = relPath;
+            block.path = repo === "." ? relPath : repo + "/" + relPath;
+          } else if (oldRel && line === "+++ /dev/null") {
+            block.deleted = true;
+            block.displayPath = repo === "." ? oldRel : repo + "/" + oldRel;
+          }
+        }
       }
       if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line)) {
         block.hunk = number;
@@ -71,12 +81,28 @@ export function commitSources(text, repo) {
   }
   if (block) block.end = number;
   for (const [i, entry] of blocks.entries()) {
-    if (!entry.hunk) delete entry.path;
+    if (!entry.hunk) {
+      delete entry.path;
+      delete entry.relPath;
+      delete entry.oldRel;
+      delete entry.deleted;
+      delete entry.displayPath;
+    }
     // A truncated preview or custom stat format must not shift file associations.
     if (stats.length === blocks.length) entry.stat = stats[i];
   }
+  return blocks;
+}
+
+export function commitSources(text, repo) {
+  const blocks = parseCommitBlocks(text, repo);
   const files = blocks.filter(b => b.path);
   return files.length ? {blocks, files} : null;
+}
+
+export function commitDiffFiles(text, repo) {
+  const blocks = parseCommitBlocks(text, repo);
+  return blocks.filter(b => b.path || b.deleted);
 }
 
 export function matchAncestor(dirs, rawPath, isFolder = false) {

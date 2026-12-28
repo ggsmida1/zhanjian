@@ -1887,7 +1887,35 @@ def git_history(p, q):
     return [row for row in rows.split('\0') if row]
 
 
+def commit_full_diff(folder, q):
+    rev = q['commit']
+    if not isinstance(rev, str) or not COMMIT_ID.fullmatch(rev):
+        raise ValueError('提交号无效')
+    name = q.get('file') or q.get('name') or ''
+    old = q.get('old') or ''
+    deleted = q.get('deleted') is True
+    if name:
+        validate_file_name(name)
+    if old:
+        validate_file_name(old)
+    left_name = old or name
+    right_name = '' if deleted else name
+    if not left_name and not right_name:
+        raise ValueError('缺少要对比的文件路径')
+    orig_blob = read_git_blob(folder, f'{rev}^', left_name) if left_name else None
+    mod_blob = read_git_blob(folder, rev, right_name) if right_name else None
+    short = rev[:8]
+    return dict(
+        original=orig_blob or '',
+        modified=mod_blob or '',
+        originalLabel='空文件' if orig_blob is None else f'{short}^',
+        modifiedLabel='已删除' if mod_blob is None else short,
+    )
+
+
 def git_show(p, q):
+    if q.get('full') is True:
+        return commit_full_diff(p, q)
     file_name = q.get('file')
     if file_name is not None:
         validate_file_name(file_name)

@@ -1461,6 +1461,7 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
 .monaco-editor .margin-view-overlays .line-numbers.gitSourceNumber {
   color: var(--git-add-fg);
   background: var(--git-add-bg);
+  font-weight: 600;
 }
 .monaco-editor .gitSourceAdded { border-left: 3px solid var(--git-add-edge); }
 .monaco-editor .gitSourceDeleted::after,
@@ -1562,6 +1563,22 @@ aside:has(.gitSplit) { container: gitPane / inline-size; }
   color: var(--accent);
   background: var(--pick);
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+#crumb .crumbCommitFile {
+  gap: 4px;
+  padding: 0 7px;
+  min-height: 22px;
+  font-size: 12px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+#crumb .crumbCommitFile:hover {
+  border-color: var(--accent);
 }
 #crumb [data-action="toggleFullDiff"][aria-busy="true"] {
   color: var(--accent);

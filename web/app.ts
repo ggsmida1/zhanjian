@@ -152,7 +152,7 @@ diffHost.hidden = true;
 $("editor").append(editorHost, diffHost);
 let editorFontSize = Math.min(24, Math.max(11, Number(read("editorFontSize", 16)) || 16));
 let editorWordWrap = read("editorWordWrap", false) === true;
-let gitFullDiff = read("gitFullDiff", false) === true;
+let gitFullDiff = read("gitFullDiff", true) !== false;
 let diffEd = null;
 function getDiffEditor() {
   if (diffEd) return diffEd;
@@ -713,24 +713,51 @@ function renderCrumb(f) {
           fill +
           (f.diffOpts
             ? (f.fullDiffActive
-                ? '<span id="crumbGitNav" class="crumbGitNav">' +
+                ? (f.diffOpts.kind === "commit" && f.diffOpts.files?.length > 1
+                    ? btn(
+                        "switchCommitFile",
+                        f.diffOpts.index +
+                          1 +
+                          "/" +
+                          f.diffOpts.files.length +
+                          " · " +
+                          base(f.diffOpts.path),
+                        "ChevronDown",
+                        "crumbCommitFile",
+                        "切换本次提交中的文件 · " + f.diffOpts.path,
+                      )
+                    : "") +
+                  '<span id="crumbGitNav" class="crumbGitNav">' +
                   btn("prevGitDiff", "", "ChevronUp", "", "上一处差异 (Shift+Alt+F5)") +
-                  '<span class="crumbGitCount" title="当前对比范围">' +
-                  esc((f.fullDiff?.originalLabel || "旧版") + " ↔ " + (f.fullDiff?.modifiedLabel || "新版")) +
+                  '<span class="crumbGitCount" title="' +
+                  esc(
+                    f.diffOpts.kind === "commit" && f.diffOpts.path
+                      ? f.diffOpts.path + " · " + (f.fullDiff?.originalLabel || "旧版") + " ↔ " + (f.fullDiff?.modifiedLabel || "新版")
+                      : "当前对比范围",
+                  ) +
+                  '">' +
+                  esc(
+                    (f.diffOpts.kind === "commit" && f.diffOpts.files?.length === 1 && f.diffOpts.path
+                      ? base(f.diffOpts.path) + " · "
+                      : "") +
+                      (f.fullDiff?.originalLabel || "旧版") +
+                      " ↔ " +
+                      (f.fullDiff?.modifiedLabel || "新版"),
+                  ) +
                   "</span>" +
                   btn("nextGitDiff", "", "ChevronDown", "", "下一处差异 (Alt+F5)") +
                   "</span>"
                 : "") +
               btn(
                 "toggleFullDiff",
-                f.fullDiffLoading ? "加载全文…" : "对比全文",
+                f.fullDiffLoading ? "加载全文…" : f.fullDiffActive ? "全文对比" : "传统 Diff",
                 "FileDiff",
                 f.fullDiffActive ? "on" : "",
                 f.fullDiffLoading
                   ? "正在加载完整文件对比…"
                   : f.fullDiffActive
-                    ? "当前为单栏完整文件对比视图，点击切回差异片段"
-                    : "切换为单栏完整文件对比视图",
+                    ? "当前为全文内联对比（标红删除 / 标绿新增），点击切回传统 Git 差异"
+                    : "当前为传统 Git 差异片段，点击切换到全文内联对比",
               ).replace("<button ", '<button aria-pressed="' + (f.fullDiffActive ? "true" : "false") + '"' + (f.fullDiffLoading ? ' aria-busy="true"' : "") + " ")
             : "") +
           (f.source ? btn("gitSource", "转到源码", "ArrowUpRight", "accent",
@@ -738,10 +765,21 @@ function renderCrumb(f) {
           (!f.diffOpts && f.gutterHunks?.length
             ? '<span id="crumbGitNav" class="crumbGitNav">' +
               btn("prevGitChange", "", "ChevronUp", "", "上一处修改 (Shift+Alt+F5)") +
-              '<span id="crumbGitCount" class="crumbGitCount" title="当前文件工作区修改块">' +
+              '<span id="crumbGitCount" class="crumbGitCount" title="' +
+              esc(
+                f.gutter?.mode === "commit"
+                  ? "提交 " + (f.gutter.label || "") + " 的修改块"
+                  : f.gutter?.mode === "staged"
+                    ? "暂存区修改块"
+                    : "当前文件工作区修改块",
+              ) +
+              '">' +
               esc(gitHunkLabel(f)) +
               "</span>" +
               btn("nextGitChange", "", "ChevronDown", "", "下一处修改 (Alt+F5)") +
+              (f.gutter?.mode === "commit" || f.gutter?.mode === "staged"
+                ? btn("clearGitGutter", "", "X", "", "清除修改高亮")
+                : "") +
               "</span>"
             : "") +
           (f.m && !f.problem
@@ -1196,7 +1234,8 @@ async function save() {
     f.busy = false;
     gitPanel.editState(x);
     if (wrote) {
-      if (f.gutter && !f.m.isDisposed()) setSourceGutter(f, "");
+      if (f.gutter?.mode === "commit" || f.gutter?.mode === "staged") clearSourceGutter(f);
+      else if (f.gutter && !f.m.isDisposed()) setSourceGutter(f, "");
       if (x.git && pendingRead?.scan === x.git) nextTabRequest();
       if (x === w && (isGitShown() || x.host || x.git)) {
         if (!gitPanel.refreshFile(x, f.path)) gitPanel.scan(x);
@@ -1341,6 +1380,7 @@ const gitPopups = createGitPopups({
 const {
   gitHunkLabel,
   setSourceGutter,
+  clearSourceGutter,
   refreshSourceGutters,
   stepGitChange,
   syncSourceGutter,
@@ -1348,6 +1388,7 @@ const {
   openGitPopup,
   openOutline,
   pickCommitFile,
+  pickCommitDiffFile,
   refreshCheckoutTree,
   pickRepo,
   pickBranch,
@@ -1380,6 +1421,7 @@ const gitViews = createGitViews({
 });
 const {
   resolveFileRepo,
+  buildCommitDiffOpts,
   openFileCommit,
   openFileHistory,
   clearBlameDecorations,
@@ -1389,6 +1431,7 @@ const {
   gitSource,
   stepGitDiff,
   loadFullDiff,
+  switchCommitDiffFile,
   toggleFullDiff,
   preview,
 } = gitViews;
@@ -2317,6 +2360,12 @@ async function action(a, v = "", trigger = null) {
   if (a === "reload" && w.file?.path) return openFile(w.file.path, { force: true });
   if (a === "gitSource" && w.file?.source) return gitSource(w.file);
   if (a === "toggleFullDiff") return toggleFullDiff();
+  if (a === "switchCommitFile" && w.file?.diffOpts?.kind === "commit") return pickCommitDiffFile(w.file);
+  if (a === "chooseCommitDiffFile" && w.file?.diffOpts?.kind === "commit") {
+    closeGitPopup();
+    return switchCommitDiffFile(w, w.file, +v);
+  }
+  if (a === "clearGitGutter" && w.file) return clearSourceGutter(w.file);
   if (a === "prevGitDiff") return stepGitDiff(-1);
   if (a === "nextGitDiff") return stepGitDiff(1);
   if (a === "prevGitChange") return stepGitChange(-1);
@@ -2469,7 +2518,10 @@ async function action(a, v = "", trigger = null) {
       const repoLabel = h.repo === "." ? project(x) : h.repo;
       loading("提交 · " + id.slice(0, 8));
       const text = await g.reads.commit(h.repo, id, () => api(x, "show", h.repo, { commit: id }));
-      if (!stale()) preview(x, id.slice(0, 8) + " · " + repoLabel, text, seq, g, h.repo, commitSources(text, h.repo), {commit: id});
+      if (!stale()) {
+        const diffOpts = buildCommitDiffOpts(h.repo, id, text);
+        preview(x, id.slice(0, 8) + " · " + repoLabel, text, seq, g, h.repo, commitSources(text, h.repo), {commit: id}, false, diffOpts);
+      }
       return;
     }
     if (!r) return;

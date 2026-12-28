@@ -111,10 +111,12 @@ export function createGitPopups(deps: GitPopupsDeps) {
     if (!hunks?.length) return "";
     const line = ed.getPosition()?.lineNumber || 0;
     const idx = hunks.findIndex((h: any) => line >= h.line && line <= h.end);
-    return (idx >= 0 ? idx + 1 + "/" : "") + hunks.length + " 处修改";
+    const count = (idx >= 0 ? idx + 1 + "/" : "") + hunks.length + " 处修改";
+    const tag = f?.gutter?.label;
+    return tag ? tag + " · " + count : count;
   }
 
-  function setSourceGutter(f: any, diff: string): void {
+  function setSourceGutter(f: any, diff: string, options: { relaxed?: boolean } | null = null): void {
     const marks: monaco.editor.IModelDeltaDecoration[] = [];
     const hunks: Array<{ line: number; end: number; added: number; deleted: number }> = [];
     const model = f.m;
@@ -122,7 +124,11 @@ export function createGitPopups(deps: GitPopupsDeps) {
     const colors = gitOverviewColors();
     const lanes = monaco.editor.OverviewRulerLane;
     const prevCount = f.gutterHunks?.length || 0;
-    for (const { line, added, deleted } of sourceRanges(diff, model)) {
+    const mode = f.gutter?.mode;
+    const tag = f.gutter?.label || "";
+    const addPrefix = mode === "commit" ? "提交 " + tag + " 新增 " : mode === "staged" ? "暂存区新增 " : "工作区新增 ";
+    const delPrefix = mode === "commit" ? "提交 " + tag + " 删除 " : mode === "staged" ? "暂存区删除 " : "此处删除 ";
+    for (const { line, added, deleted } of sourceRanges(diff, model, options)) {
       const clamped = Math.min(line, model.getLineCount());
       const end = added ? line + added - 1 : clamped;
       const prev = hunks.at(-1);
@@ -140,7 +146,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
             stickiness,
             lineNumberClassName: "gitSourceNumber",
             linesDecorationsClassName: "gitSourceAdded",
-            linesDecorationsTooltip: "工作区新增 " + added + " 行",
+            linesDecorationsTooltip: addPrefix + added + " 行",
             overviewRuler: {
               color: colors.added,
               position: deleted ? lanes.Left : lanes.Full,
@@ -156,7 +162,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
           options: {
             stickiness,
             linesDecorationsClassName: tail ? "gitSourceDeletedEnd" : "gitSourceDeleted",
-            linesDecorationsTooltip: "此处删除 " + deleted + " 行",
+            linesDecorationsTooltip: delPrefix + deleted + " 行",
             overviewRuler: {
               color: colors.deleted,
               position: added ? lanes.Right : lanes.Full,
@@ -168,16 +174,27 @@ export function createGitPopups(deps: GitPopupsDeps) {
     }
     f.gutterIds = model.deltaDecorations(f.gutterIds || [], marks);
     f.gutterDiff = marks.length ? diff : "";
+    f.gutterOptions = marks.length ? options : null;
     f.gutterHunks = hunks;
     if (getWorkspace()?.file === f && (prevCount !== hunks.length || hunks.length > 0)) {
       renderCrumb(f);
     }
   }
 
+  function clearSourceGutter(f: any): void {
+    if (!f) return;
+    f.gutter = null;
+    f.gutterOptions = null;
+    if (f.m && !f.m.isDisposed?.()) setSourceGutter(f, "");
+    if (getWorkspace()?.file === f) renderCrumb(f);
+  }
+
   function refreshSourceGutters(): void {
     for (const x of workspaces.values()) {
       for (const f of x.tabs) {
-        if (f.gutterDiff && f.m && !f.m.isDisposed()) setSourceGutter(f, f.gutterDiff);
+        if (f.gutterDiff && f.m && !f.m.isDisposed()) {
+          setSourceGutter(f, f.gutterDiff, f.gutterOptions || null);
+        }
       }
     }
   }
@@ -213,9 +230,10 @@ export function createGitPopups(deps: GitPopupsDeps) {
   async function syncSourceGutter(
     x: any,
     f: any,
-    r: any = x.git?.repos.find((repo: any) => repo.path === f.gutter.repo),
+    r: any = x.git?.repos.find((repo: any) => repo.path === f.gutter?.repo),
   ): Promise<void> {
     const state = f.gutter;
+    if (!state || state.mode === "commit" || state.mode === "staged") return;
     const g = x.git;
     if (!r || r.path !== state.repo || g.stopped || r.loading || x.gitWrite || f.busy) return;
     if (r.error || r.warning) return setSourceGutter(f, "");
@@ -443,6 +461,44 @@ export function createGitPopups(deps: GitPopupsDeps) {
     render();
   }
 
+  function pickCommitDiffFile(f: any): void {
+    const w = getWorkspace();
+    const files = f?.diffOpts?.files;
+    if (!files?.length) return;
+    const pop = openGitPopup(
+      w,
+      w.git,
+      $("crumb")!.querySelector<HTMLElement>('[data-action="switchCommitFile"]'),
+      "切换本次提交中的文件",
+      f,
+      () => getActiveEditor().focus(),
+    );
+    if (!pop) return;
+    const { input, list } = pop;
+    function render() {
+      const term = input.value.trim().toLowerCase();
+      list.innerHTML =
+        files
+          .map((entry: any, i: number) => {
+            const fullPath = entry.path || entry.displayPath || entry.relPath || entry.oldRel || "";
+            if (!fullPath.toLowerCase().includes(term)) return "";
+            const sub = entry.deleted ? fullPath + " · 已删除" : fullPath;
+            return item(
+              "chooseCommitDiffFile",
+              base(fullPath),
+              sub,
+              i === f.diffOpts.index ? "Check" : "FileDiff",
+              i,
+              i === f.diffOpts.index ? "chosen" : "",
+            );
+          })
+          .join("") || cap("没有匹配的文件");
+      list.querySelector(".chosen")?.setAttribute("aria-current", "true");
+    }
+    input.oninput = render;
+    render();
+  }
+
   async function refreshCheckoutTree(
     x: any,
     belongs: (path: string, folder?: boolean) => boolean,
@@ -660,6 +716,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
     getGitPopup: () => gitPopup,
     gitHunkLabel,
     setSourceGutter,
+    clearSourceGutter,
     refreshSourceGutters,
     stepGitChange,
     syncSourceGutter,
@@ -667,6 +724,7 @@ export function createGitPopups(deps: GitPopupsDeps) {
     openGitPopup,
     openOutline,
     pickCommitFile,
+    pickCommitDiffFile,
     refreshCheckoutTree,
     pickRepo,
     pickBranch,

@@ -3882,3 +3882,140 @@ test("Unified 文件/Git/终端 docking: toggle bar, exact tab-slot insertion, i
     ["git", "files"],
   );
 });
+
+test("Git diff defaults to VS Code inline full-file view for worktree, staged & commits, toggles cleanly and paints source gutter on jump", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, get } = ui;
+  await open();
+
+  await p.evaluate(() => {
+    mock.gitDirs = ["."];
+    mock.gitStatus = {
+      ".": [{ state: "MM", name: "a.c", old: "" }],
+    };
+    mock.gitHistory = [
+      "4d08c241eb44fe5e6e2c03f83443fde0df78213d\t2026-12-28\tDev\tUpdate buildinfo and a.c",
+    ];
+    mock.gitDiff = [
+      "diff --git a/a.c b/a.c",
+      "--- a/a.c",
+      "+++ b/a.c",
+      "@@ -1,3 +1,3 @@",
+      " line1",
+      "-old line",
+      "+new line",
+      " line3",
+      "",
+    ].join("\n");
+    mock.gitFullDiff = {
+      original: "line1\nold line\nline3\n",
+      modified: "line1\nnew line\nline3\n",
+      originalLabel: "HEAD",
+      modifiedLabel: "工作区",
+    };
+    mock.gitShow = [
+      "commit 4d08c241eb44fe5e6e2c03f83443fde0df78213d",
+      "Author: Dev <dev@example.com>",
+      "Date:   Mon Dec 28 10:23:35 2026 +0800",
+      "",
+      "    Update buildinfo and a.c",
+      "---",
+      " a.c | 2 +-",
+      " b.c | 2 +-",
+      " 2 files changed, 2 insertions(+), 2 deletions(-)",
+      "",
+      "diff --git a/a.c b/a.c",
+      "--- a/a.c",
+      "+++ b/a.c",
+      "@@ -1,3 +1,3 @@",
+      " line1",
+      "-old line",
+      "+new line",
+      " line3",
+      "diff --git a/b.c b/b.c",
+      "--- a/b.c",
+      "+++ b/b.c",
+      "@@ -1,3 +1,3 @@",
+      " b1",
+      "-old b",
+      "+new b",
+      " b3",
+      "",
+    ].join("\n");
+    mock.gitShowFull = {
+      "a.c": {
+        original: "line1\nold line\nline3\n",
+        modified: "line1\nnew line\nline3\n",
+        originalLabel: "4d08c241^",
+        modifiedLabel: "4d08c241",
+      },
+      "b.c": {
+        original: "b1\nold b\nb3\n",
+        modified: "b1\nnew b\nb3\n",
+        originalLabel: "4d08c241^",
+        modifiedLabel: "4d08c241",
+      },
+    };
+    mock.fileMap = {
+      "a.c": "line1\nnew line\nline3\n",
+      "b.c": "b1\nnew b\nb3\n",
+    };
+  });
+
+  await scene(p, "git").click();
+  await p.locator('#gitList [data-action="recentCommit"]').first().waitFor({ state: "visible" });
+
+  // 1. Clicking a commit opens VS Code full-file inline diff BY DEFAULT + file switcher + toggle button
+  await p.locator('#gitList [data-action="recentCommit"]').first().click();
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-pressed"), "true");
+  const switcher = p.locator('#crumb [data-action="switchCommitFile"]');
+  await switcher.waitFor({ state: "visible" });
+  assert.ok((await switcher.innerText()).includes("1/2 · a.c"));
+
+  // 2. Switch to second file in the multi-file commit
+  await switcher.click();
+  await p.locator('#gitPopup [data-action="chooseCommitDiffFile"][data-value="1"]').click();
+  await p.waitForFunction(() =>
+    document.querySelector('#crumb [data-action="switchCommitFile"]')?.textContent?.includes("2/2 · b.c"),
+  );
+
+  // 3. Toggle to traditional Git patch view and back
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost").waitFor({ state: "hidden" });
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-pressed"), "false");
+  await click("toggleFullDiff");
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  assert.equal(await p.locator('#crumb [data-action="toggleFullDiff"]').getAttribute("aria-pressed"), "true");
+
+  // 4. Jump to source from commit preview -> paints green line number, green gutter bar, overview ruler & dismissable #crumbGitNav
+  await click("gitSource");
+  await p.locator(".line-numbers.gitSourceNumber").first().waitFor({ state: "visible" });
+  assert.deepEqual(await p.locator(".line-numbers.gitSourceNumber").allTextContents(), ["2"]);
+  const gutterInfo = await p.evaluate(() => {
+    const model = monaco.editor.getEditors()[0].getModel();
+    return model
+      .getAllDecorations()
+      .filter((d) => d.options.linesDecorationsClassName?.startsWith("gitSource"))
+      .map((d) => ({
+        line: d.range.startLineNumber,
+        cls: d.options.linesDecorationsClassName,
+        hasOverview: !!d.options.overviewRuler?.color,
+      }));
+  });
+  assert.ok(gutterInfo.some((d) => d.cls === "gitSourceAdded" && d.line === 2 && d.hasOverview));
+  assert.ok((await p.locator("#crumbGitCount").innerText()).includes("4d08c241"));
+
+  // 5. Clear commit highlight via × button in #crumbGitNav
+  await p.locator('#crumbGitNav [data-action="clearGitGutter"]').click();
+  assert.equal(await p.locator("#crumbGitNav").count(), 0);
+  await p.locator(".line-numbers.gitSourceNumber").waitFor({ state: "detached" });
+
+  // 6. Staged diff also defaults to full-file inline diff & paints source gutter on jump
+  await p.locator('#gitList [data-action="stage"]').first().click();
+  await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
+  await click("gitSource");
+  await p.locator(".line-numbers.gitSourceNumber").first().waitFor({ state: "visible" });
+  assert.deepEqual(await p.locator(".line-numbers.gitSourceNumber").allTextContents(), ["2"]);
+  assert.ok((await p.locator("#crumbGitCount").innerText()).includes("已暂存"));
+});

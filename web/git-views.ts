@@ -1,6 +1,6 @@
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
 import { $, base, btn, cap, esc, fill, item, put } from "./dom.ts";
-import { commitSources, matchAncestor } from "./git.mjs";
+import { commitDiffFiles, commitSources, matchAncestor } from "./git.mjs";
 import { patchTarget } from "./git-popups.ts";
 import { api } from "./ipc.ts";
 
@@ -36,7 +36,7 @@ export interface GitViewsDeps {
     restoreFocus?: (() => void) | null,
   ) => any;
   pickCommitFile: (f: any) => void;
-  setSourceGutter: (f: any, diff: string) => void;
+  setSourceGutter: (f: any, diff: string, options?: { relaxed?: boolean } | null) => void;
   syncSourceGutter: (x: any, f: any, r?: any) => Promise<void>;
   disposeFullDiff: (f: any) => void;
   forgetFile: (f: any) => void;
@@ -99,6 +99,46 @@ export function createGitViews(deps: GitViewsDeps) {
     return { repoPath, relFile };
   }
 
+  function buildCommitDiffOpts(
+    repoPath: string,
+    commitId: string,
+    text: string,
+    preferredRelFile: string | null = null,
+  ): any {
+    const files = commitDiffFiles(text, repoPath);
+    if (!files.length) return null;
+    let index = 0;
+    if (preferredRelFile) {
+      const hit = files.findIndex(
+        (b: any) => b.relPath === preferredRelFile || b.oldRel === preferredRelFile,
+      );
+      if (hit >= 0) index = hit;
+    }
+    const cur = files[index];
+    return {
+      kind: "commit",
+      repo: repoPath,
+      commit: commitId,
+      files,
+      index,
+      name: cur.relPath || "",
+      old: cur.oldRel || "",
+      deleted: !!cur.deleted,
+      path: cur.path || cur.displayPath || cur.relPath || cur.oldRel || "",
+    };
+  }
+
+  function extractBlockPatch(
+    model: monaco.editor.ITextModel,
+    block: { hunk?: number; end?: number } | null,
+  ): string {
+    if (!block?.hunk) return model.getValue();
+    const end = Math.min(block.end || model.getLineCount(), model.getLineCount());
+    const lines: string[] = [];
+    for (let i = block.hunk; i <= end; i++) lines.push(model.getLineContent(i));
+    return lines.join("\n");
+  }
+
   async function openFileCommit(
     x: any,
     repoPath: string,
@@ -113,9 +153,19 @@ export function createGitViews(deps: GitViewsDeps) {
     const payload = relFile ? { commit: commitId, file: relFile } : { commit: commitId };
     const text = await api(x, "show", repoPath, payload);
     if (x !== getWorkspace() || seq !== getTabSeq()) return;
-    preview(x, label, text, seq, x.git, repoPath, commitSources(text, repoPath), {
-      commit: commitId,
-    });
+    const diffOpts = buildCommitDiffOpts(repoPath, commitId, text, relFile);
+    preview(
+      x,
+      label,
+      text,
+      seq,
+      x.git,
+      repoPath,
+      commitSources(text, repoPath),
+      { commit: commitId },
+      false,
+      diffOpts,
+    );
   }
 
   async function openFileHistory(x: any, f: any, button: HTMLElement | null): Promise<void> {
@@ -369,18 +419,27 @@ export function createGitViews(deps: GitViewsDeps) {
     const { files, blocks, staged } = f.source;
     let block = picked;
     if (files && !block) {
-      block = blocks.find(
-        (b: any) => b.stat === cursor || (cursor >= b.start && cursor <= b.end),
-      );
-      if (block && !block.path) {
-        notify("此项没有可跳转的文本源码");
-        return;
+      if (inFullDiff && f.diffOpts?.kind === "commit") {
+        const active = f.diffOpts.files?.[f.diffOpts.index];
+        if (active?.deleted || !active?.path) {
+          notify("该文件在此提交中已删除，工作区无对应源码");
+          return;
+        }
+        block = active;
+      } else {
+        block = blocks.find(
+          (b: any) => b.stat === cursor || (cursor >= b.start && cursor <= b.end),
+        );
+        if (block && !block.path) {
+          notify("此项没有可跳转的文本源码");
+          return;
+        }
+        if (!block && files.length > 1) {
+          pickCommitFile(f);
+          return;
+        }
+        block ??= files[0];
       }
-      if (!block && files.length > 1) {
-        pickCommitFile(f);
-        return;
-      }
-      block ??= files[0];
     }
     const path = block?.path || f.source.path;
     const target = inFullDiff
@@ -416,9 +475,33 @@ export function createGitViews(deps: GitViewsDeps) {
       return;
     }
     if (!files && !staged) {
-      curW.file.gutter = { repo: f.repo, name: f.gitMark.name, version: f.source.version };
+      curW.file.gutter = {
+        mode: "worktree",
+        repo: f.repo,
+        name: f.gitMark.name,
+        version: f.source.version,
+      };
       setSourceGutter(curW.file, f.m.getValue());
       syncSourceGutter(curW, curW.file);
+    } else if (!files && staged) {
+      curW.file.gutter = {
+        mode: "staged",
+        repo: f.repo,
+        name: f.gitMark?.name || "",
+        label: "已暂存",
+      };
+      setSourceGutter(curW.file, f.m.getValue(), { relaxed: true });
+    } else if (files && block) {
+      const blockPatch = extractBlockPatch(f.m, block);
+      const shortId = f.gitMark?.commit ? f.gitMark.commit.slice(0, 8) : "提交";
+      curW.file.gutter = {
+        mode: "commit",
+        repo: f.repo,
+        name: block.relPath || "",
+        commit: f.gitMark?.commit || "",
+        label: shortId,
+      };
+      setSourceGutter(curW.file, blockPatch, { relaxed: true });
     }
     if (
       expected !== null &&
@@ -461,20 +544,32 @@ export function createGitViews(deps: GitViewsDeps) {
       f.fullDiffLoading = true;
       if (getWorkspace() === x && x.file === f) renderCrumb(f);
       try {
-        const data = await api(x, "diff", opts.repo, {
-          stage: opts.stage,
-          name: opts.name,
-          old: opts.old,
-          state: opts.state,
-          full: true,
-        });
+        const isCommit = opts.kind === "commit";
+        const data = isCommit
+          ? await api(x, "show", opts.repo, {
+              commit: opts.commit,
+              file: opts.name || undefined,
+              old: opts.old || undefined,
+              deleted: opts.deleted || undefined,
+              full: true,
+            })
+          : await api(x, "diff", opts.repo, {
+              stage: opts.stage,
+              name: opts.name,
+              old: opts.old,
+              state: opts.state,
+              full: true,
+            });
         if (x !== getWorkspace() || !x.tabs.includes(f) || f.fullDiffSeq !== seq) return;
         const lang = langForPath(opts.path);
+        const shortId = isCommit ? opts.commit.slice(0, 8) : "";
         f.fullDiff = {
           original: monaco.editor.createModel(String(data?.original ?? ""), lang),
           modified: monaco.editor.createModel(String(data?.modified ?? ""), lang),
-          originalLabel: data?.originalLabel || (opts.stage ? "HEAD" : "暂存区"),
-          modifiedLabel: data?.modifiedLabel || (opts.stage ? "暂存区" : "工作区"),
+          originalLabel:
+            data?.originalLabel || (isCommit ? shortId + "^" : opts.stage ? "HEAD" : "暂存区"),
+          modifiedLabel:
+            data?.modifiedLabel || (isCommit ? shortId : opts.stage ? "暂存区" : "工作区"),
         };
       } finally {
         if (f.fullDiffSeq === seq) {
@@ -489,12 +584,42 @@ export function createGitViews(deps: GitViewsDeps) {
     if (curW === x && curW.file === f) {
       showFile(f);
       const mod = getDiffEd()!.getModifiedEditor();
-      const firstHunkLine = targetLine || patchTarget(f.m, 1)?.line || 1;
+      const activeBlock = opts.kind === "commit" ? opts.files?.[opts.index] : null;
+      const firstHunkLine = targetLine || patchTarget(f.m, 1, activeBlock)?.line || 1;
       const pos = f.fullDiff.modified.validatePosition({ lineNumber: firstHunkLine, column: 1 });
       mod.setPosition(pos);
       mod.revealPositionInCenter(pos);
       mod.focus();
       footer();
+    }
+  }
+
+  async function switchCommitDiffFile(x: any, f: any, nextIndex: number): Promise<void> {
+    const opts = f?.diffOpts;
+    if (!x || !opts || opts.kind !== "commit") return;
+    const entry = opts.files?.[nextIndex];
+    if (!entry || nextIndex === opts.index) return;
+    opts.index = nextIndex;
+    opts.name = entry.relPath || "";
+    opts.old = entry.oldRel || "";
+    opts.deleted = !!entry.deleted;
+    opts.path = entry.path || entry.displayPath || entry.relPath || entry.oldRel || "";
+    disposeFullDiff(f);
+    f.fullDiffView = null;
+    f.fullDiffLoading = false;
+    try {
+      await loadFullDiff(x, f);
+    } catch (err: any) {
+      f.fullDiffActive = false;
+      if (getWorkspace() === x && x.file === f) {
+        showFile(f);
+        if (entry.hunk || entry.start) {
+          const pos = f.m.validatePosition({ lineNumber: entry.hunk || entry.start, column: 1 });
+          ed.setPosition(pos);
+          ed.revealPositionInCenter(pos);
+        }
+        notify("该文件无法全文对比，已切回传统差异：" + (err?.message || err));
+      }
     }
   }
 
@@ -507,12 +632,38 @@ export function createGitViews(deps: GitViewsDeps) {
       put("gitFullDiff", false);
       f.fullDiffActive = false;
       showFile(f);
+      if (f.diffOpts.kind === "commit") {
+        const active = f.diffOpts.files?.[f.diffOpts.index];
+        if (active && (active.hunk || active.start)) {
+          const pos = f.m.validatePosition({ lineNumber: active.hunk || active.start, column: 1 });
+          ed.setPosition(pos);
+          ed.revealPositionInCenter(pos);
+        }
+      }
       ed.focus();
       return;
     }
     setGitFullDiff(true);
     put("gitFullDiff", true);
-    const targetLine = patchTarget(f.m, ed.getPosition()?.lineNumber || 1)?.line || 0;
+    const cursor = ed.getPosition()?.lineNumber || 1;
+    let activeBlock: any = null;
+    if (f.diffOpts.kind === "commit" && f.diffOpts.files?.length) {
+      const idx = f.diffOpts.files.findIndex(
+        (b: any) => b.stat === cursor || (cursor >= b.start && cursor <= b.end),
+      );
+      if (idx >= 0 && idx !== f.diffOpts.index) {
+        const entry = f.diffOpts.files[idx];
+        f.diffOpts.index = idx;
+        f.diffOpts.name = entry.relPath || "";
+        f.diffOpts.old = entry.oldRel || "";
+        f.diffOpts.deleted = !!entry.deleted;
+        f.diffOpts.path = entry.path || entry.displayPath || entry.relPath || entry.oldRel || "";
+        disposeFullDiff(f);
+        f.fullDiffView = null;
+      }
+      activeBlock = f.diffOpts.files[f.diffOpts.index];
+    }
+    const targetLine = patchTarget(f.m, cursor, activeBlock)?.line || 0;
     try {
       await loadFullDiff(w, f, targetLine);
     } catch (err: any) {
@@ -584,6 +735,7 @@ export function createGitViews(deps: GitViewsDeps) {
 
   return {
     resolveFileRepo,
+    buildCommitDiffOpts,
     openFileCommit,
     openFileHistory,
     clearBlameDecorations,
@@ -593,6 +745,7 @@ export function createGitViews(deps: GitViewsDeps) {
     gitSource,
     stepGitDiff,
     loadFullDiff,
+    switchCommitDiffFile,
     toggleFullDiff,
     preview,
   };
