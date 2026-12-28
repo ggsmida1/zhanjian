@@ -187,7 +187,11 @@ export function nameKeys(list: HTMLElement, selector = "button"): void {
     query = next;
     missed = !match;
     clearTimeout(timer);
-    hint = list.parentElement?.querySelector<HTMLElement>(".nameHint") || null;
+    hint =
+      list.parentElement?.querySelector<HTMLElement>(".nameHint") ||
+      (list.id === "list"
+        ? list.ownerDocument.querySelector<HTMLElement>('.dockStrip[data-drag="files"] .nameHint, .floatTitle .nameHint')
+        : null);
     if (hint) {
       hint.textContent = match ? next : list.id === "folders" ? "本页未匹配 · " + next : "未匹配";
     }

@@ -244,7 +244,7 @@ test('existing graphite users get a black editor and a loaded code font on resta
     return {
       bg: getComputedStyle(document.querySelector('.monaco-editor-background')).backgroundColor,
       edge: getComputedStyle(document.querySelector('#sidebar')).borderRightColor,
-      ui: getComputedStyle(document.querySelector('#panel .fileHeading')).fontFamily,
+      ui: getComputedStyle(document.querySelector('.dockStrip[data-drag="files"]')).fontFamily,
       font: code.fontFamily, size: code.fontSize,
       loaded: [...document.fonts].filter(face=>face.status === 'loaded').map(face=>[
         face.family.replaceAll('"',''), face.weight === 'normal' ? '400' : face.weight

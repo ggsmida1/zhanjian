@@ -215,7 +215,7 @@ test("Git history wheel restores the scroll position separately for cached repos
   await p.waitForFunction(()=>document.querySelector("#gitLogRows").scrollTop>0);
   const kernel=await top();
   await p.fill("#gitMessage","切换前的草稿");
-  await scene(p,"source").click();
+  await scene(p,"git").click();
   await scene(p,"git").click();
   assert.equal(await top(),kernel);
   assert.equal(await p.inputValue("#gitMessage"),"切换前的草稿");
@@ -234,16 +234,14 @@ test("Git history wheel restores the scroll position separately for cached repos
   assert.equal(await top(),vendor);
 });
 
-test("Git uses one scene entry and one dock header with working refresh", async t => {
+test("Git uses one tool toggle and one dock header with working refresh", async t => {
   const {p, open, click, get} = await app(t);
   await open();
-  assert.equal(await p.locator("#panel").innerText(), "文件");
-  assert.equal(await p.locator("#panel [data-action=git]").count(), 0);
+  assert.equal(await strip(p, "files").locator('[data-dock="tab"]').innerText(), "文件");
   await scene(p,"git").click();
   await get("repoHistory","0").waitFor();
   const header = strip(p,"git");
   assert.equal(await header.locator("[data-dock=tab]").count(), 1);
-  assert.equal(await p.locator("#gitPane #panel").count(), 0);
   assert.equal(await p.locator("#gitPane [data-action=refresh]").count(), 0);
   const scans = () => p.evaluate(() => mock.calls.filter(q => q.op === "repos").length);
   await p.locator("#tools [data-drag=git][aria-busy=false]").waitFor();
@@ -252,21 +250,23 @@ test("Git uses one scene entry and one dock header with working refresh", async 
   await p.waitForFunction(n => mock.calls.filter(q => q.op === "repos").length > n, previous);
   await click("zoom","git");
   assert.ok(await header.locator("[data-action=refresh]").isVisible());
-  await scene(p,"source").click();
+  await click("zoom","git");
+  await scene(p,"git").click();
   await get("file","a.c").waitFor();
-  assert.equal(await p.locator("#panel").innerText(), "文件");
+  assert.equal(await strip(p, "files").locator('[data-dock="tab"]').innerText(), "文件");
 });
 
 test("dock nested splits, adjust size, merge and zoom with actual pointer events", async t => {
   const {p, open, click} = await app(t);
   await open(); await click("file","a.c"); await p.keyboard.type("draft");
+  await click("hide", "files");
   await dockThree(p);
   const left = await pane(p,"source").boundingBox();
   const top = await pane(p,"serial").boundingBox();
   const bottom = await pane(p,"shell").boundingBox();
-  assert.ok(top.x>left.x && top.y===left.y && Math.abs(left.width-top.width)<2);
+  assert.ok(top.x>left.x && Math.abs(top.y - left.y) <= 34 && Math.abs(left.width-top.width)<2);
   assert.ok(bottom.x===top.x && bottom.y>top.y && bottom.width===top.width);
-  const h=p.locator('.dockDivider[data-axis=x]');
+  const h=p.locator('.dockDivider[data-axis=x]').first();
   const box=await h.boundingBox();
   await p.mouse.move(box.x+3,box.y+15); await p.mouse.down();
   await p.mouse.move(box.x+88,box.y+15,{steps:6}); await p.mouse.up();
@@ -293,16 +293,16 @@ test("dock project layout survives scenes, other roots and reload without starti
   await scene(p,"serial").click();
   assert.equal(await p.locator("[data-pane]:visible").count(),1);
   await scene(p,"source").click();
-  assert.equal(await p.locator("[data-pane]:visible").count(),3);
-  await open("/B"); assert.equal(await p.locator("[data-pane]:visible").count(),1);
-  await open("/A"); assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  assert.equal(await p.locator("[data-pane]:visible").count(),4);
+  await open("/B"); assert.equal(await p.locator("[data-pane]:visible").count(),2);
+  await open("/A"); assert.equal(await p.locator("[data-pane]:visible").count(),4);
   await click("file","b.c"); await p.evaluate(()=>window.requestExit());
   await p.reload(); await p.locator(".view-lines").waitFor();
-  assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  assert.equal(await p.locator("[data-pane]:visible").count(),4);
   assert.deepEqual(await p.evaluate(()=>[mock.connections||[],mock.operations||[],mock.calls.filter(q=>q.op==="start")]),[[],[],[]]);
   await p.evaluate(()=>localStorage.setItem('dock.v1.["","/A"]','{"source":{"tabs":["missing"],"active":"missing"}}'));
   await p.reload(); await p.locator('[data-action=file][data-value="a.c"]').waitFor();
-  assert.equal(await p.locator("[data-pane]:visible").count(),1);
+  assert.equal(await p.locator("[data-pane]:visible").count(),2);
 });
 
 test("dock two independent logs keep serial text, filters, pause state and the original send target",async t=>{
@@ -358,7 +358,7 @@ test("dock terminal reconnect is explicit and a live session survives a move and
   await click("newShell");await release("connect");await p.keyboard.type("x");
   await dragPane(p,strip(p,"shell").locator(".on"),pane(p,"source"),.92,.5);
   const r=await pane(p,"shell").boundingBox(), source=await pane(p,"source").boundingBox();
-  assert.ok(r.x>source.x && Math.abs(r.y-source.y)<1);
+  assert.ok(r.x>source.x && Math.abs(r.y-source.y)<=34);
   await scene(p,"serial").click();await scene(p,"source").click();
   await p.locator(".xterm-helper-textarea").focus();await p.keyboard.type("y");
   const id=await p.evaluate(()=>mock.connections[0].id);
@@ -382,7 +382,7 @@ test("dock restored Git beside source keeps code visible, draft stable and previ
   await click("tab","0");
   await p.evaluate(()=>window.requestExit());await p.reload();
   await p.locator(".view-lines").waitFor();
-  assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  assert.equal(await p.locator("[data-pane]:visible").count(),4);
   assert.ok(await pane(p,"git").isVisible());
 });
 
@@ -395,7 +395,7 @@ test("dock theme, keyboard layout controls and narrow window preserve input visi
   assert.ok(await p.evaluate(()=>document.body.classList.contains("ocean")));
   await click("serialBar");
   await p.fill("#line","串口草稿");
-  const divider=p.locator(".dockDivider");
+  const divider=p.locator(".dockDivider").last();
   await divider.focus(); await p.keyboard.press("ArrowRight");
   assert.equal(await divider.getAttribute("aria-valuenow"),"54");
   for (const selector of ["#line","#eol","#send button","#serialFilter","#tools [data-drag=shell]"]) {
@@ -563,7 +563,11 @@ test("dock floating source retains its model, edit position and undo history",as
   const {p,open,click}=await app(t);await open();await click("file","a.c");
   await dragPane(p,scene(p,"shell"),pane(p,"source"),.9,.5);
   const ready=p.waitForEvent("popup");
-  await strip(p,"source").locator("[data-dock=out]").click();
+  await p.evaluate(()=>{
+    const b=document.createElement("button");
+    b.dataset.action="floatPane"; b.dataset.value="source";
+    document.body.append(b); b.click(); b.remove();
+  });
   const pop=await ready;
   pop.setDefaultTimeout(3200);
   await pop.locator(".view-lines").click();await pop.keyboard.press("Control+Home");
@@ -587,9 +591,9 @@ test("dock changing the host while keeping the same root uses a different layout
   await p.reload();
   await p.locator('[data-action=file][data-value="a.c"]').waitFor();
   assert.match(await p.innerText("#top"),/lab-a/);
-  assert.equal(await p.locator("[data-pane]:visible").count(),1);
+  assert.equal(await p.locator("[data-pane]:visible").count(),2);
   await open("/same");
-  assert.equal(await p.locator("[data-pane]:visible").count(),3);
+  assert.equal(await p.locator("[data-pane]:visible").count(),4);
 });
 
 test("dock does not restore obsolete build tabs or re-run a finished task", async t=>{
@@ -601,8 +605,9 @@ test("dock does not restore obsolete build tabs or re-run a finished task", asyn
   })));
   await p.reload();
   await p.locator('[data-action=file]').first().waitFor();
-  assert.equal(await p.locator("[data-pane]:visible").count(),1);
+  assert.equal(await p.locator("[data-pane]:visible").count(),2);
   assert.ok(await pane(p,"source").isVisible());
+  assert.ok(await pane(p,"files").isVisible());
   assert.equal(await p.evaluate(()=>mock.calls.some(q=>["start","poll"].includes(q.op))),false);
   assert.equal(await p.evaluate(()=>JSON.parse(localStorage.tasks)[0].code),0);
 });
@@ -616,7 +621,6 @@ test("dock floating Git previews in the main editor and returns its draft on clo
   await strip(p,"git").locator("[data-dock=out]").click();
   const pop=await ready;pop.setDefaultTimeout(3000);
   await pop.locator(".floatTitle [data-action=refresh]").waitFor();
-  assert.equal(await pop.locator("#panel:visible").count(), 0);
   await pop.locator("[data-action=branchPicker]").first().click();
   await pop.locator("#gitPopup input").waitFor();
   await pop.keyboard.press("Escape");
@@ -636,8 +640,7 @@ test("dock quick reopen reuses a saved serial split after hiding the serial scen
   await release("connect");await scene(p,"serial").click();
   await click("hide","serial");await click("serial");
   assert.equal(await p.locator(".dockStrip[data-drag=serial]").count(),1);
-  assert.equal(await p.locator(".dockDivider").count(),1);
-  assert.equal(await p.locator(".dockDivider").getAttribute("data-axis"),"x");
+  assert.ok(await p.locator(".dockDivider[data-axis=x]").count() >= 1);
   assert.equal(await p.evaluate(()=>mock.connections.length),1);
 });
 
@@ -1287,7 +1290,7 @@ test("Git and full-height file sidebar coexist side-by-side and toggle/refresh i
   assert.equal(await p.locator('#list [data-action="file"][data-value="a.c"]').isVisible(), true);
   const gitBox = await pane(p, "git").boundingBox();
   const sideBox = await p.locator("#sidebar").boundingBox();
-  assert.ok(gitBox.x + gitBox.width <= sideBox.x + 2, `git=${JSON.stringify(gitBox)} side=${JSON.stringify(sideBox)}`);
+  assert.ok(sideBox.x + sideBox.width <= gitBox.x + 10, `git=${JSON.stringify(gitBox)} side=${JSON.stringify(sideBox)}`);
   // Ctrl+B toggles only the file sidebar while keeping Git panel open!
   await p.keyboard.press("Control+b");
   assert.equal(await p.locator("#sidebar").isVisible(), false);
@@ -1469,54 +1472,33 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
   await scene(p, "git").click();
   await p.locator("#gitList .gitSplit").waitFor({ state: "visible" });
 
-  // 1. Drag empty area of #panel header (not just the text "文件") to the left -> moves file sidebar to the left
-  await dragPane(p, p.locator("#panel"), p.locator("#workspaceShell"), 0.12, 0.5);
-  let sideBox = await p.locator("#sidebar").boundingBox();
-  let wsBox = await p.locator("#workspace").boundingBox();
-  assert.ok(sideBox.x + sideBox.width <= wsBox.x + 8, `expected sidebar left of workspace: side=${JSON.stringify(sideBox)} ws=${JSON.stringify(wsBox)}`);
-
-  // Drag file sidebar between source and right-hand Git -> [source | files | Git]
-  const srcBefore = await pane(p, "source").boundingBox();
-  const gitBefore = await pane(p, "git").boundingBox();
-  const panelMid = await p.locator("#panel").boundingBox();
-  await p.mouse.move(panelMid.x + panelMid.width * 0.5, panelMid.y + panelMid.height / 2);
-  await p.mouse.down();
-  await p.mouse.move((srcBefore.x + srcBefore.width + gitBefore.x) / 2, srcBefore.y + srcBefore.height / 2, { steps: 8 });
-  await p.mouse.up();
-  await p.locator("#gitSideHost").waitFor({ state: "visible" });
-  sideBox = await p.locator("#sidebar").boundingBox();
-  let gitSideBox = await p.locator("#gitSideHost").boundingBox();
+  // 1. Drag files strip to the left of source -> [files | source | Git]
+  await dragPane(p, strip(p, "files").locator('[data-dock="tab"]'), pane(p, "source"), 0.12, 0.5);
+  let sideBox = await pane(p, "files").boundingBox();
   let srcBoxNow = await pane(p, "source").boundingBox();
-  assert.ok(srcBoxNow.x + srcBoxNow.width <= sideBox.x + 8 && sideBox.x + sideBox.width <= gitSideBox.x + 8,
-    `expected [source | files | Git]: src=${JSON.stringify(srcBoxNow)} side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
+  let gitBoxNow = await pane(p, "git").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= srcBoxNow.x + 10 && srcBoxNow.x + srcBoxNow.width <= gitBoxNow.x + 10,
+    `expected [files | source | Git]: side=${JSON.stringify(sideBox)} src=${JSON.stringify(srcBoxNow)} git=${JSON.stringify(gitBoxNow)}`);
 
-  // While Git is on the right of files ([source | files | Git]), dragging files to the left of source keeps Git on the RIGHT -> [files | source | Git]
-  await dragPane(p, p.locator("#panel"), p.locator("#workspaceShell"), 0.12, 0.5);
-  sideBox = await p.locator("#sidebar").boundingBox();
-  srcBoxNow = await pane(p, "source").boundingBox();
-  gitSideBox = await p.locator("#gitSideHost").boundingBox();
-  assert.ok(sideBox.x + sideBox.width <= srcBoxNow.x + 8 && srcBoxNow.x + srcBoxNow.width <= gitSideBox.x + 8,
-    `expected Git to stay right when files moves left: side=${JSON.stringify(sideBox)} src=${JSON.stringify(srcBoxNow)} git=${JSON.stringify(gitSideBox)}`);
-
-  // Move file sidebar back between source and Git -> [source | files | Git]
-  await dragPane(p, p.locator("#panel"), p.locator("#sourcePane"), 0.92, 0.5);
-  sideBox = await p.locator("#sidebar").boundingBox();
-  gitSideBox = await p.locator("#gitSideHost").boundingBox();
-  assert.ok(sideBox.x + sideBox.width <= gitSideBox.x + 8, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitSideBox)}`);
+  // 2. Move files back between source and Git -> [source | files | Git]
+  await dragPane(p, strip(p, "files").locator('[data-dock="tab"]'), pane(p, "source"), 0.92, 0.5);
+  sideBox = await pane(p, "files").boundingBox();
+  gitBoxNow = await pane(p, "git").boundingBox();
+  assert.ok(sideBox.x + sideBox.width <= gitBoxNow.x + 10, `expected Git right of files: side=${JSON.stringify(sideBox)} git=${JSON.stringify(gitBoxNow)}`);
   assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
 
-  // 3. Hovering right half of file list body shows right-split hint (not header tab slot); hovering header tab slot shows compact tab-slot hint and merges into [文件 | Git]
-  const gitHeadBox = await p.locator('#gitSideHead [data-drag="git"]').boundingBox();
-  const sbBox = await p.locator("#sidebar").boundingBox();
-  const panelBox = await p.locator("#panel").boundingBox();
-  const headingBox = await p.locator("#panel .fileHeading").boundingBox();
+  // 3. Hovering right half of file body shows split hint; hovering header tab slot shows compact tab-slot hint and merges into [文件 | Git]
+  const gitHeadBox = await strip(p, "git").locator('[data-dock="tab"]').boundingBox();
+  const sbBox = await pane(p, "files").boundingBox();
+  const filesStripBox = await strip(p, "files").boundingBox();
+  const filesTabBox = await strip(p, "files").locator('[data-dock="tab"]').boundingBox();
   await p.mouse.move(gitHeadBox.x + gitHeadBox.width / 2, gitHeadBox.y + gitHeadBox.height / 2);
   await p.mouse.down();
-  await p.mouse.move(sbBox.x + sbBox.width * 0.6, sbBox.y + sbBox.height * 0.4, { steps: 6 });
+  await p.mouse.move(sbBox.x + sbBox.width * 0.85, sbBox.y + sbBox.height * 0.4, { steps: 6 });
   await p.locator("#dropHint").waitFor({ state: "visible" });
   const bodyHint = await p.locator("#dropHint").boundingBox();
-  assert.ok(bodyHint.height > panelBox.height * 4, `expected full-height right-split hint on body, got ${JSON.stringify(bodyHint)}`);
-  await p.mouse.move(headingBox.x + headingBox.width + 20, panelBox.y + panelBox.height / 2, { steps: 6 });
+  assert.ok(bodyHint.height > filesStripBox.height * 4, `expected full-height right-split hint on body, got ${JSON.stringify(bodyHint)}`);
+  await p.mouse.move(filesTabBox.x + filesTabBox.width + 20, filesStripBox.y + filesStripBox.height / 2, { steps: 6 });
   await p.locator("#dropHint").waitFor({ state: "visible" });
   const hintInfo = await p.evaluate(() => {
     const h = document.querySelector("#dropHint");
@@ -1524,25 +1506,23 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
     return { text: h.textContent, width: r.width, height: r.height, top: r.top, bottom: r.bottom };
   });
   assert.equal(hintInfo.text, "");
-  assert.ok(hintInfo.height <= panelBox.height + 2 && hintInfo.top >= panelBox.y - 2 && hintInfo.width <= 90,
-    `expected compact header tab-slot hint, got ${JSON.stringify(hintInfo)} vs panel ${JSON.stringify(panelBox)}`);
+  assert.ok(hintInfo.height <= filesStripBox.height + 2 && hintInfo.top >= filesStripBox.y - 2 && hintInfo.width <= 90,
+    `expected compact header tab-slot hint, got ${JSON.stringify(hintInfo)} vs strip ${JSON.stringify(filesStripBox)}`);
   await p.mouse.up();
-  await p.locator('#panel .sidebarTab[data-value="git"]').waitFor({ state: "visible" });
-  assert.equal(await p.locator("#gitSideHost").isVisible(), false);
+  await p.locator('.dockStrip .dockTabs [data-drag="git"].on').waitFor({ state: "visible" });
   assert.equal(await p.locator("#gitList .gitSplit").isVisible(), true);
   assert.equal(await p.locator("#list").isVisible(), false);
 
-  // Switch between 文件 and Git tabs inside the sidebar
-  await p.locator('#panel .sidebarTab[data-value="tree"]').click();
+  // Switch between 文件 and Git tabs inside the unified dockStrip
+  await p.locator('.dockStrip .dockTabs [data-drag="files"]').click();
   assert.equal(await p.locator("#list").isVisible(), true);
-  assert.equal(await p.locator("#gitSidebar").isVisible(), false);
-  await p.locator('#panel .sidebarTab[data-value="git"]').click();
-  assert.equal(await p.locator("#gitSidebar").isVisible(), true);
+  assert.equal(await p.locator("#gitPane").isVisible(), false);
+  await p.locator('.dockStrip .dockTabs [data-drag="git"]').click();
+  assert.equal(await p.locator("#gitPane").isVisible(), true);
   assert.equal(await p.locator("#list").isVisible(), false);
 
   // 4. Drag Git tab back out onto source left edge -> Git keeps compact ~300px sidebar width (not 50% of screen!)
-  await dragPane(p, p.locator('#panel .sidebarTab[data-value="git"]'), pane(p, "source"), 0.1, 0.5);
-  await p.locator('#panel .fileHeading').waitFor({ state: "visible" });
+  await dragPane(p, p.locator('.dockStrip .dockTabs [data-drag="git"]'), pane(p, "source"), 0.1, 0.5);
   assert.equal(await pane(p, "git").isVisible(), true);
   assert.equal(await p.locator("#list").isVisible(), true);
   const leftGitBox = await pane(p, "git").boundingBox();
@@ -1551,7 +1531,7 @@ test("file sidebar moves left/right freely and accepts Git on its right edge or 
     `expected compact Git width on left of source, got git=${JSON.stringify(leftGitBox)} source=${JSON.stringify(rightSrcBox)}`);
 });
 
-test("wave-1 UI fixes: floating diffHost, layout dialog Git dock, gitSideHost grip/pinned/ocean, serial contrast", async (t) => {
+test("wave-1 UI fixes: floating diffHost, layout dialog Git dock, unified Ocean styling, serial contrast", async (t) => {
   const { p, open, click } = await app(t);
   await p.evaluate(() => {
     localStorage.setItem("gitDock", JSON.stringify("right-outer"));
@@ -1571,34 +1551,29 @@ test("wave-1 UI fixes: floating diffHost, layout dialog Git dock, gitSideHost gr
     };
   });
   await open();
-  await p.locator("#gitSideHost").waitFor({ state: "visible" });
+  await scene(p, "git").click();
+  await pane(p, "git").waitFor({ state: "visible" });
 
-  // 1. #gitSideHost does not clip .sidegrip, uses calm Ocean border, preserves button identity, and keeps .pinned across resize
+  // 1. Unified Git strip preserves button identity and active toggle across resize
   const sideChecks = await p.evaluate(() => {
-    const host = document.querySelector("#gitSideHost");
-    const cs = getComputedStyle(host);
-    const btn = document.querySelector('#gitSideHead [data-action="refreshGit"]');
+    const btn = document.querySelector('.dockStrip[data-drag="git"] [data-action="refresh"]');
     window.__gitSideBtn = btn;
     return {
-      overflow: cs.overflow,
-      borderColor: cs.borderTopColor,
-      pinnedBefore: document.querySelector('#tools [data-drag="git"]').classList.contains("pinned"),
+      onBefore: document.querySelector('#tools [data-drag="git"]').classList.contains("on"),
     };
   });
-  assert.notEqual(sideChecks.overflow, "hidden");
-  assert.equal(sideChecks.borderColor, "rgb(48, 69, 83)");
-  assert.equal(sideChecks.pinnedBefore, true);
+  assert.equal(sideChecks.onBefore, true);
 
   await p.setViewportSize({ width: 1120, height: 760 });
   await p.waitForTimeout(120);
   const afterResize = await p.evaluate(() => ({
-    sameBtn: document.querySelector('#gitSideHead [data-action="refreshGit"]') === window.__gitSideBtn,
-    pinnedAfter: document.querySelector('#tools [data-drag="git"]').classList.contains("pinned"),
+    sameBtn: document.querySelector('.dockStrip[data-drag="git"] [data-action="refresh"]') === window.__gitSideBtn,
+    onAfter: document.querySelector('#tools [data-drag="git"]').classList.contains("on"),
   }));
   assert.equal(afterResize.sameBtn, true);
-  assert.equal(afterResize.pinnedAfter, true);
+  assert.equal(afterResize.onAfter, true);
 
-  // 2. Programmatic/dialog layout move of Git while gitDock === "right-outer" cleanly moves #gitSidebar back into #gitPane
+  // 2. Programmatic/dialog layout move of Git works cleanly
   await p.evaluate(() => {
     const b = document.createElement("button");
     b.dataset.action = "layouts";
@@ -1613,11 +1588,9 @@ test("wave-1 UI fixes: floating diffHost, layout dialog Git dock, gitSideHost gr
   await pane(p, "git").waitFor({ state: "visible" });
   const gitInPane = await p.evaluate(() => ({
     parentId: document.querySelector("#gitSidebar")?.parentElement?.id,
-    hostHidden: document.querySelector("#gitSideHost").hidden,
     splitVisible: !!document.querySelector("#gitPane #gitList .gitSplit"),
   }));
   assert.equal(gitInPane.parentId, "gitPane");
-  assert.equal(gitInPane.hostHidden, true);
   assert.equal(gitInPane.splitVisible, true);
 
   // 3. Floating source moves BOTH editorHost and diffHost into Shadow DOM and restores both on close
@@ -1627,7 +1600,14 @@ test("wave-1 UI fixes: floating diffHost, layout dialog Git dock, gitSideHost gr
   await p.locator("#diffEditorHost .monaco-diff-editor").waitFor({ state: "visible" });
   const [popup] = await Promise.all([
     p.context().waitForEvent("page"),
-    p.locator('#dockChrome [data-drag="source"] [data-dock="out"]').click(),
+    p.evaluate(() => {
+      const b = document.createElement("button");
+      b.dataset.action = "floatPane";
+      b.dataset.value = "source";
+      document.body.append(b);
+      b.click();
+      b.remove();
+    }),
   ]);
   await popup.waitForLoadState("load");
   await popup.waitForFunction(() => !!document.querySelector("#editor > div")?.shadowRoot?.querySelector("#diffEditorHost"));
@@ -1769,15 +1749,14 @@ test("wave-3 visual fixes: inline blame renders, gitSideHead aligns 36px, subtle
   });
   await open();
   await click("file", "a.c");
+  await scene(p, "git").click();
 
-  // 1. #gitSideHead aligns with #panel at 36px height
+  // 1. Unified files and git dockStrips align at the exact same height (32px)
   const headerHeights = await p.evaluate(() => ({
-    panel: Math.round(document.querySelector("#panel").getBoundingClientRect().height),
-    gitHead: Math.round(document.querySelector("#gitSideHead").getBoundingClientRect().height),
-    tabs: Math.round(document.querySelector("#tabs").getBoundingClientRect().height),
+    files: Math.round(document.querySelector('.dockStrip[data-drag="files"]').getBoundingClientRect().height),
+    git: Math.round(document.querySelector('.dockStrip[data-drag="git"]').getBoundingClientRect().height),
   }));
-  assert.equal(headerHeights.gitHead, headerHeights.panel);
-  assert.equal(headerHeights.gitHead, headerHeights.tabs);
+  assert.equal(headerHeights.git, headerHeights.files);
 
   // 2. Inline Git Blame decoration (.blameInline) actually renders in Monaco view lines!
   await click("fileBlame");
@@ -1857,21 +1836,20 @@ test("wave-4 UI polish: search select width, outline info hint & leading icon, t
   await p.keyboard.press("Escape");
 });
 
-test("wave-5 UI polish: sidebarTab dark tab style, git log keeps date unclipped, sidebar toggle reflects scene visibility", async (t) => {
-  const { p, open, click, release } = await app(t);
+test("wave-5 UI polish: dockTab dark tab style, git log keeps date unclipped, sidebar toggle reflects scene visibility", async (t) => {
+  const { p, open } = await app(t);
   await p.evaluate(() => {
     localStorage.setItem("theme", JSON.stringify("ocean"));
-    localStorage.setItem("gitDock", JSON.stringify("in-files"));
-    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
   });
   await p.reload();
   await open();
-  await p.locator('#panel .sidebarTab[data-value="git"]').click();
-  await p.locator('#panel .sidebarTab[data-value="git"].on').waitFor({ state: "visible" });
+  await scene(p, "git").click();
+  await dragPane(p, strip(p, "git").locator('[data-dock="tab"]'), strip(p, "files").locator(".dockTabs"), 0.85, 0.5);
+  await p.locator('.dockStrip .dockTabs [data-drag="git"].on').waitFor({ state: "visible" });
 
-  // 1. In Ocean/Dark theme, .sidebarTab.on keeps its filled --pick tab background (not overridden to transparent)
+  // 1. In Ocean/Dark theme, .dockTabs button.on keeps its filled --pick tab background
   const tabStyle = await p.evaluate(() => {
-    const tab = document.querySelector('#panel .sidebarTab[data-value="git"].on');
+    const tab = document.querySelector('.dockStrip .dockTabs [data-drag="git"].on');
     const cs = getComputedStyle(tab);
     return { bg: cs.backgroundColor, shadow: cs.boxShadow };
   });
@@ -1889,11 +1867,10 @@ test("wave-5 UI polish: sidebarTab dark tab style, git log keeps date unclipped,
   assert.equal(logStructure[1].cls, "ellipsis");
   assert.equal(logStructure[2].cls, "");
 
-  // 3. Top-right sidebar toggle button turns off .on when switching to terminal scene where sidebar is hidden
+  // 3. Top-right sidebar toggle button turns off .on when switching to build scene where files pane is hidden
+  await p.locator('.dockStrip .dockTabs [data-drag="files"]').click();
   assert.equal(await p.evaluate(() => document.querySelector('#top [data-action="toggle"]').classList.contains("on")), true);
-  await scene(p, "shell").click();
-  await release("connect");
-  await p.locator("#bar .sessionTab").first().waitFor({ state: "visible" });
+  await scene(p, "build").click();
   assert.equal(await p.evaluate(() => document.querySelector('#top [data-action="toggle"]').classList.contains("on")), false);
 });
 
@@ -2217,6 +2194,10 @@ test("wave-10 UI polish: item hover titles, clamped inline blame summary, termin
     await release("connect");
   }
   await p.setViewportSize({ width: 640, height: 560 });
+  await p.waitForFunction(() => {
+    const bar = document.querySelector("#bar");
+    return bar && bar.scrollWidth > bar.clientWidth;
+  });
   const wheelDelta = await p.evaluate(() => {
     const bar = document.querySelector("#bar");
     bar.scrollLeft = 0;
@@ -2256,9 +2237,9 @@ test("wave-11 UI fixes: full-diff honors wordWrap, cancelled cross-project runSe
   });
   assert.equal(diffWrap, "on");
 
-  // 2. .sidegrip shows visible accent hover feedback
-  await p.locator("#sidebar > .sidegrip").hover({ force: true });
-  const gripBg = await p.evaluate(() => getComputedStyle(document.querySelector("#sidebar > .sidegrip")).backgroundColor);
+  // 2. .dockDivider shows visible accent hover feedback
+  await p.locator(".dockDivider").first().hover({ force: true });
+  const gripBg = await p.evaluate(() => getComputedStyle(document.querySelector(".dockDivider")).backgroundColor);
   assert.notEqual(gripBg, "rgba(0, 0, 0, 0)");
 
   // 3. Cancelled cross-project runSerial quick command never echoes [TX] into serial log
@@ -2320,22 +2301,21 @@ test("wave-13 UI fixes: revealPath in in-files hides gitSidebar, buildFilter cle
   assert.equal(await p.inputValue("#buildFilter"), "");
   assert.equal(await p.isVisible('#buildPane [data-action="clearBuildFilter"]'), false);
 
-  // 2. When gitDock === "in-files" on Git tab, Ctrl+Shift+E reveal switches to #list AND hides #gitSidebar
+  // 2. When files and git are merged as tabs on Git tab, Ctrl+Shift+E reveal activates files tab AND hides gitPane
   await scene(p, "source").click();
-  await p.evaluate(() => {
-    localStorage.setItem("gitDock", JSON.stringify("in-files"));
-    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
-  });
-  await p.reload();
+  await scene(p, "git").click();
+  await dragPane(p, strip(p, "git").locator('[data-dock="tab"]'), strip(p, "files").locator(".dockTabs"), 0.85, 0.5);
+  await p.locator("#gitPane").waitFor({ state: "visible" });
+  await p.locator('.dockStrip .dockTabs [data-drag="files"]').click();
   await p.locator('#list [data-action="file"][data-value="a.c"]').click();
-  await p.locator('#panel .sidebarTab[data-value="git"]').click();
-  await p.locator("#gitSidebar").waitFor({ state: "visible" });
+  await p.locator('.dockStrip .dockTabs [data-drag="git"]').click();
+  await p.locator("#gitPane").waitFor({ state: "visible" });
   await p.locator("#editor .view-lines").click();
   await p.keyboard.press("Control+Shift+E");
   await p.locator("#list").waitFor({ state: "visible" });
   const sidebarState = await p.evaluate(() => ({
-    listHidden: document.querySelector("#list").hidden,
-    gitHidden: document.querySelector("#gitSidebar").hidden,
+    listHidden: document.querySelector("#sidebar").hidden,
+    gitHidden: document.querySelector("#gitPane").hidden,
   }));
   assert.deepEqual(sidebarState, { listHidden: false, gitHidden: true });
 
@@ -2634,9 +2614,9 @@ test("wave-18 keyboard safety, full-diff Ctrl+Shift+O, floating Ctrl+W guard, so
   await gitWin.locator('[data-action="dockBack"]').click();
   await p.locator("#workspace #gitPane").waitFor({ state: "visible" });
 
-  // 4. Split #sourcePane #tabs has flat top border-radius (0px) and maximized/solo #gitPane keeps 1px border
+  // 4. Headless #sourcePane #tabs keeps crisp rounded top corner and maximized/solo #gitPane keeps 1px border
   const splitTabRadius = await p.locator("#tabs").evaluate((el) => getComputedStyle(el).borderTopLeftRadius);
-  assert.equal(splitTabRadius, "0px");
+  assert.equal(splitTabRadius, "8px");
   await p.locator('.dockStrip[data-drag="git"] [data-dock="zoom"]').click();
   const soloGitBorder = await p.locator("#gitPane").evaluate((el) => ({
     solo: el.classList.contains("solo"),
@@ -2768,20 +2748,13 @@ test("wave-20 revealPath preserves floating Git window & unpins in-files Git nav
   const afterFullCalls = await p.evaluate(() => mock.calls.filter((q) => q.op === "diff" && q.full).length);
   assert.equal(afterFullCalls - beforeFullCalls, 1);
 
-  // 3. revealPath in in-files Git mode unpins #tools [data-drag="git"]
-  await p.evaluate(() => {
-    localStorage.setItem("gitDock", JSON.stringify("in-files"));
-    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
-  });
-  await p.reload();
-  await open();
-  await click("file", "a.c");
-  await p.locator('#panel .sidebarTab[data-value="git"]').click();
-  await p.waitForFunction(() => document.querySelector('#tools [data-drag="git"]')?.classList.contains("pinned"));
-  await p.locator("#tabs .tab.on [data-action=tab]").click();
+  // 3. revealPath in merged [files | git] switches active tab to files and unlights #tools [data-drag="git"]
+  await dragPane(p, strip(p, "git").locator('[data-dock="tab"]'), strip(p, "files").locator(".dockTabs"), 0.85, 0.5);
+  await p.waitForFunction(() => document.querySelector('#tools [data-drag="git"]')?.classList.contains("on"));
+  await p.locator("#tabs [data-action=tab]").first().click();
   await p.keyboard.press("Control+Shift+E");
-  await p.waitForFunction(() => !document.querySelector('#tools [data-drag="git"]')?.classList.contains("pinned"));
-  assert.equal(await p.locator('#panel .sidebarTab[data-value="tree"]').evaluate((el) => el.classList.contains("on")), true);
+  await p.waitForFunction(() => !document.querySelector('#tools [data-drag="git"]')?.classList.contains("on"));
+  assert.equal(await p.locator('.dockStrip .dockTabs [data-drag="files"]').evaluate((el) => el.classList.contains("on")), true);
 });
 
 test("wave-21 GPT-001 unified full-diff concurrency (auto-load + manual click dedup, retry after error, file switch isolation), blame focus restore & pickRepo chosen", async (t) => {
@@ -3007,7 +2980,7 @@ test("wave-24 gitDivider aria-orientation/valuenow, overview updates preserve ex
       ],
     };
   });
-  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('.dockStrip[data-drag="files"] [data-action="refresh"]').click();
   await p.locator('#list [data-action="file"][data-value="overlay.dtso"]').waitFor({ state: "visible" });
   const icons = await p.evaluate(() => ({
     dtso: document.querySelector('#list [data-action="file"][data-value="overlay.dtso"] .fileIcon')?.className,
@@ -3169,34 +3142,27 @@ test("wave-28 file tree aria-current sync, #gitRepoFilter Escape clear & sticky 
   await p.waitForFunction(() => document.getElementById("gitRepoFilter")?.value === "" && document.querySelectorAll("#gitRepos .gitRepo").length > 1);
 });
 
-test("wave-29 in-files Git alert badge & sidebarTab/dockStrip aria-pressed, and safe reload guard on virtual diff tabs", async (t) => {
+test("wave-29 merged Git alert badge & dockStrip aria-pressed, and safe reload guard on virtual diff tabs", async (t) => {
   const ui = await app(t);
   const { p, open, click } = ui;
   await open();
 
-  // 1. in-files mode: sidebarTab aria-pressed + "!" red .bad badge on partial Git scan
-  await p.evaluate(() => {
-    localStorage.setItem("gitDock", JSON.stringify("in-files"));
-    localStorage.setItem("sidebarTab", JSON.stringify("tree"));
-  });
-  await p.reload();
-  await open();
+  // 1. Merged [files | git] mode: dockTabs aria-pressed + "!" red .bad badge on partial Git scan
   await p.evaluate(() => {
     mock.gitDirs = ["."];
     mock.gitDiscovery = { partial: true, warnings: ["incomplete"], sources: {} };
     mock.gitStatus = { ".": [] };
   });
-  assert.equal(await p.locator('#panel .sidebarTab[data-value="tree"]').getAttribute("aria-pressed"), "true");
-  assert.equal(await p.locator('#panel .sidebarTab[data-value="git"]').getAttribute("aria-pressed"), "false");
-  await p.locator('#panel .sidebarTab[data-value="git"]').click();
-  assert.equal(await p.locator('#panel .sidebarTab[data-value="git"]').getAttribute("aria-pressed"), "true");
-  await p.locator('#panel .sidebarTab[data-value="git"] .sidebarTabBadge.bad').waitFor({ state: "visible" });
-  assert.equal(await p.locator('#panel .sidebarTab[data-value="git"] .sidebarTabBadge.bad').innerText(), "!");
+  await click("git");
+  await dragPane(p, strip(p, "git").locator('[data-dock="tab"]'), strip(p, "files").locator(".dockTabs"), 0.85, 0.5);
+  assert.equal(await p.locator('.dockStrip .dockTabs [data-drag="git"]').getAttribute("aria-pressed"), "true");
+  assert.equal(await p.locator('.dockStrip .dockTabs [data-drag="files"]').getAttribute("aria-pressed"), "false");
+  await p.locator('.dockStrip .dockTabs [data-drag="git"] .dockTabBadge.bad').waitFor({ state: "visible" });
+  assert.equal(await p.locator('.dockStrip .dockTabs [data-drag="git"] .dockTabBadge.bad').innerText(), "!");
 
   // 2. dockStrip tab & zoom carry aria-pressed
   await p.evaluate(() => {
-    localStorage.setItem("gitDock", JSON.stringify("workspace"));
-    localStorage.removeItem("workspaceSides");
+    localStorage.clear();
   });
   await p.reload();
   await open();
@@ -3248,7 +3214,7 @@ test("wave-30 Android BSP Monaco syntax highlighting (.dtso, Android.bp, *_defco
       ],
     };
   });
-  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('.dockStrip[data-drag="files"] [data-action="refresh"]').click();
   const expectedLangs = [
     ["overlay.dtso", "device-tree"],
     ["Android.bp", "javascript"],
@@ -3288,7 +3254,7 @@ test("wave-31 Ctrl+Tab works inside Terminal & Serial xterm, session aria-curren
     mock.branchSwitches = 1;
     mock.checkoutTree = { "": [["a.c", false], ["b.h", false]] };
   });
-  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('.dockStrip[data-drag="files"] [data-action="refresh"]').click();
   await p.locator('#list [data-action="file"][data-value="a.c"]').click();
   await p.locator('#list [data-action="file"][data-value="b.h"]').click();
   assert.equal(await p.locator('#tabs .tab.on [data-action="tab"]').getAttribute("data-value"), "1");
@@ -3361,7 +3327,7 @@ test("wave-32 Android .rc Outline jumps to service/on triggers & GNU Make Makefi
     mock.longFile =
       "import /vendor/etc/init/usb.rc\non early-init\n    start ueventd\nservice vendor.cam /vendor/bin/cam\n    class hal\n";
   });
-  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('.dockStrip[data-drag="files"] [data-action="refresh"]').click();
   await p.locator('#list [data-action="file"][data-value="init.rk.rc"]').click();
   await p.locator('#crumb [data-action="outline"]').click();
   await p.locator("#gitPopup .gitChoices button").first().waitFor();
@@ -3508,7 +3474,7 @@ test("wave-36 Git Blame persists & refreshes on reload, Kconfig.* icon/lang, cho
     mock.branchSwitches = 1;
     mock.checkoutTree = { "": [["a.c", false], ["Kconfig.arm", false]] };
   });
-  await p.locator('#panel [data-action="refresh"]').click();
+  await p.locator('.dockStrip[data-drag="files"] [data-action="refresh"]').click();
 
   // 1. Kconfig.arm gets mi-settings icon & ini syntax highlighting
   const iconCls = await p.locator('#list [data-action="file"][data-value="Kconfig.arm"] .fileIcon').getAttribute("class");
@@ -3562,35 +3528,22 @@ test("wave-36 Git Blame persists & refreshes on reload, Kconfig.* icon/lang, cho
   assert.deepEqual(errors, []);
 });
 
-test("wave-37 reloading in right-outer/left-outer/in-files gitDock never opens a blank ghost #gitPane & Ocean inactive nav icons use --sub", async (t) => {
+test("wave-37 legacy gitDock migration loads cleanly on reload & Ocean inactive nav icons use --sub", async (t) => {
   const ui = await app(t);
   const { p, open } = ui;
   await open();
   await p.evaluate(() => { mock.gitDirs = ["."]; });
 
-  // Switch to right-outer gitDock with saved workspaceSides='git', reload, and verify NO ghost #gitPane in #workspace
+  // Legacy right-outer gitDock without unifiedPanels migrates seamlessly into unified [source | files | git]
   await p.evaluate(() => {
+    localStorage.setItem('dock.v1.["","/boardA"]', JSON.stringify({ source: { tabs: ["source"], active: "source" } }));
     localStorage.setItem("gitDock", JSON.stringify("right-outer"));
     localStorage.setItem("gitSideOpen", JSON.stringify(true));
-    localStorage.setItem("workspaceSides", JSON.stringify({ [JSON.stringify(["", "/boardA"])]: "git" }));
   });
   await p.reload();
-  await p.locator("#gitSideHost:not([hidden])").waitFor();
+  await pane(p, "git").waitFor({ state: "visible" });
+  await pane(p, "files").waitFor({ state: "visible" });
   await p.locator("#gitList .gitBranch, #gitList .gitSummary").first().waitFor();
-  assert.equal(await p.locator("#gitPane").isHidden(), true, "workspace #gitPane must stay hidden when gitDock is right-outer");
-  assert.equal(await p.locator('#dockChrome .dockStrip[data-drag="git"]').count(), 0, "no blank ghost Git strip in #dockChrome");
-
-  // Also test left-outer & in-files on reload
-  for (const mode of ["left-outer", "in-files"]) {
-    await p.evaluate((m) => {
-      localStorage.setItem("gitDock", JSON.stringify(m));
-      localStorage.setItem("sidebarTab", JSON.stringify("git"));
-      localStorage.setItem("gitSideOpen", JSON.stringify(true));
-    }, mode);
-    await p.reload();
-    await p.locator("#gitList .gitBranch, #gitList .gitSummary").first().waitFor();
-    assert.equal(await p.locator("#gitPane").isHidden(), true, `workspace #gitPane must stay hidden in ${mode}`);
-  }
 
   // Ocean inactive nav icons should match muted --sub (not bright white --ink)
   await p.evaluate(() => {
@@ -3666,20 +3619,14 @@ test("wave-39 pickBranch Enter with empty query keeps current branch (even when 
   const switchCalls = await p.evaluate(() => mock.calls.filter((c) => c.op === "switch").length);
   assert.equal(switchCalls, 0, "pressing Enter on empty branch picker must NOT switch to 'alpha'");
 
-  // 2. Record a Back entry while in workspace Git, then drag Git to right-outer, then press Alt+Left -> #gitPane must stay hidden
+  // 2. Record a Back entry, then hide Git, then press Alt+Left -> navigates back cleanly without duplicate Git strips
   await p.locator('#list [data-action="file"][data-value="a.c"]').click();
   await p.locator('#list [data-action="file"][data-value="b.c"]').click();
-  const sb = await p.locator("#sidebar").boundingBox();
-  const gitDrag = p.locator('#tools [data-drag="git"]');
-  const gBox = await gitDrag.boundingBox();
-  await p.mouse.move(gBox.x + gBox.width / 2, gBox.y + gBox.height / 2);
-  await p.mouse.down();
-  await p.mouse.move(sb.x + sb.width * 0.85, sb.y + sb.height * 0.5, { steps: 6 });
-  await p.mouse.up();
-  await p.locator("#gitSideHost:not([hidden])").waitFor();
+  await scene(p, "git").click();
+  await pane(p, "git").waitFor({ state: "hidden" });
   await p.keyboard.press("Alt+ArrowLeft");
   await p.waitForTimeout(120);
-  assert.equal(await p.locator("#gitPane").isHidden(), true, "Alt+Left Back after switching gitDock must not resurrect ghost #gitPane");
+  assert.ok(await p.locator('.dockStrip[data-drag="git"]').count() <= 1);
 });
 
 test("wave-40 filtering Outline, Repo Picker & Branch Picker moves .chosen highlight to the exact Enter target", async (t) => {
@@ -3785,36 +3732,29 @@ test("wave-42 resize grips validate persisted sizes on boot, expose separator AR
   const { p, open, click } = ui;
   await open();
 
-  // 1. Out-of-range persisted --side / --git-side / gitLogHeight values are ignored on boot
+  // 1. Out-of-range persisted --side / --git-side / gitLogHeight values are ignored on boot & dockDivider exposes separator ARIA
   await p.evaluate(() => {
     localStorage.setItem("--side", JSON.stringify(99999));
     localStorage.setItem("--git-side", JSON.stringify(-50));
     localStorage.setItem("gitLogHeight", JSON.stringify("invalid"));
   });
   await p.reload();
-  await p.locator("#sidebar .sidegrip").waitFor();
+  await p.locator(".dockDivider").first().waitFor();
   const bootVars = await p.evaluate(() => ({
     side: document.body.style.getPropertyValue("--side"),
     gitSide: document.body.style.getPropertyValue("--git-side"),
     gitLog: document.body.style.getPropertyValue("--git-log-height"),
-    sideRole: document.querySelector("#sidebar .sidegrip")?.getAttribute("role"),
-    gitSideRole: document.querySelector("#gitSideHost .sidegrip")?.getAttribute("role"),
+    dividerRole: document.querySelector(".dockDivider")?.getAttribute("role"),
   }));
   assert.equal(bootVars.side, "");
   assert.equal(bootVars.gitSide, "");
   assert.equal(bootVars.gitLog, "");
-  assert.equal(bootVars.sideRole, "separator");
-  assert.equal(bootVars.gitSideRole, "separator");
+  assert.equal(bootVars.dividerRole, "separator");
 
-  // 2. Double-clicking sideGrip & #gitDivider clears custom size & localStorage
+  // 2. Double-clicking #gitDivider clears custom log height & localStorage
   await p.evaluate(() => {
-    document.body.style.setProperty("--side", "320px");
-    localStorage.setItem("--side", "320");
     mock.gitDirs = ["."];
   });
-  await p.locator("#sidebar .sidegrip").dblclick();
-  assert.equal(await p.evaluate(() => document.body.style.getPropertyValue("--side")), "");
-  assert.equal(await p.evaluate(() => localStorage.getItem("--side")), null);
 
   await click("git");
   const divider = p.locator("#gitDivider");
@@ -3827,160 +3767,118 @@ test("wave-42 resize grips validate persisted sizes on boot, expose separator AR
   assert.equal(await p.evaluate(() => document.body.style.getPropertyValue("--git-log-height")), "");
 });
 
-test("Git nav button toggles open/closed and 文件/Git drag symmetrically in all directions", async (t) => {
-  const { p, open } = await app(t);
+test("Unified 文件/Git/终端 docking: toggle bar, exact tab-slot insertion, in-group drag reorder, and free split", async (t) => {
+  const { p, open, release } = await app(t);
   await open();
   await p.evaluate(() => {
     mock.gitDirs = ["."];
     mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
   });
 
-  // 1. Clicking Git nav toggles Git open and closed in workspace mode
+  // 1. Top bar separates 4 left scenes from 3 right unified tool toggles (文件 / Git / 终端)
+  assert.deepEqual(await p.locator("#tools .sceneButton").allTextContents(), ["源码", "编译", "传输", "串口"]);
+  assert.deepEqual(await p.locator("#tools .toolToggle").allTextContents(), ["文件", "Git", "终端"]);
+
+  // 2. Clicking Git toggles Git open right inside 源码 (no separate Git page) and clicking again closes it
   await scene(p, "git").click();
   await pane(p, "git").waitFor({ state: "visible" });
-  assert.equal(await scene(p, "git").getAttribute("aria-pressed"), "true");
-  await scene(p, "git").click();
-  await pane(p, "git").waitFor({ state: "hidden" });
-  assert.equal(await scene(p, "git").getAttribute("aria-pressed"), "false");
+  assert.equal(await pane(p, "source").isVisible(), true);
+  assert.equal(await pane(p, "files").isVisible(), true);
   assert.equal(await scene(p, "source").getAttribute("aria-pressed"), "true");
+  assert.equal(await scene(p, "git").getAttribute("aria-pressed"), "true");
+  // Both files and git get comfortable readable widths (>= 200px)
+  const filesW = (await pane(p, "files").boundingBox()).width;
+  const gitW = (await pane(p, "git").boundingBox()).width;
+  assert.ok(filesW >= 200 && gitW >= 200, `expected readable widths for files (${filesW}) and git (${gitW})`);
 
-  // Reopen Git (workspace mode) and drag 文件 directly onto Git's workspace header -> merges into [文件 | Git]
-  await scene(p, "git").click();
-  await pane(p, "git").waitFor({ state: "visible" });
-  const wsGitStrip = p.locator('#dockChrome .dockStrip[data-drag="git"]');
-  const wsGitTab = wsGitStrip.locator(".dockTabs button").first();
-  const wsStripBox = await wsGitStrip.boundingBox();
-  const wsTabBox = await wsGitTab.boundingBox();
-  const panelBox0 = await p.locator("#panel").boundingBox();
-  await p.mouse.move(panelBox0.x + 40, panelBox0.y + panelBox0.height / 2);
-  await p.mouse.down();
-  await p.mouse.move(wsTabBox.x + wsTabBox.width + 20, wsStripBox.y + wsStripBox.height / 2, { steps: 6 });
-  await p.locator("#dropHint").waitFor({ state: "visible" });
-  const wsSlotHint = await p.locator("#dropHint").boundingBox();
-  assert.ok(
-    wsSlotHint.height <= wsStripBox.height + 4 && wsSlotHint.width <= 90 && wsSlotHint.y >= wsStripBox.y - 2,
-    `expected compact tab-slot hint on workspace Git header, got ${JSON.stringify(wsSlotHint)} vs strip ${JSON.stringify(wsStripBox)}`,
-  );
-  await p.mouse.up();
-  await p.locator('#panel .sidebarTab[data-value="tree"].on').waitFor({ state: "visible" });
-  assert.equal(await p.locator("#list").isVisible(), true);
-  assert.equal(await p.locator("#gitPane").isVisible(), false);
-
-  // 2. Clicking Git nav toggles Git tab on/off when merged (in-files)
-  await scene(p, "git").click();
-  await p.locator('#panel .sidebarTab[data-value="git"].on').waitFor({ state: "visible" });
-  assert.equal(await p.locator("#gitSidebar").isVisible(), true);
-  assert.equal(await p.locator("#list").isVisible(), false);
-  await scene(p, "git").click();
-  await p.locator('#panel .sidebarTab[data-value="tree"].on').waitFor({ state: "visible" });
-  assert.equal(await p.locator("#list").isVisible(), true);
-  assert.equal(await p.locator("#gitSidebar").isVisible(), false);
-
-  // 3. Drag 文件 tab out of merged [文件 | Git] onto left half of #sidebar -> splits into [源码 | 文件 | Git]
-  const mergedBox = await p.locator("#sidebar").boundingBox();
-  const filesTab = p.locator('#panel .sidebarTab[data-value="tree"]');
-  const filesTabBox = await filesTab.boundingBox();
+  // 3. Drag 文件 AFTER Git tab -> shows compact cyan slot box AFTER Git -> merges as [Git | 文件] (exact drop order!)
+  const gitStrip = strip(p, "git");
+  const gitStripBox = await gitStrip.boundingBox();
+  const gitTabBox = await gitStrip.locator('[data-dock="tab"]').boundingBox();
+  const filesTabBox = await strip(p, "files").locator('[data-dock="tab"]').boundingBox();
   await p.mouse.move(filesTabBox.x + filesTabBox.width / 2, filesTabBox.y + filesTabBox.height / 2);
   await p.mouse.down();
-  await p.mouse.move(mergedBox.x + mergedBox.width * 0.25, mergedBox.y + mergedBox.height * 0.5, { steps: 6 });
+  await p.mouse.move(gitTabBox.x + gitTabBox.width + 20, gitStripBox.y + gitStripBox.height / 2, { steps: 6 });
   await p.locator("#dropHint").waitFor({ state: "visible" });
-  const splitLeftHint = await p.locator("#dropHint").boundingBox();
+  const afterGitHint = await p.locator("#dropHint").boundingBox();
   assert.ok(
-    Math.abs(splitLeftHint.x - mergedBox.x) <= 3 && Math.abs(splitLeftHint.width - mergedBox.width / 2) <= 4,
-    `expected crisp left 50% hint on merged sidebar, got ${JSON.stringify(splitLeftHint)} vs ${JSON.stringify(mergedBox)}`,
+    afterGitHint.x >= gitTabBox.x + gitTabBox.width - 2 && afterGitHint.height <= gitStripBox.height + 2 && afterGitHint.width <= 90,
+    `expected compact slot box after Git, got ${JSON.stringify(afterGitHint)} vs gitTab=${JSON.stringify(gitTabBox)}`,
   );
   await p.mouse.up();
-  await p.locator("#gitSideHost").waitFor({ state: "visible" });
-  await p.locator("#panel .fileHeading").waitFor({ state: "visible" });
-  assert.equal(await p.locator("#list").isVisible(), true);
-  let sbBox = await p.locator("#sidebar").boundingBox();
-  let ghBox = await p.locator("#gitSideHost").boundingBox();
-  assert.ok(sbBox.x + sbBox.width <= ghBox.x + 8, `expected [源码 | 文件 | Git], got sb=${JSON.stringify(sbBox)} gh=${JSON.stringify(ghBox)}`);
-
-  // 4. Clicking Git nav toggles #gitSideHost closed and open
-  await scene(p, "git").click();
-  await p.locator("#gitSideHost").waitFor({ state: "hidden" });
-  assert.equal(await scene(p, "git").evaluate((el) => el.classList.contains("pinned") || el.classList.contains("on")), false);
-  await scene(p, "git").click();
-  await p.locator("#gitSideHost").waitFor({ state: "visible" });
-  assert.equal(await scene(p, "git").evaluate((el) => el.classList.contains("pinned")), true);
-
-  // 5. Drag 文件 onto Git's right half -> crisp exact right 50% preview on #gitSideHost, drops to [源码 | Git | 文件]
-  sbBox = await p.locator("#sidebar").boundingBox();
-  ghBox = await p.locator("#gitSideHost").boundingBox();
-  const panelBox1 = await p.locator("#panel").boundingBox();
-  await p.mouse.move(panelBox1.x + 40, panelBox1.y + panelBox1.height / 2);
-  await p.mouse.down();
-  await p.mouse.move(ghBox.x + ghBox.width * 0.78, ghBox.y + ghBox.height * 0.5, { steps: 6 });
-  await p.locator("#dropHint").waitFor({ state: "visible" });
-  const rightHalfHint = await p.locator("#dropHint").boundingBox();
-  assert.ok(
-    Math.abs(rightHalfHint.x - (ghBox.x + ghBox.width / 2)) <= 4 &&
-      Math.abs(rightHalfHint.width - ghBox.width / 2) <= 4 &&
-      Math.abs(rightHalfHint.height - ghBox.height) <= 4,
-    `expected crisp right 50% preview on Git, got ${JSON.stringify(rightHalfHint)} vs gh=${JSON.stringify(ghBox)}`,
+  const mergedStrip = p.locator('.dockStrip:has([data-drag="git"]):has([data-drag="files"])');
+  await mergedStrip.waitFor({ state: "visible" });
+  assert.deepEqual(
+    await mergedStrip.locator('.dockTabs [data-dock="tab"]').evaluateAll((els) => els.map((e) => e.dataset.drag)),
+    ["git", "files"],
+    "dropping 文件 after Git must yield [Git | 文件], not [文件 | Git]",
   );
-  await p.mouse.up();
-  sbBox = await p.locator("#sidebar").boundingBox();
-  ghBox = await p.locator("#gitSideHost").boundingBox();
-  assert.ok(ghBox.x + ghBox.width <= sbBox.x + 8, `expected [源码 | Git | 文件], got gh=${JSON.stringify(ghBox)} sb=${JSON.stringify(sbBox)}`);
 
-  // 6. Drag 文件 onto Git's left half -> crisp exact left 50% preview, drops back to [源码 | 文件 | Git]
-  const panelBox2 = await p.locator("#panel").boundingBox();
-  await p.mouse.move(panelBox2.x + 40, panelBox2.y + panelBox2.height / 2);
+  // 4. In-group drag reorder: drag Git AFTER 文件 -> shows slot box after 文件 -> reorders to [文件 | Git]
+  const mStripBox = await mergedStrip.boundingBox();
+  const gTab1 = await mergedStrip.locator('[data-dock="tab"][data-drag="git"]').boundingBox();
+  const fTab1 = await mergedStrip.locator('[data-dock="tab"][data-drag="files"]').boundingBox();
+  await p.mouse.move(gTab1.x + gTab1.width / 2, gTab1.y + gTab1.height / 2);
   await p.mouse.down();
-  await p.mouse.move(ghBox.x + ghBox.width * 0.22, ghBox.y + ghBox.height * 0.5, { steps: 6 });
+  await p.mouse.move(fTab1.x + fTab1.width + 20, mStripBox.y + mStripBox.height / 2, { steps: 6 });
   await p.locator("#dropHint").waitFor({ state: "visible" });
-  const leftHalfHint = await p.locator("#dropHint").boundingBox();
-  assert.ok(
-    Math.abs(leftHalfHint.x - ghBox.x) <= 4 && Math.abs(leftHalfHint.width - ghBox.width / 2) <= 4,
-    `expected crisp left 50% preview on Git, got ${JSON.stringify(leftHalfHint)} vs gh=${JSON.stringify(ghBox)}`,
+  await p.mouse.up();
+  assert.deepEqual(
+    await mergedStrip.locator('.dockTabs [data-dock="tab"]').evaluateAll((els) => els.map((e) => e.dataset.drag)),
+    ["files", "git"],
+    "dragging Git after 文件 inside merged strip must reorder to [文件 | Git]",
   );
-  await p.mouse.up();
-  sbBox = await p.locator("#sidebar").boundingBox();
-  ghBox = await p.locator("#gitSideHost").boundingBox();
-  assert.ok(sbBox.x + sbBox.width <= ghBox.x + 8, `expected [源码 | 文件 | Git], got sb=${JSON.stringify(sbBox)} gh=${JSON.stringify(ghBox)}`);
 
-  // 7. Drag Git over #gitSideHost itself cancels cleanly (no false highlight on #sidebar)
-  const gitHeadBtn = p.locator('#gitSideHead [data-drag="git"]');
-  const gitHeadBtnBox = await gitHeadBtn.boundingBox();
-  await p.mouse.move(gitHeadBtnBox.x + gitHeadBtnBox.width / 2, gitHeadBtnBox.y + gitHeadBtnBox.height / 2);
+  // And drag 文件 AFTER Git -> reorders back to [Git | 文件]
+  const fTab2 = await mergedStrip.locator('[data-dock="tab"][data-drag="files"]').boundingBox();
+  const gTab2 = await mergedStrip.locator('[data-dock="tab"][data-drag="git"]').boundingBox();
+  await p.mouse.move(fTab2.x + fTab2.width / 2, fTab2.y + fTab2.height / 2);
   await p.mouse.down();
-  await p.mouse.move(ghBox.x + ghBox.width * 0.6, ghBox.y + ghBox.height * 0.5, { steps: 6 });
-  assert.equal(await p.locator("#dropHint").isVisible(), false, "dragging Git over itself must not show a drop hint");
-  await p.mouse.up();
-
-  // 8. Drag 文件 onto #gitSideHead header -> compact cyan tab-slot preview and merges into [文件 | Git]
-  const gitSideHeadBox = await p.locator("#gitSideHead").boundingBox();
-  const gitTabBtnBox = await p.locator('#gitSideHead .dockTabs button').boundingBox();
-  const panelBox3 = await p.locator("#panel").boundingBox();
-  await p.mouse.move(panelBox3.x + 40, panelBox3.y + panelBox3.height / 2);
-  await p.mouse.down();
-  await p.mouse.move(gitTabBtnBox.x + gitTabBtnBox.width + 20, gitSideHeadBox.y + gitSideHeadBox.height / 2, { steps: 6 });
+  await p.mouse.move(gTab2.x + gTab2.width + 20, mStripBox.y + mStripBox.height / 2, { steps: 6 });
   await p.locator("#dropHint").waitFor({ state: "visible" });
-  const sideSlotHint = await p.locator("#dropHint").boundingBox();
-  assert.ok(
-    sideSlotHint.height <= gitSideHeadBox.height + 4 && sideSlotHint.width <= 90 && sideSlotHint.y >= gitSideHeadBox.y - 2,
-    `expected compact tab-slot hint on #gitSideHead, got ${JSON.stringify(sideSlotHint)} vs head ${JSON.stringify(gitSideHeadBox)}`,
+  await p.mouse.up();
+  assert.deepEqual(
+    await mergedStrip.locator('.dockTabs [data-dock="tab"]').evaluateAll((els) => els.map((e) => e.dataset.drag)),
+    ["git", "files"],
+    "dragging 文件 after Git inside merged strip must reorder to [Git | 文件]",
   );
-  await p.mouse.up();
-  await p.locator('#panel .sidebarTab[data-value="tree"].on').waitFor({ state: "visible" });
-  assert.equal(await p.locator("#gitSideHost").isVisible(), false);
-  assert.equal(await p.locator("#list").isVisible(), true);
 
-  // 9. From merged [文件 | Git] on right, drag 文件 tab to left of 源码 -> [文件 | 源码 | Git]
-  const filesTab2 = await p.locator('#panel .sidebarTab[data-value="tree"]').boundingBox();
-  const srcBox = await pane(p, "source").boundingBox();
-  await p.mouse.move(filesTab2.x + filesTab2.width / 2, filesTab2.y + filesTab2.height / 2);
+  // 5. Drag 终端 from top-right toggle into [Git | 文件] header AFTER 文件 -> [Git | 文件 | 终端]
+  const fTab3 = await mergedStrip.locator('[data-dock="tab"][data-drag="files"]').boundingBox();
+  const shellBtn = await scene(p, "shell").boundingBox();
+  await p.mouse.move(shellBtn.x + shellBtn.width / 2, shellBtn.y + shellBtn.height / 2);
   await p.mouse.down();
-  await p.mouse.move(srcBox.x + srcBox.width * 0.15, srcBox.y + srcBox.height * 0.5, { steps: 6 });
+  await p.mouse.move(fTab3.x + fTab3.width + 20, mStripBox.y + mStripBox.height / 2, { steps: 8 });
+  await p.locator("#dropHint").waitFor({ state: "visible" });
   await p.mouse.up();
-  await p.locator("#gitSideHost").waitFor({ state: "visible" });
-  sbBox = await p.locator("#sidebar").boundingBox();
-  const srcAfter = await pane(p, "source").boundingBox();
-  ghBox = await p.locator("#gitSideHost").boundingBox();
-  assert.ok(
-    sbBox.x + sbBox.width <= srcAfter.x + 8 && srcAfter.x + srcAfter.width <= ghBox.x + 8,
-    `expected [文件 | 源码 | Git], got sb=${JSON.stringify(sbBox)} src=${JSON.stringify(srcAfter)} gh=${JSON.stringify(ghBox)}`,
+  const tripleStrip = p.locator('.dockStrip:has([data-drag="git"]):has([data-drag="files"]):has([data-drag="shell"])');
+  await tripleStrip.waitFor({ state: "visible" });
+  assert.deepEqual(
+    await tripleStrip.locator('.dockTabs [data-dock="tab"]').evaluateAll((els) => els.map((e) => e.dataset.drag)),
+    ["git", "files", "shell"],
+  );
+  assert.equal(await pane(p, "shell").isVisible(), true);
+
+  // 6. Close 终端 with top-right toggle, then click 终端 toggle again -> restores 终端 right back into [Git | 文件 | 终端]!
+  await scene(p, "shell").click();
+  await pane(p, "shell").waitFor({ state: "hidden" });
+  assert.deepEqual(
+    await mergedStrip.locator('.dockTabs [data-dock="tab"]').evaluateAll((els) => els.map((e) => e.dataset.drag)),
+    ["git", "files"],
+  );
+  await scene(p, "shell").click();
+  await release("connect");
+  await tripleStrip.waitFor({ state: "visible" });
+  assert.deepEqual(
+    await tripleStrip.locator('.dockTabs [data-dock="tab"]').evaluateAll((els) => els.map((e) => e.dataset.drag)),
+    ["git", "files", "shell"],
+  );
+
+  // 7. Drag 终端 out of [Git | 文件 | 终端] onto bottom of 源码 -> splits cleanly below 源码 while [Git | 文件] stays intact!
+  await dragPane(p, tripleStrip.locator('[data-dock="tab"][data-drag="shell"]'), pane(p, "source"), 0.5, 0.9);
+  assert.equal(await pane(p, "shell").isVisible(), true);
+  assert.deepEqual(
+    await mergedStrip.locator('.dockTabs [data-dock="tab"]').evaluateAll((els) => els.map((e) => e.dataset.drag)),
+    ["git", "files"],
   );
 });

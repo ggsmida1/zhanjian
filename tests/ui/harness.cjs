@@ -355,7 +355,15 @@ async function app(t) {
       )
       .first();
   const click = async (a, v) => {
-    if (a === "tree" || a === "git") return scene(p, a === "tree" ? "source" : "git").click();
+    if (a === "git") return scene(p, "git").click();
+    if (a === "tree") {
+      if (await pane(p, "git").isVisible()) await scene(p, "git").click();
+      if (!await pane(p, "files").isVisible()) await scene(p, "files").click();
+      return;
+    }
+    if (a === "refresh" && await p.locator('.dockStrip[data-drag="git"] [data-action="refresh"]:visible').count()) {
+      return p.locator('.dockStrip[data-drag="git"] [data-action="refresh"]:visible').first().click();
+    }
     if (["copyPath", "reveal"].includes(a) && !await get(a, v).count()) {
       await p.locator("#tabs .tab.on [data-action=tab]").click({button:"right"});
     }

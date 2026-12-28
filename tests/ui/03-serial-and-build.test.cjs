@@ -320,7 +320,7 @@ test('terminal startup during a failed close restores the original input target'
   await release('connect');
   assert.equal(await p.evaluate(() => mock.operations.filter(q => q.op === 'close').length),1);
   await release('close'); assert.match(await p.innerText('#toast'),/模拟断开失败/);
-  await p.keyboard.press('Escape'); await click('shell'); await p.keyboard.type('y');
+  await p.keyboard.press('Escape'); await click('session','0'); await p.keyboard.type('y');
   assert.doesNotMatch(await get('session','0').innerText(),/连接中|正在关闭/);
   const id = await p.evaluate(() => mock.connections[0].id);
   assert.deepEqual(await p.evaluate(() => mock.keys),[[id,'y']]);
@@ -350,7 +350,7 @@ test('terminal late write error after failed close preserves new input', async t
   await p.keyboard.type('a'); await waiting('write');
   await click('endShell');
   assert.match(await p.innerText('#toast'),/模拟断开失败/);
-  await p.keyboard.press('Escape'); await click('shell'); await p.keyboard.type('y');
+  await p.keyboard.press('Escape'); await click('session','0'); await p.keyboard.type('y');
   await p.evaluate(() => mock.failWriteOnce = true);
   const closeFailure = await p.textContent('#toast');
   await release('write');
@@ -387,7 +387,7 @@ test('terminal startup after a failed close drops the cancelled input', async t 
   await p.evaluate(() => mock.failClose = true);
   await click('endShell');
   assert.match(await p.innerText('#toast'),/模拟断开失败/);
-  await p.keyboard.press('Escape'); await click('shell'); await p.keyboard.type('y'); await release('connect');
+  await p.keyboard.press('Escape'); await click('session','0'); await p.keyboard.type('y'); await release('connect');
   const id = await p.evaluate(() => mock.connections[0].id);
   assert.deepEqual(await p.evaluate(() => mock.keys),[[id,'y']]);
 });

@@ -158,7 +158,7 @@ test("project menu switches between local and SSH locations without a new dialog
   assert.match(await p.innerText("#top"), /本机/);
 });
 
-test("workbench navigation uses a terminal scene, preserves sessions and drops legacy build panes", async t => {
+test("workbench navigation uses unified tool toggles, preserves sessions and drops legacy build panes", async t => {
   const {p, open, click, release} = await app(t);
   await open("/A");
   await p.evaluate(() => localStorage.setItem('dock.v1.["","/A"]', JSON.stringify({
@@ -167,16 +167,17 @@ test("workbench navigation uses a terminal scene, preserves sessions and drops l
   })));
   await p.reload();
   await p.locator("[data-action=file]").first().waitFor();
-  assert.deepEqual(await p.locator("#tools button").allTextContents(), ["源码", "Git", "终端", "编译", "传输", "串口", ""]);
-  assert.equal(await p.locator("[data-pane]:visible").count(), 1);
+  assert.deepEqual(await p.locator("#tools button").allTextContents(), ["源码", "编译", "传输", "串口", "", "文件", "Git", "终端"]);
+  assert.equal(await p.locator("[data-pane]:visible").count(), 2);
   assert.ok(await pane(p, "source").isVisible());
+  assert.ok(await pane(p, "files").isVisible());
   await click("shell");
   await release("connect");
   assert.ok(await pane(p, "shell").isVisible());
-  assert.ok(await pane(p, "serial").isVisible());
-  assert.ok(!await pane(p, "source").isVisible());
+  assert.ok(await pane(p, "source").isVisible());
   assert.equal(await scene(p,"shell").getAttribute("aria-pressed"), "true");
-  await scene(p, "source").click();
+  await click("shell");
+  assert.ok(!await pane(p, "shell").isVisible());
   await click("shell");
   await p.keyboard.type("x");
   assert.deepEqual(await p.evaluate(() => [mock.connections.length, mock.keys.at(-1)[1]]), [1, "x"]);

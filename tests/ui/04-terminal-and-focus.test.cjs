@@ -266,12 +266,12 @@ test('repeated terminal retries replace only empty failures for the same project
   await click('shell');
   await release('connect');
   for (let i = 0; i < 3; i++) {
-    await click('shell');
+    await click('newShell');
     await release('connect');
     assert.equal(await p.locator('#terms > div').count(), 5);
   }
   await p.evaluate(() => mock.failConnect = false);
-  await click('shell');
+  await click('newShell');
   await release('connect');
   await p.evaluate(() => mock.channels[4].onmessage(''));
   assert.equal(await p.locator('.xterm').count(), 5);
@@ -530,6 +530,7 @@ test("a late terminal close leaves the new project's editor focused", async (t) 
   await open("/boardB");
   await click("shell");
   await release("connect");
+  await click("shell");
   await open("/boardA");
   await click("shell");
   await release("connect");
