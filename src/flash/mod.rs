@@ -299,16 +299,18 @@ impl Registry {
                 )?;
                 return list(file);
             }
+            // A stale "show window" click must not relaunch an exited tool.
+            "activate" => {
+                let r = self
+                    .running
+                    .get(id)
+                    .filter(|r| r.external)
+                    .ok_or("工具已退出或已收回")?;
+                let h = r.window().ok_or("未找到工具窗口，请检查系统任务栏")?;
+                native::activate(h, r.child.id());
+            }
             "start" => {
-                if let Some(r) = self.running.get(id) {
-                    if r.external {
-                        if let Some(h) = native::find(r.child.id()) {
-                            native::activate(h, r.child.id());
-                        } else {
-                            return Err("未找到工具窗口，请检查系统任务栏".into());
-                        }
-                    }
-                } else {
+                if !self.running.contains_key(id) {
                     let tool = catalog(file)?
                         .into_iter()
                         .find(|t| t.id == id)

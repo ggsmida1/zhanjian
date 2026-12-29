@@ -20,6 +20,10 @@ fn only_user_picked_local_exes_can_be_registered() {
         .is_err());
     state.picked = Some(exe);
     state.save(&file, vec![tool.clone()]).unwrap();
+    assert!(state
+        .handle(&file, json!({"op":"activate","id":"a"}))
+        .is_err());
+    assert!(state.running.is_empty());
     assert!(state.save(&file, vec![tool.clone(), tool.clone()]).is_err());
     assert_eq!(list(&file).unwrap()[0]["name"], tool.name);
     fs::remove_file(file).unwrap();

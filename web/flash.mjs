@@ -81,7 +81,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
           '<button type="button" data-action="flashSelect" data-value="' +
           esc(item.id) +
           '" title="' +
-          esc(item.name + " · " + item.path + " · 右键管理") +
+          esc(item.name + " · " + item.path + (live[item.id] ? " · 运行中" : " · 未启动") + " · 右键管理") +
           '" aria-pressed="' +
           (item === t) +
           '" class="flashTab' +
@@ -133,7 +133,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
               : "内嵌窗口");
       if (!r || r.mode === "external")
         button = command(
-          "Start",
+          r ? "Show" : "Start",
           r ? "显示窗口" : "启动 " + t.name,
           r ? "ExternalLink" : "Play",
           r ? "显示窗口" : "启动 " + t.name,
@@ -419,7 +419,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
       notify("请先启动工具");
       return;
     }
-    if (live[id].mode === "external") return change("start", { id });
+    if (live[id].mode === "external") return change("activate", { id });
     return change("mode", { id, external: true });
   }
   async function close(t, restart) {
@@ -473,13 +473,14 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
         selected,
       );
     if (a === "flashClose" || a === "flashRestart") return close(t, a === "flashRestart");
+    // Selecting a tab, including a restored selection, must never spawn a tool.
     choose(id);
+    if (a === "flashSelect") return;
     if (a === "flashCenter" || a === "flashReset") return frame.command(a.slice(5));
     if (a === "flashDetach") return detach(id);
     if (a === "flashEmbed") return change("mode", { id, external: false });
-    if (a === "flashStart" || a === "flashSelect") {
-      if (!live[id] || live[id].mode === "external") return change("start", { id });
-    }
+    if (a === "flashShow") return change("activate", { id });
+    if (a === "flashStart" && !live[id]) return change("start", { id });
   }
   pane.oncontextmenu = (e) => {
     const b = e.target.closest(".flashTab,.flashMove");
