@@ -1,0 +1,273 @@
+//! Local GUI tool catalog. No firmware commands and no program paths from project files.
+mod native;
+use crate::{dialogs, error};
+use native::{Bounds, Hosted};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::Manager;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct Tool {
+    id: String,
+    name: String,
+    path: String,
+    #[serde(default)]
+    args: String,
+    #[serde(default)]
+    external: bool,
+}
+
+fn executable(path: &str) -> Result<&Path, String> {
+    let p = Path::new(path);
+    if !matches!(p.components().next(),Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(),std::path::Prefix::Disk(_)))
+        || !p.is_absolute()
+        || !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+        || !p.is_file()
+    {
+        return Err("请选择本机磁盘中存在的 .exe 程序".into());
+    }
+    Ok(p)
+}
+
+struct Running {
+    child: Child,
+    external: bool,
+    hosted: Option<Hosted>,
+    since: Instant,
+    warning: String,
+}
+impl Running {
+    fn start(t: &Tool) -> Result<Self, String> {
+        let exe = executable(&t.path)?;
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(exe.parent().ok_or("工具路径无效")?);
+        if !t.args.is_empty() {
+            cmd.raw_arg(&t.args);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 {} 失败：{e}", t.name))?;
+        Ok(Self {
+            child,
+            external: t.external,
+            hosted: None,
+            since: Instant::now(),
+            warning: String::new(),
+        })
+    }
+    fn detach(&mut self) -> Result<(), String> {
+        if let Some(h) = &self.hosted {
+            h.detach()?;
+        }
+        self.hosted = None;
+        self.external = true;
+        Ok(())
+    }
+    fn update(&mut self, parent: isize, rect: Option<Bounds>) -> Result<(), String> {
+        if self.external {
+            return Ok(());
+        }
+        if self.hosted.as_ref().is_some_and(|h| !h.valid()) {
+            self.hosted = None;
+            self.since = Instant::now();
+        }
+        if self.hosted.is_none() && self.since.elapsed() >= Duration::from_millis(850) {
+            if let Some(hwnd) = native::find(self.child.id()) {
+                self.hosted = Some(Hosted::attach(hwnd, self.child.id(), parent)?);
+            } else if self.since.elapsed() > Duration::from_secs(12) {
+                return Err("未识别到主窗口".into());
+            }
+        }
+        if let Some(h) = &mut self.hosted {
+            h.layout(rect)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Registry {
+    picked: Option<String>,
+    running: HashMap<String, Running>,
+    exiting: bool,
+}
+pub(crate) type FlashStore = Arc<Mutex<Registry>>;
+
+fn catalog(file: &Path) -> Result<Vec<Tool>, String> {
+    match fs::read(file) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("工具列表损坏：{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(error(e)),
+    }
+}
+fn list(file: &Path) -> Result<Value, String> {
+    let mut entries = vec![];
+    for tool in catalog(file)? {
+        let mut item = json!(tool);
+        if executable(&tool.path).is_ok() {
+            item["icon"] = json!(native::icon(&tool.path));
+        }
+        entries.push(item);
+    }
+    Ok(json!(entries))
+}
+
+impl Registry {
+    fn save(&mut self, file: &Path, next: Vec<Tool>) -> Result<(), String> {
+        let old = catalog(file)?;
+        let mut ids = HashSet::new();
+        for t in &next {
+            if t.id.is_empty()
+                || t.id.len() > 100
+                || !ids.insert(&t.id)
+                || t.name.trim().is_empty()
+                || t.name.len() > 180
+                || t.args.len() > 4096
+                || t.args.contains(['\r', '\n', '\0'])
+            {
+                return Err("请检查工具名称和启动参数".into());
+            }
+            if !old.iter().any(|o| o.id == t.id && o.path == t.path) {
+                if self.picked.as_ref() != Some(&t.path) {
+                    return Err("请用浏览按钮选择本机程序".into());
+                }
+                executable(&t.path)?;
+            }
+        }
+        for id in self.running.keys() {
+            if old.iter().find(|t| &t.id == id) != next.iter().find(|t| &t.id == id) {
+                return Err("工具正在运行，请先在工具内正常退出".into());
+            }
+        }
+        fs::create_dir_all(file.parent().ok_or("配置目录无效")?).map_err(error)?;
+        let tmp = file.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&next).map_err(error)?).map_err(error)?;
+        fs::rename(tmp, file).map_err(error)?;
+        self.picked = None;
+        Ok(())
+    }
+
+    fn reap(&mut self) {
+        self.running
+            .retain(|_, r| !matches!(r.child.try_wait(), Ok(Some(_))));
+    }
+    pub(crate) fn shutdown(&mut self) -> Result<(), String> {
+        self.reap();
+        for r in self.running.values_mut() {
+            r.detach()?;
+        }
+        self.exiting = true;
+        Ok(())
+    }
+
+    fn handle(&mut self, file: &Path, parent: isize, q: Value) -> Result<Value, String> {
+        if self.exiting {
+            return Err("工作台正在退出".into());
+        }
+        self.reap();
+        let id = q["id"].as_str().unwrap_or_default();
+        match q["op"].as_str().unwrap_or_default() {
+            "list" => return list(file),
+            "save" => {
+                self.save(
+                    file,
+                    serde_json::from_value(q["tools"].clone()).map_err(error)?,
+                )?;
+                return list(file);
+            }
+            "start" => {
+                if let Some(r) = self.running.get(id) {
+                    if r.external {
+                        if let Some(h) = native::find(r.child.id()) {
+                            native::activate(h, r.child.id());
+                        } else {
+                            return Err("未找到工具窗口，请检查系统任务栏".into());
+                        }
+                    }
+                } else {
+                    let tool = catalog(file)?
+                        .into_iter()
+                        .find(|t| t.id == id)
+                        .ok_or("工具未登记")?;
+                    self.running.insert(id.into(), Running::start(&tool)?);
+                }
+            }
+            "mode" => {
+                let r = self.running.get_mut(id).ok_or("工具已退出")?;
+                if q["external"] == true {
+                    r.detach()?;
+                } else {
+                    r.external = false;
+                    r.since = Instant::now();
+                }
+                r.warning.clear();
+            }
+            "close" => {
+                let r = self.running.get_mut(id).ok_or("工具已退出")?;
+                r.detach()?;
+                let h = native::find(r.child.id()).ok_or("请在工具内正常退出")?;
+                native::request_close(h, r.child.id())?;
+            }
+            "sync" => {
+                let rect: Option<Bounds> =
+                    serde_json::from_value(q["rect"].clone()).map_err(error)?;
+                for (key, r) in &mut self.running {
+                    if let Err(e) = r.update(parent, if key == id { rect } else { None }) {
+                        r.detach()?;
+                        r.warning = format!("无法内嵌，已保留独立窗口：{e}");
+                    }
+                }
+            }
+            _ => return Err("未知工具操作".into()),
+        }
+        let mut result = json!({});
+        for (key, r) in &self.running {
+            result[key] = json!({"pid":r.child.id(),"mode":if r.external{"external"}else if r.hosted.is_some(){"embedded"}else{"starting"},"warning":r.warning});
+        }
+        Ok(result)
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn flash(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, FlashStore>,
+    q: Value,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("只能在主窗口管理工具".into());
+    }
+    let file: PathBuf = window
+        .path()
+        .app_config_dir()
+        .map_err(error)?
+        .join("flash-tools.json");
+    let parent = window.hwnd().map_err(error)?.0 as isize;
+    let store = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if q["op"] == "pick" {
+            let path = dialogs::pick_tool()?;
+            if path.is_empty() {
+                return Ok(Value::Null);
+            }
+            executable(&path)?;
+            store.lock().map_err(error)?.picked = Some(path.clone());
+            return Ok(json!(path));
+        }
+        store.lock().map_err(error)?.handle(&file, parent, q)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[cfg(test)]
+mod tests;

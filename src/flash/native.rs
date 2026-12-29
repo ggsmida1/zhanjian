@@ -1,0 +1,298 @@
+//! Only windows of processes that this Workbench instance launched are eligible.
+use serde::Deserialize;
+use std::ptr::null_mut;
+use windows_sys::Win32::{
+    Foundation::{GetLastError, SetLastError, HWND, RECT},
+    UI::WindowsAndMessaging::*,
+};
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+pub(super) struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+fn belongs(hwnd: HWND, pid: u32) -> bool {
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) != 0 && owner == pid }
+}
+
+pub(super) fn find(pid: u32) -> Option<isize> {
+    struct Search {
+        pid: u32,
+        best: isize,
+        area: i64,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, param: isize) -> i32 {
+        // EnumWindows invokes this synchronously while search is alive.
+        let s = &mut *(param as *mut Search);
+        if !belongs(hwnd, s.pid)
+            || IsWindowVisible(hwnd) == 0
+            || !GetWindow(hwnd, GW_OWNER).is_null()
+            || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0
+        {
+            return 1;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r) != 0 {
+            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+            if area > s.area {
+                s.area = area;
+                s.best = hwnd as isize;
+            }
+        }
+        1
+    }
+    let mut search = Search {
+        pid,
+        best: 0,
+        area: 0,
+    };
+    unsafe {
+        EnumWindows(Some(visit), std::ptr::addr_of_mut!(search) as isize);
+    }
+    (search.best != 0).then_some(search.best)
+}
+
+pub(super) struct Hosted {
+    pub handle: isize,
+    pid: u32,
+    style: isize,
+    saved: RECT,
+    parent: isize,
+    last: Option<Bounds>,
+}
+
+fn last_error() -> String {
+    std::io::Error::last_os_error().to_string()
+}
+
+unsafe fn reparent(h: HWND, parent: HWND) -> Result<(), String> {
+    SetLastError(0);
+    if SetParent(h, parent).is_null() && GetLastError() != 0 {
+        return Err(last_error());
+    }
+    // While WS_CHILD is still set, a detached child reports the desktop, not NULL.
+    let expected = if parent.is_null() {
+        GetDesktopWindow()
+    } else {
+        parent
+    };
+    if GetAncestor(h, GA_PARENT) != expected {
+        return Err("程序拒绝切换窗口模式".into());
+    }
+    Ok(())
+}
+
+unsafe fn style(h: HWND, value: isize) -> Result<(), String> {
+    SetLastError(0);
+    if SetWindowLongPtrW(h, GWL_STYLE, value) == 0 && GetLastError() != 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+impl Hosted {
+    pub fn attach(handle: isize, pid: u32, parent: isize) -> Result<Self, String> {
+        let h = handle as HWND;
+        let mut saved = RECT::default();
+        unsafe {
+            if !belongs(h, pid)
+                || parent == 0
+                || IsHungAppWindow(h) != 0
+                || GetWindowRect(h, &mut saved) == 0
+                || !GetWindow(h, GW_OWNER).is_null()
+            {
+                return Err("窗口不可用或未响应".into());
+            }
+            let old = GetWindowLongPtrW(h, GWL_STYLE);
+            let child = (old as u32
+                & !(WS_CAPTION
+                    | WS_THICKFRAME
+                    | WS_POPUP
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX
+                    | WS_MAXIMIZE
+                    | WS_MINIMIZE
+                    | WS_VISIBLE))
+                | WS_CHILD;
+            style(h, child as isize)?;
+            if let Err(e) = reparent(h, parent as HWND) {
+                let _ = style(h, old);
+                ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+                return Err(e);
+            }
+            ShowWindowAsync(h, SW_HIDE);
+            Ok(Self {
+                handle,
+                pid,
+                style: old,
+                saved,
+                parent,
+                last: None,
+            })
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        let h = self.handle as HWND;
+        belongs(h, self.pid) && unsafe { GetParent(h) as isize == self.parent }
+    }
+
+    pub fn layout(&mut self, target: Option<Bounds>) -> Result<(), String> {
+        if self.last == target {
+            return Ok(());
+        }
+        let h = self.handle as HWND;
+        if !self.valid() {
+            return Err("原窗口已关闭".into());
+        }
+        unsafe {
+            if let Some(mut r) = target {
+                let mut client = RECT::default();
+                if GetClientRect(self.parent as HWND, &mut client) == 0 {
+                    return Err(last_error());
+                }
+                r.x = r.x.clamp(0, client.right);
+                r.y = r.y.clamp(0, client.bottom);
+                r.width = r.width.clamp(0, client.right - r.x);
+                r.height = r.height.clamp(0, client.bottom - r.y);
+                // Fixed-size dialogs cannot reflow; center them instead of stretching their chrome.
+                if self.style as u32 & WS_THICKFRAME == 0 {
+                    let width = r.width.min(self.saved.right - self.saved.left);
+                    let height = r.height.min(self.saved.bottom - self.saved.top);
+                    r.x += (r.width - width) / 2;
+                    r.y += (r.height - height) / 2;
+                    r.width = width;
+                    r.height = height;
+                }
+                if SetWindowPos(
+                    h,
+                    HWND_TOP,
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+                ) == 0
+                {
+                    return Err(last_error());
+                }
+            } else {
+                ShowWindowAsync(h, SW_HIDE);
+            }
+        }
+        self.last = target;
+        Ok(())
+    }
+
+    pub fn detach(&self) -> Result<(), String> {
+        if !self.valid() {
+            return Ok(());
+        }
+        let h = self.handle as HWND;
+        let r = self.saved;
+        unsafe {
+            if IsHungAppWindow(h) != 0 {
+                return Err("工具暂未响应，请稍后再试".into());
+            }
+            reparent(h, null_mut())?;
+            style(h, self.style)?;
+            SetWindowPos(
+                h,
+                HWND_TOP,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+            ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn activate(handle: isize, pid: u32) {
+    let h = handle as HWND;
+    if belongs(h, pid) {
+        unsafe {
+            if IsIconic(h) != 0 {
+                ShowWindowAsync(h, SW_RESTORE);
+            }
+            SetForegroundWindow(h);
+        }
+    }
+}
+
+pub(super) fn request_close(handle: isize, pid: u32) -> Result<(), String> {
+    let h = handle as HWND;
+    if !belongs(h, pid) || unsafe { PostMessageW(h, WM_CLOSE, 0, 0) } == 0 {
+        return Err("请在工具内正常退出后再启动".into());
+    }
+    Ok(())
+}
+
+pub(super) fn icon(path: &str) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use windows_sys::Win32::{Graphics::Gdi::*, UI::Shell::ExtractIconExW};
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let mut icon = null_mut();
+    let mut pixels = vec![0u8; 32 * 32 * 4];
+    unsafe {
+        if ExtractIconExW(wide.as_ptr(), 0, &mut icon, null_mut(), 1) != 1 || icon.is_null() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(null_mut());
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biWidth = 32;
+        info.bmiHeader.biHeight = -32;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !dc.is_null() && !bmp.is_null() && !bits.is_null() {
+            let prev = SelectObject(dc, bmp);
+            if DrawIconEx(dc, 0, 0, icon, 32, 32, 0, null_mut(), DI_NORMAL) != 0 {
+                GdiFlush();
+                std::ptr::copy_nonoverlapping(bits.cast::<u8>(), pixels.as_mut_ptr(), pixels.len());
+                // Legacy icons (including RKDevTool) store transparency in an AND mask.
+                if pixels.chunks_exact(4).all(|p| p[3] == 0)
+                    && DrawIconEx(dc, 0, 0, icon, 32, 32, 0, null_mut(), DI_MASK) != 0
+                {
+                    GdiFlush();
+                    let mask = std::slice::from_raw_parts(bits.cast::<u8>(), pixels.len());
+                    for (p, m) in pixels.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                        p[3] = !m[0];
+                    }
+                }
+            }
+            SelectObject(dc, prev);
+        }
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        DestroyIcon(icon);
+    }
+    if pixels.chunks_exact(4).all(|p| p[3] == 0) {
+        return None;
+    }
+    for p in pixels.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 32, 32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .ok()?
+            .write_image_data(&pixels)
+            .ok()?;
+    }
+    Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+}

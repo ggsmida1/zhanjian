@@ -319,6 +319,27 @@ pub(crate) fn browse_folder() -> Result<Value, String> {
     }
 }
 
+pub(crate) fn pick_tool() -> Result<String, String> {
+    let _com = ComGuard::init_sta()?;
+    unsafe {
+        let dlg = create_com_object(
+            &CLSID_FILE_OPEN_DIALOG,
+            &IID_IFILE_OPEN_DIALOG,
+            "无法打开工具选择器",
+        )?;
+        dialog_add_options(
+            &dlg,
+            FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR,
+        )?;
+        dialog_set_file_types(&dlg, &[("Windows 应用程序 (*.exe)", "*.exe")])?;
+        dialog_set_title(&dlg, "选择本机烧录工具")?;
+        if !dialog_show(&dlg)? {
+            return Ok(String::new());
+        }
+        dialog_get_result_path(&dlg)
+    }
+}
+
 /// Native Win32 multi-file open dialog (`IFileOpenDialog` + `FOS_ALLOWMULTISELECT`).
 pub(crate) fn pick_uploads() -> Result<Value, String> {
     let _com = ComGuard::init_sta()?;

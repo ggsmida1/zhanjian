@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod dialogs;
+mod flash;
 mod protocol;
 mod remote;
 mod session;
@@ -132,11 +133,20 @@ async fn io(q: Value, state: tauri::State<'_, Store>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn quit(app: tauri::AppHandle, state: tauri::State<'_, Store>) {
+async fn quit(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Store>,
+    tools: tauri::State<'_, flash::FlashStore>,
+) -> Result<(), String> {
+    let tools = tools.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || tools.lock().map_err(error)?.shutdown())
+        .await
+        .map_err(error)??;
     remote::shutdown();
     let sessions = std::mem::take(&mut *state.lock().unwrap());
     drop(sessions);
-    app.exit(0)
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -160,6 +170,7 @@ fn main() {
         "window.requestExit ? window.requestExit() : window.__TAURI__.core.invoke('quit')";
     tauri::Builder::default()
         .manage(Store::default())
+        .manage(flash::FlashStore::default())
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
@@ -191,6 +202,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             api,
+            flash::flash,
             transfer,
             build_download,
             connect,
