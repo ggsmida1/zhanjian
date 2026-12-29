@@ -1,6 +1,6 @@
-//! Read-only, exit-time probe of controls on our hosted HWNDs. A running
+//! Read-only, exit-time probe of controls on our tools' HWNDs. A running
 //! process (or even a connected device) is not evidence of a firmware write.
-use super::native::Hosted;
+use super::native::belongs;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
@@ -188,9 +188,9 @@ unsafe extern "system" fn visit(hwnd: HWND, param: isize) -> i32 {
     1
 }
 
-pub(super) fn inspect(host: &Hosted, exe: &str) -> Activity {
-    let root = host.handle as HWND;
-    if !host.valid()
+pub(super) fn inspect(handle: isize, pid: u32, exe: &str) -> Activity {
+    let root = handle as HWND;
+    if !belongs(root, pid)
         || unsafe {
             IsHungAppWindow(root) != 0
                 || GetWindowLongPtrW(root, GWL_STYLE) as u32 & WS_DISABLED != 0
@@ -208,7 +208,7 @@ pub(super) fn inspect(host: &Hosted, exe: &str) -> Activity {
         EnumChildWindows(root, Some(visit), std::ptr::addr_of_mut!(scan) as isize);
     }
     if scan.failed
-        || !host.valid()
+        || !belongs(root, pid)
         || unsafe { GetWindowLongPtrW(root, GWL_STYLE) as u32 & WS_DISABLED != 0 }
     {
         Activity::Unknown

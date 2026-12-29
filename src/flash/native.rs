@@ -111,7 +111,7 @@ pub(super) fn position(view: isize, previous: Option<Bounds>, rect: Option<Bound
     }
 }
 
-fn belongs(hwnd: HWND, pid: u32) -> bool {
+pub(super) fn belongs(hwnd: HWND, pid: u32) -> bool {
     let mut owner = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut owner) != 0 && owner == pid }
 }

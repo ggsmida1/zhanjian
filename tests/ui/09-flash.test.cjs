@@ -173,7 +173,50 @@ test("flash split with serial tracks exact inner host and does not auto launch",
   await p.waitForFunction(() => mock.flashCalls.at(-1).rect === null);
 });
 
-test("flash preserves native dimensions in a small viewport and sends a graceful restart only on confirmation", async (t) => {
+test("flash right click closes an idle RKDevTool in one click without affecting QFIL", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "RKDevTool");
+  await click("flashSelect", "QFIL");
+  await p.locator('.flashTab[data-value="RKDevTool"]').click({ button: "right" });
+  await p.getByRole("menuitem", { name: "退出工具" }).click();
+  await p.waitForFunction(() => !mock.flashLive.RKDevTool);
+  assert.equal(await p.locator(".flashMenu, dialog[open]").count(), 0);
+  assert.equal(await p.locator(".flashTab.on").innerText(), "QFIL");
+  assert.equal(await p.evaluate(() => mock.flashLive.QFIL.mode), "embedded");
+});
+
+test("flash rechecks activity on menu click and leaves busy or unknown tools running", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "QFIL");
+  for (const [state, action, message] of [
+    ["busy", "flashRestart", "检测到烧录活动"],
+    ["unknown", "flashClose", "未能识别烧录状态"],
+  ]) {
+    await click("flashMenu");
+    await p.evaluate((state) => (mock.flashLive.QFIL.activity = state), state);
+    await click(action);
+    await p.locator("#toast").filter({ hasText: message }).waitFor();
+    assert.equal(await p.locator(".flashMenu, dialog[open]").count(), 0);
+    assert.equal(await p.evaluate(() => mock.flashLive.QFIL.mode), "embedded");
+  }
+  assert.equal(await p.evaluate(() => mock.flashCalls.filter((q) => q.op === "start").length), 1);
+});
+
+test("flash restarting a background tab does not reposition the closing native window", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "QFIL");
+  await click("flashSelect", "RKDevTool");
+  await p.locator('.flashTab[data-value="QFIL"]').click({ button: "right" });
+  await click("flashRestart");
+  await p.waitForFunction(() => mock.flashCalls.filter((q) => q.op === "start").length === 3);
+  const calls = await p.evaluate(() => mock.flashCalls);
+  const afterClose = calls.slice(calls.findIndex((q) => q.op === "close") + 1);
+  assert.equal(afterClose[0].op, "sync");
+  assert.equal(afterClose[0].id, "RKDevTool");
+  assert.equal(await p.locator(".flashTab.on").innerText(), "QFIL");
+});
+
+test("flash preserves native dimensions and restarts an idle tool with one click", async (t) => {
   const { p, click } = await setup(t);
   await p.setViewportSize({ width: 860, height: 560 });
   await p.evaluate(() => (mock.flashLive = { QFIL: { pid: 101, mode: "embedded", fixed: [974, 599] } }));
@@ -187,13 +230,11 @@ test("flash preserves native dimensions in a small viewport and sends a graceful
     () => mock.flashCalls.at(-1).rect?.left === 100 && mock.flashCalls.at(-1).rect?.top === 75,
   );
   await click("flashMenu");
-  await click("flashRestart");
   await p.keyboard.press("Escape");
   assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "close")), false);
   await click("flashMenu");
   await click("flashRestart");
   assert.equal(await p.locator("dialog").isVisible(), false);
-  await click("flashRestart");
   await p.waitForFunction(() => mock.flashCalls.filter((q) => q.op === "start").length === 2);
   assert.deepEqual(
     await p.evaluate(() => mock.flashCalls.filter((q) => ["start", "close"].includes(q.op)).map((q) => q.op)),

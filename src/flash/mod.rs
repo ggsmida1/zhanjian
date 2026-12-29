@@ -72,7 +72,20 @@ impl Running {
             warning: String::new(),
         })
     }
+    fn window(&self) -> Option<isize> {
+        if self.external {
+            native::find(self.child.id())
+        } else {
+            self.hosted.as_ref().filter(|h| h.valid()).map(|h| h.handle)
+        }
+    }
     fn activity(&self) -> Activity {
+        let Some(handle) = self.window() else {
+            return Activity::Unknown;
+        };
+        self.window_activity(handle)
+    }
+    fn window_activity(&self, handle: isize) -> Activity {
         if self.exe.eq_ignore_ascii_case("QFIL.exe") {
             match activity::qfil_worker(self.child.id()) {
                 Some(true) => return Activity::Busy,
@@ -80,9 +93,21 @@ impl Running {
                 Some(false) => {}
             }
         }
-        self.hosted
-            .as_ref()
-            .map_or(Activity::Unknown, |host| activity::inspect(host, &self.exe))
+        activity::inspect(handle, self.child.id(), &self.exe)
+    }
+    // Probe the specific instance at click time. Keep the window hosted if
+    // the request is refused or the tool needs to display its own prompt.
+    fn request_close(&self, expected_pid: Option<u64>) -> Result<(), String> {
+        let pid = self.child.id();
+        if Some(u64::from(pid)) != expected_pid {
+            return Err("工具已切换，请重新操作".into());
+        }
+        let handle = self.window().ok_or("工具窗口尚未就绪，请稍后重试")?;
+        match self.window_activity(handle) {
+            Activity::Idle => native::request_close(handle, pid),
+            Activity::Busy => Err("检测到烧录活动，请等待完成后再操作".into()),
+            Activity::Unknown => Err("未能识别烧录状态，请在工具内退出".into()),
+        }
     }
     fn detach(&mut self) -> Result<(), String> {
         if let Some(h) = &self.hosted {
@@ -302,13 +327,8 @@ impl Registry {
                 r.warning.clear();
             }
             "close" => {
-                let r = self.running.get_mut(id).ok_or("工具已退出")?;
-                let hosted = r.hosted.as_ref().filter(|h| h.valid()).map(|h| h.handle);
-                r.detach()?;
-                let h = hosted
-                    .or_else(|| native::find(r.child.id()))
-                    .ok_or("请在工具内正常退出")?;
-                native::request_close(h, r.child.id())?;
+                let r = self.running.get(id).ok_or("工具已退出")?;
+                r.request_close(q["pid"].as_u64())?;
             }
             "sync" => {
                 let rect: Option<Bounds> =

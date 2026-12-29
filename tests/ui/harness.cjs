@@ -43,7 +43,13 @@ function installMock() {
       if (q.op === "pick") return mock.pickTool;
       if (q.op === "list") return mock.tools || [];
       if (q.op === "save") return mock.tools = q.tools;
-      if (q.op === "close") delete live[q.id];
+      if (q.op === "close") {
+        const tool = live[q.id];
+        if (!tool || q.pid !== tool.pid) throw Error("工具已切换，请重新操作");
+        if (tool.activity === "busy") throw Error("检测到烧录活动，请等待完成后再操作");
+        if (tool.activity === "unknown") throw Error("未能识别烧录状态，请在工具内退出");
+        delete live[q.id];
+      }
       if (q.op === "exitPlan") {
         const confirmed = {};
         let busy = 0;
@@ -70,7 +76,10 @@ function installMock() {
         live[q.id] ??= {pid: 101, mode: t.external ? "external" : "embedded"};
       }
       if (q.op === "mode") live[q.id].mode = q.external ? "external" : "embedded";
-      return structuredClone(live);
+      // Activity is probed natively at action time, not part of the sync response.
+      const sessions = structuredClone(live);
+      for (const tool of Object.values(sessions)) delete tool.activity;
+      return sessions;
     }
     if (cmd === "quit") {
       window.mock.quit = true;

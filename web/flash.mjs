@@ -196,12 +196,14 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
     return rect;
   }
   let queue = Promise.resolve();
+  let restarting = "";
   function runtime(op, fields) {
     const run = queue.then(async () => {
       const data = await request(op, op === "sync" ? { id: selected, rect: rectangle() } : fields);
       const before = live;
       live = data;
-      for (const t of tools) if (before[t.id] && !live[t.id]) notify(t.name + " 已退出", true);
+      for (const t of tools)
+        if (before[t.id] && !live[t.id] && t.id !== restarting) notify(t.name + " 已退出", true);
       render();
       clearTimeout(timer);
       if (running()) {
@@ -344,7 +346,6 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
       row.setAttribute("role", "menuitem");
       row.tabIndex = -1;
       row.removeAttribute("title");
-      row.dataset.label = row.getAttribute("aria-label");
     }
     const anchor = origin.getBoundingClientRect();
     document.body.append(el);
@@ -356,22 +357,16 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
     el.style.top = Math.max(4, Math.min(y, innerHeight - el.offsetHeight - 4)) + "px";
     rows[0].focus({ preventScroll: true });
     schedule();
-    const confirm = {
-      flashRestart: "确认空闲，重启工具",
-      flashClose: "确认空闲，退出工具",
-      flashRemove: "确认移除配置（保留程序）",
-    };
     el.onclick = (e) => {
       e.stopPropagation();
       const row = e.target.closest("button");
       if (!row) return;
       const a = row.dataset.action;
-      if (confirm[a] && !row.classList.contains("confirm")) {
-        for (const other of rows) {
-          other.classList.toggle("confirm", other === row);
-          other.querySelector("span").textContent = other === row ? confirm[a] : other.dataset.label;
-          other.setAttribute("aria-label", other.querySelector("span").textContent);
-        }
+      if (a === "flashRemove" && !row.classList.contains("confirm")) {
+        const label = "确认移除配置（保留程序）";
+        row.classList.add("confirm");
+        row.querySelector("span").textContent = label;
+        row.setAttribute("aria-label", label);
         return;
       }
       dismiss(true);
@@ -429,8 +424,10 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
   }
   async function close(t, restart) {
     pending = true;
+    const origin = project;
+    if (restart) restarting = t.id;
     try {
-      await runtime("close", { id: t.id });
+      await runtime("close", { id: t.id, pid: live[t.id]?.pid });
       await runtime("sync");
       if (!restart) return;
       for (let i = 0; i < 24 && live[t.id]; i++) {
@@ -438,11 +435,15 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
         await runtime("sync");
       }
       if (live[t.id]) throw Error("工具尚未退出，已取消重启");
-      if (selected === t.id) {
+      // Selecting a hidden tool earlier would resize its HWND during WM_CLOSE.
+      if (project === origin) {
+        choose(t.id);
+        restarting = "";
         await runtime("start", { id: t.id });
         await runtime("sync");
       }
     } finally {
+      restarting = "";
       pending = false;
     }
   }
@@ -471,10 +472,9 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
         tools.filter((x) => x !== t),
         selected,
       );
-    if (a === "flashClose") return close(t, false);
+    if (a === "flashClose" || a === "flashRestart") return close(t, a === "flashRestart");
     choose(id);
     if (a === "flashCenter" || a === "flashReset") return frame.command(a.slice(5));
-    if (a === "flashRestart") return close(t, true);
     if (a === "flashDetach") return detach(id);
     if (a === "flashEmbed") return change("mode", { id, external: false });
     if (a === "flashStart" || a === "flashSelect") {
