@@ -1,7 +1,7 @@
 // A layout contains pane names and geometry only. Sessions and models never live here.
-export const scenes = ["source", "build", "transfer", "serial", "shell"];
+export const scenes = ["source", "build", "transfer", "flash", "serial", "shell"];
 export const toolPanes = ["files", "git", "shell"];
-export const panes = ["source", "files", "git", "shell", "build", "transfer", "serial"];
+export const panes = ["source", "files", "git", "shell", "build", "transfer", "flash", "serial"];
 export const zones = ["left", "right", "top", "bottom", "center"];
 export const leaf = (id) => ({ tabs: [id], active: id });
 export const split = (axis, a, b, ratio = 0.5) => ({ axis, a, b, ratio });

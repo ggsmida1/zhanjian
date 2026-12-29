@@ -96,6 +96,8 @@ impl Running {
 
 #[derive(Default)]
 pub(crate) struct Registry {
+    viewport: isize,
+    frame: Option<Bounds>,
     picked: Option<String>,
     running: HashMap<String, Running>,
     exiting: bool,
@@ -122,6 +124,9 @@ fn list(file: &Path) -> Result<Value, String> {
 }
 
 impl Registry {
+    pub(crate) fn init(&mut self, main: windows_sys::Win32::Foundation::HWND) {
+        self.viewport = native::viewport(main);
+    }
     fn save(&mut self, file: &Path, next: Vec<Tool>) -> Result<(), String> {
         let old = catalog(file)?;
         let mut ids = HashSet::new();
@@ -169,7 +174,7 @@ impl Registry {
         Ok(())
     }
 
-    fn handle(&mut self, file: &Path, parent: isize, q: Value) -> Result<Value, String> {
+    fn handle(&mut self, file: &Path, q: Value) -> Result<Value, String> {
         if self.exiting {
             return Err("工作台正在退出".into());
         }
@@ -213,25 +218,49 @@ impl Registry {
             }
             "close" => {
                 let r = self.running.get_mut(id).ok_or("工具已退出")?;
+                let hosted = r.hosted.as_ref().filter(|h| h.valid()).map(|h| h.handle);
                 r.detach()?;
-                let h = native::find(r.child.id()).ok_or("请在工具内正常退出")?;
+                let h = hosted
+                    .or_else(|| native::find(r.child.id()))
+                    .ok_or("请在工具内正常退出")?;
                 native::request_close(h, r.child.id())?;
             }
             "sync" => {
                 let rect: Option<Bounds> =
                     serde_json::from_value(q["rect"].clone()).map_err(error)?;
+                if rect.is_some_and(|r| {
+                    [r.x, r.y, r.width, r.height]
+                        .iter()
+                        .any(|n| !(0..=65535).contains(n))
+                }) {
+                    return Err("工具窗口尺寸无效".into());
+                }
                 for (key, r) in &mut self.running {
-                    if let Err(e) = r.update(parent, if key == id { rect } else { None }) {
+                    if let Err(e) = r.update(self.viewport, if key == id { rect } else { None }) {
                         r.detach()?;
                         r.warning = format!("无法内嵌，已保留独立窗口：{e}");
                     }
+                }
+                let frame = self
+                    .running
+                    .get(id)
+                    .and_then(|r| r.hosted.as_ref())
+                    .and_then(|h| rect.map(|b| h.clip(b)));
+                if self.frame != frame {
+                    native::position(self.viewport, frame);
+                    self.frame = frame;
                 }
             }
             _ => return Err("未知工具操作".into()),
         }
         let mut result = json!({});
         for (key, r) in &self.running {
-            result[key] = json!({"pid":r.child.id(),"mode":if r.external{"external"}else if r.hosted.is_some(){"embedded"}else{"starting"},"warning":r.warning});
+            result[key] = json!({
+                "pid": r.child.id(),
+                "mode": if r.external {"external"} else if r.hosted.is_some() {"embedded"} else {"starting"},
+                "fixed": r.hosted.as_ref().and_then(Hosted::fixed),
+                "warning": r.warning
+            });
         }
         Ok(result)
     }
@@ -251,7 +280,6 @@ pub(crate) async fn flash(
         .app_config_dir()
         .map_err(error)?
         .join("flash-tools.json");
-    let parent = window.hwnd().map_err(error)?.0 as isize;
     let store = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         if q["op"] == "pick" {
@@ -263,7 +291,7 @@ pub(crate) async fn flash(
             store.lock().map_err(error)?.picked = Some(path.clone());
             return Ok(json!(path));
         }
-        store.lock().map_err(error)?.handle(&file, parent, q)
+        store.lock().map_err(error)?.handle(&file, q)
     })
     .await
     .map_err(error)?

@@ -1,0 +1,41 @@
+#flashPane {
+  border:1px solid var(--line); border-radius:0 0 7px 7px;
+  container:flash / inline-size;
+}
+.flashBar, .flashTabs, .flashActions { display:flex; align-items:center; min-width:0; gap:3px; }
+.flashBar { padding:4px 7px; flex:none; background:var(--soft); border-bottom:1px solid var(--line); }
+.flashBar button { flex:none; padding:6px 8px; color:var(--sub); font-size:13px; height:30px; }
+.flashBar button:hover { color:var(--ink); }
+.flashTabs { overflow:auto; scrollbar-width:none; }
+.flashBar .flashTab { max-width:200px; position:relative; gap:7px; touch-action:none; cursor:grab; }
+.flashTab img { width:17px; height:17px; flex:none; }
+.flashTab i { width:6px; height:6px; border-radius:50%; background:var(--accent); flex:none; }
+.flashTab.on { color:var(--ink); background:var(--bg); box-shadow:inset 0 -2px var(--accent); }
+.flashTab.moving { opacity:.4; }
+.flashTab.insert::before,.flashTabs.append .flashTab:last-child::after {
+  content:""; position:absolute; left:0; height:20px; width:3px; background:var(--accent); border-radius:2px;
+}
+.flashTabs.append .flashTab:last-child::after { left:auto; right:0; }
+.flashActions { flex:none; margin-left:auto; }
+.flashHost { flex:1; min-height:0; overflow:auto; display:flex; background:var(--bg); }
+.flashHost.native { background:var(--frame); }
+.flashCanvas { flex:none; }
+.flashIntro {
+  width:min(100%,560px); display:flex; flex-direction:column; align-items:center; padding:24px;
+  margin:auto; gap:10px; text-align:center; color:var(--sub); font-size:13px;
+}
+.flashIntro h2 { font-size:19px; font-weight:550; color:var(--ink); margin:3px 0 0; overflow-wrap:anywhere; }
+.flashIcon { width:62px; height:62px; border-radius:16px; background:var(--soft); display:grid; place-items:center; color:var(--accent); }
+.flashIcon :is(img,svg) { width:32px; height:32px; }
+.flashPath { font-size:13px; color:var(--sub); overflow-wrap:anywhere; max-width:100%; user-select:text; }
+.flashIntro small { font-size:12px; }
+.flashIntro button { max-width:100%; margin-top:10px; padding:9px 16px; background:var(--pick); color:var(--accent); border:1px solid color-mix(in srgb,var(--accent) 35%,transparent); }
+.flashIntro button:hover { border-color:var(--accent); }
+.flashMenu { display:flex; gap:5px; flex-wrap:wrap; }
+.flashMenu button { background:var(--soft); }
+.flashMenu button:hover { background:var(--pick); color:var(--accent); }
+@container flash (max-width:440px) {
+  .flashActions button span { display:none; }
+  .flashBar { padding-inline:3px; }
+  .flashBar button { padding-inline:5px; }
+}

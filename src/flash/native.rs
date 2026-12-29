@@ -12,6 +12,53 @@ pub(super) struct Bounds {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    #[serde(default)]
+    pub left: i32,
+    #[serde(default)]
+    pub top: i32,
+}
+
+// The UI thread owns this clip window. The OS destroys it with the main window.
+// Keeping a separate viewport avoids resizing legacy fixed-pixel dialogs or
+// rewriting their window regions when the user drags a splitter.
+pub(super) fn viewport(parent: HWND) -> isize {
+    unsafe {
+        CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            null_mut(),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        ) as isize
+    }
+}
+
+pub(super) fn position(view: isize, rect: Option<Bounds>) {
+    if view == 0 {
+        return;
+    }
+    unsafe {
+        if let Some(r) = rect {
+            SetWindowPos(
+                view as HWND,
+                HWND_TOP,
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        } else {
+            ShowWindowAsync(view as HWND, SW_HIDE);
+        }
+    }
 }
 
 fn belongs(hwnd: HWND, pid: u32) -> bool {
@@ -142,6 +189,25 @@ impl Hosted {
         belongs(h, self.pid) && unsafe { GetParent(h) as isize == self.parent }
     }
 
+    pub fn fixed(&self) -> Option<[i32; 2]> {
+        (self.style as u32 & WS_THICKFRAME == 0).then_some([
+            self.saved.right - self.saved.left,
+            self.saved.bottom - self.saved.top,
+        ])
+    }
+
+    pub fn clip(&self, mut r: Bounds) -> Bounds {
+        if let Some([w, h]) = self.fixed() {
+            r.x += (r.width - w).max(0) / 2;
+            r.y += (r.height - h).max(0) / 2;
+            r.width = r.width.min(w);
+            r.height = r.height.min(h);
+        }
+        r.left = 0;
+        r.top = 0;
+        r
+    }
+
     pub fn layout(&mut self, target: Option<Bounds>) -> Result<(), String> {
         if self.last == target {
             return Ok(());
@@ -152,20 +218,11 @@ impl Hosted {
         }
         unsafe {
             if let Some(mut r) = target {
-                let mut client = RECT::default();
-                if GetClientRect(self.parent as HWND, &mut client) == 0 {
-                    return Err(last_error());
-                }
-                r.x = r.x.clamp(0, client.right);
-                r.y = r.y.clamp(0, client.bottom);
-                r.width = r.width.clamp(0, client.right - r.x);
-                r.height = r.height.clamp(0, client.bottom - r.y);
-                // Fixed-size dialogs cannot reflow; center them instead of stretching their chrome.
-                if self.style as u32 & WS_THICKFRAME == 0 {
-                    let width = r.width.min(self.saved.right - self.saved.left);
-                    let height = r.height.min(self.saved.bottom - self.saved.top);
-                    r.x += (r.width - width) / 2;
-                    r.y += (r.height - height) / 2;
+                r.x = 0;
+                r.y = 0;
+                if let Some([width, height]) = self.fixed() {
+                    r.x = -r.left.clamp(0, (width - r.width).max(0));
+                    r.y = -r.top.clamp(0, (height - r.height).max(0));
                     r.width = width;
                     r.height = height;
                 }
@@ -230,7 +287,12 @@ pub(super) fn activate(handle: isize, pid: u32) {
 
 pub(super) fn request_close(handle: isize, pid: u32) -> Result<(), String> {
     let h = handle as HWND;
-    if !belongs(h, pid) || unsafe { PostMessageW(h, WM_CLOSE, 0, 0) } == 0 {
+    if !belongs(h, pid)
+        || unsafe {
+            GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_DISABLED != 0
+                || PostMessageW(h, WM_CLOSE, 0, 0) == 0
+        }
+    {
         return Err("请在工具内正常退出后再启动".into());
     }
     Ok(())

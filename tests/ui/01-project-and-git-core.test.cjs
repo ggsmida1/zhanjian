@@ -167,7 +167,7 @@ test("workbench navigation uses unified tool toggles, preserves sessions and dro
   })));
   await p.reload();
   await p.locator("[data-action=file]").first().waitFor();
-  assert.deepEqual(await p.locator("#tools button").allTextContents(), ["源码", "编译", "传输", "串口", "", "终端", "文件", "Git", "终端"]);
+  assert.deepEqual(await p.locator("#tools button").allTextContents(), ["源码", "编译", "传输", "烧录", "串口", "终端", "文件", "Git", "终端"]);
   assert.equal(await p.locator("[data-pane]:visible").count(), 2);
   assert.ok(await pane(p, "source").isVisible());
   assert.ok(await pane(p, "files").isVisible());

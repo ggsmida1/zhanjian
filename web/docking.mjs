@@ -21,6 +21,7 @@ export const names = {
   shell: "终端",
   build: "编译",
   transfer: "传输",
+  flash: "烧录",
   serial: "串口",
 };
 const symbols = {
@@ -30,6 +31,7 @@ const symbols = {
   shell: "Terminal",
   build: "Hammer",
   transfer: "ArrowLeftRight",
+  flash: "Cpu",
   serial: "Usb",
 };
 const zoneNames = { left: "左侧", right: "右侧", top: "上方", bottom: "下方", center: "合并为标签" };
@@ -43,7 +45,7 @@ const box = (element, r) =>
 const node = (tag, cls) => Object.assign(document.createElement(tag), { className: cls });
 
 // Panes are long-lived DOM nodes. Only split handles and tab strips are rebuilt.
-export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide, isHiddenPane, tabBadge }) {
+export function createDock({ icons, changed, canChange, attachWindow, notify, button, beforeHide, isHiddenPane, tabBadge, popNative }) {
   const area = document.getElementById("workspace"),
     shell = document.getElementById("workspaceShell") || area,
     chrome = document.getElementById("dockChrome");
@@ -456,6 +458,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     }
   }
   function pop(id, x = window.screenX + 80, y = window.screenY + 80) {
+    if (id === "flash") return popNative();
     if (floats.has(id)) {
       floats.get(id).win.focus();
       return;
@@ -827,17 +830,16 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       id === "git" ? "GitBranch" : symbols[id],
       cls,
       label + (a !== "scene" ? " · 点击展开/收起，拖动到任意面板合并或分屏"
-        : id === "shell" ? " · 打开终端工作区，复用当前工程会话" : " · 拖动到面板边缘分屏，中央合并"),
+        : id === "shell" ? " · 打开终端工作区，复用当前工程会话"
+        : id === "serial" ? " · 右键快速连接，拖动到面板边缘分屏" : " · 拖动到面板边缘分屏，中央合并"),
       id,
     ).replace("<button ", '<button data-drag="' + id + '" ');
   nav.innerHTML =
     navButton("source", "scene") +
     navButton("build", "scene") +
     navButton("transfer", "scene") +
-    '<div class="scenePair">' +
+    navButton("flash", "scene") +
     navButton("serial", "scene") +
-    button("serial", "", "PanelBottom", "quick", "快速连接或在下方显示串口") +
-    "</div>" +
     navButton("shell", "scene") +
     '<span class="grow"></span>' +
     '<div class="toolToggles" role="group" aria-label="自由面板开关">' +

@@ -171,6 +171,13 @@ fn main() {
     tauri::Builder::default()
         .manage(Store::default())
         .manage(flash::FlashStore::default())
+        .setup(|app| {
+            if let Some(main) = app.get_webview_window("main") {
+                let hwnd = main.hwnd()?.0;
+                app.state::<flash::FlashStore>().lock().unwrap().init(hwnd);
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;

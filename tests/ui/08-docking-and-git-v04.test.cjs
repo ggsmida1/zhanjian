@@ -3817,7 +3817,7 @@ test("Unified 文件/Git/终端 docking: toggle bar, exact tab-slot insertion, i
   });
 
   // The terminal has a full scene as well as a dock toggle.
-  assert.deepEqual(await p.locator("#tools .sceneButton").allTextContents(), ["源码", "编译", "传输", "串口", "终端"]);
+  assert.deepEqual(await p.locator("#tools .sceneButton").allTextContents(), ["源码", "编译", "传输", "烧录", "串口", "终端"]);
   assert.deepEqual(await p.locator("#tools .toolToggle").allTextContents(), ["文件", "Git", "终端"]);
 
   // 2. Clicking Git toggles Git open right inside 源码 (no separate Git page) and clicking again closes it

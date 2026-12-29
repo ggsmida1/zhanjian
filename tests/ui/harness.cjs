@@ -37,6 +37,20 @@ function installMock() {
     }
     if (cmd === "focus_main") return;
     if (cmd === "connected") return 0;
+    if (cmd === "flash") {
+      (mock.flashCalls ??= []).push(q);
+      const live = mock.flashLive ??= {};
+      if (q.op === "pick") return mock.pickTool;
+      if (q.op === "list") return mock.tools || [];
+      if (q.op === "save") return mock.tools = q.tools;
+      if (q.op === "close") delete live[q.id];
+      if (q.op === "start") {
+        const t = mock.tools.find(x => x.id === q.id);
+        live[q.id] ??= {pid: 101, mode: t.external ? "external" : "embedded"};
+      }
+      if (q.op === "mode") live[q.id].mode = q.external ? "external" : "embedded";
+      return structuredClone(live);
+    }
     if (cmd === "quit") {
       window.mock.quit = true;
       return;
@@ -378,6 +392,7 @@ async function app(t) {
       )
       .first();
   const click = async (a, v) => {
+    if (a === "serial") return scene(p, "serial").click({button:"right"});
     if (a === "git") return scene(p, "git").click();
     if (a === "tree") {
       if (await pane(p, "git").isVisible()) await scene(p, "git").click();

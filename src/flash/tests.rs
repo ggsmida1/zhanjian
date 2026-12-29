@@ -16,7 +16,7 @@ fn only_user_picked_local_exes_can_be_registered() {
     assert!(executable(r"\\example\share\tool.exe").is_err());
     assert!(executable("file.exe").is_err());
     assert!(state
-        .handle(&file, 0, json!({"op":"start","id":"unknown"}))
+        .handle(&file, json!({"op":"start","id":"unknown"}))
         .is_err());
     state.picked = Some(exe);
     state.save(&file, vec![tool.clone()]).unwrap();
@@ -81,6 +81,8 @@ fn native_window_smoke() {
         y: 40,
         width: 1100,
         height: 720,
+        left: 0,
+        top: 0,
     });
     run.update(host as isize, rect).unwrap();
     pump(600);

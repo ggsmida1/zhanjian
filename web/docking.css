@@ -112,10 +112,7 @@ body.ocean {
 #tools .toolToggle.on svg { color:var(--accent); }
 #tools .toolToggle.pinned { color:var(--ink); border-color:var(--line); }
 #tools .toolToggle.pinned svg { color:var(--accent); }
-.scenePair { display:flex; align-items:center; gap:0; }
 .layoutActions { flex-wrap:wrap; }
-#tools .scenePair .quick { width:25px; padding:4px; }
-#tools .quick svg { width:14px; height:14px; color:var(--sub); }
 .sceneCount { padding:1px 5px; background:var(--soft); color:var(--accent); border-radius:5px; font-size:11px; min-width:16px; }
 .sceneCount.bad { background:var(--warn); color:var(--bad); }
 [data-drag], .dockDivider { touch-action:none; }

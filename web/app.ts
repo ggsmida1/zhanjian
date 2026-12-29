@@ -3,6 +3,7 @@ import { fileIcon } from "./file-icons.mjs";
 import { createLogView } from "./log-view.mjs";
 import { createBuildPanel } from "./build-panel.mjs";
 import { createTransfers } from "./transfer.mjs";
+import { createFlash } from "./flash.mjs";
 import { createDock, names as paneNames } from "./docking.mjs";
 import { registerWindow } from "monaco-editor/esm/vs/base/browser/dom.js";
 import { createGitPanel, commitSources } from "./git.mjs";
@@ -1721,6 +1722,7 @@ function displayTool(focusTerminal = false) {
     logs[kind].bind(kind === "serial" ? serial : active, dock.visible(kind), kind === "serial" ? [] : projectTasks());
   if (dock.visible("build")) buildPanel.bind(w);
   if (dock.visible("transfer")) transfers.bind(w);
+  flash.bind(w ? identity(w) : "", dock.visible("flash"));
   sceneBadge("serial", serial ? (serial.closed || serial.closeFailed ? "!" : "●") : "", !!(serial?.closed || serial?.closeFailed));
   for (const s of sessions) s.el.hidden = s !== shell;
   if (dock.visible("shell")) {
@@ -2011,6 +2013,7 @@ async function action(a, v = "", trigger = null) {
   }
   if (a.startsWith("bsp")) return buildPanel.action(a,v);
   if (a.startsWith("transfer")) return transfers.action(a,v);
+  if (a.startsWith("flash")) return flash.action(a,v);
   if (a === "panelToggle") {
     if (!w && (v === "git" || v === "files" || v === "shell")) return projects();
     if (dock.floating(v)) {
@@ -2812,11 +2815,13 @@ function restoredTabs(saved) {
   }
   return tabs;
 }
-function finishExit() {
+async function finishExit() {
+  if (flash.busy()) return notify("请等待烧录工具操作完成后再退出");
   cancelSerialReconnect(serial);
   storeWorkspace();
   dock.dispose();
-  return invoke("quit");
+  try { await invoke("quit"); }
+  catch (e) { notify(e); return false; }
 }
 window.requestExit = async () => {
   if (switchingBranch) return notify("正在切换分支，请稍后退出");
@@ -2828,10 +2833,13 @@ window.requestExit = async () => {
     x.tabs.filter((f) => f.dirty).map((f) => address(x) + " / " + f.path),
   );
   const liveShell = sessions.some(s => !s.closed);
-  if (!dirty.length && !connected && !serial && !liveShell && !pendingSerial.size && !transfers.pending()) return finishExit();
+  if (flash.busy()) return notify("请等待烧录工具操作完成后再退出");
+  const liveTools = flash.running();
+  if (!dirty.length && !connected && !serial && !liveShell && !pendingSerial.size && !transfers.pending() && !liveTools) return finishExit();
   form(
     "退出工作台？",
     dirty.map((t) => cap("未保存 · " + t)).join("") +
+      (liveTools ? cap("烧录工具仍在运行。退出后会转为独立窗口，不会结束其进程。") : "") +
       (transfers.pending() ? cap("退出会中断文件传输并清空队列。") : "") +
       (pendingSerial.size ? cap("串口正在连接或释放，退出会中断连接。") : "") +
       (sessions.some(s => !s.closed && s.status === "连接中") ? cap("终端正在连接，尚未发送的输入会丢失。") : "") +
@@ -2976,7 +2984,14 @@ function layoutDialog() {
   const picker = dialog.querySelector<HTMLSelectElement>("[name=pane]");
   if (picker) picker.value=targets[0]==="serial"?"source":"serial";
 }
+const flash = createFlash({pane:$("flashPane"), btn, esc, icons:ICONS, form, dialog, invoke, notify, uid});
+$("tools").addEventListener("contextmenu", (e) => {
+  if (!eventEl(e.target)?.closest('[data-drag="serial"]')) return;
+  e.preventDefault();
+  action("serial").catch(notify);
+});
 dock = createDock({
+  popNative: () => flash.detach().catch(notify),
   icons: ICONS, button:btn, notify, attachWindow,
   isHiddenPane: (id) => (id === "files" || id === "git") && !w,
   tabBadge: (id) => (id === "git" && w ? gitBadgeInfo(w.git) : null),
