@@ -3,6 +3,7 @@ import {
   group,
   halves,
   leaf,
+  paneRect,
   place,
   remove,
   scenes,
@@ -48,6 +49,10 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     chrome = document.getElementById("dockChrome");
   const hint = document.getElementById("dropHint"),
     nav = document.getElementById("tools");
+  const ghost = node("div", "dockGhost");
+  ghost.hidden = true;
+  ghost.setAttribute("aria-hidden", "true");
+  document.body.append(ghost);
   const elements = new Map([...area.querySelectorAll("[data-pane]")].map((el) => [el.dataset.pane, el]));
   const floats = new Map(),
     regions = new Map(),
@@ -78,15 +83,15 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
   const visible = (id) => floats.has(id) || regions.has(id);
   const inTree = (id) => floats.has(id) || !!group(currentTree(), id);
   // Dividers resize the original tree even when some panes are floating or temporarily hidden.
-  function currentTree(t = tree()) {
-    if (zoom && !floats.has(zoom) && !isHiddenPane?.(zoom) && group(t, zoom)) return leaf(zoom);
+  function currentTree(t = tree(), focus = zoom, returning = "") {
+    if (focus && !floats.has(focus) && !isHiddenPane?.(focus) && group(t, focus)) return leaf(focus);
     if (!floats.size && !isHiddenPane) return t;
     if (t.tabs) {
-      const tabs = t.tabs.filter((id) => !floats.has(id) && !isHiddenPane?.(id));
+      const tabs = t.tabs.filter((id) => (id === returning || !floats.has(id)) && !isHiddenPane?.(id));
       return tabs.length ? { tabs, active: tabs.includes(t.active) ? t.active : tabs[0] } : null;
     }
-    const a = currentTree(t.a),
-      b = currentTree(t.b);
+    const a = currentTree(t.a, focus, returning),
+      b = currentTree(t.b, focus, returning);
     return a && b ? { ...t, a, b, original: t } : a || b;
   }
   function paneActions(id) {
@@ -229,8 +234,12 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       dragFrame = 0;
     }
     if (gesture?.el.hasPointerCapture(gesture.pointer)) gesture.el.releasePointerCapture(gesture.pointer);
+    gesture?.el.classList.remove("dockLifted");
+    gesture?.origin?.classList.remove("dockOrigin");
+    gesture?.header?.classList.remove("dockOrigin");
+    clearPreview();
+    ghost.hidden = true;
     gesture = null;
-    hint.hidden = true;
     document.body.classList.remove("draggingPane");
   }
   function migrateLegacySource() {
@@ -419,11 +428,12 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     zoom = zoom === id ? "" : id;
     refresh();
   }
+  const placed = (id, target, where, insertIndex) =>
+    place(tree(), id, target, where, splitRatio(id, target, where), insertIndex);
   function move(id, target, where, insertIndex = -1) {
     if (floats.has(id)) dockBack(id, false);
     zoom = "";
-    const t = place(tree(), id, target, where, splitRatio(id, target, where), insertIndex);
-    save(t);
+    save(placed(id, target, where, insertIndex));
     refresh();
   }
   function dockBack(id, update = true) {
@@ -546,80 +556,102 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       const headR = stripEl.getBoundingClientRect();
       if (headR.width <= 0 || headR.height <= 0) continue;
       if (e.clientY < headR.top - 4 || e.clientY > headR.bottom + 4) continue;
-      const actionsLeft = stripEl.querySelector(".dockControl")?.getBoundingClientRect().left ?? headR.right - 6;
       if (e.clientX < headR.left - 2 || e.clientX > headR.right + 2) continue;
-      const tabBtns = [...stripEl.querySelectorAll('.dockTabs [data-dock="tab"]')];
-      if (!tabBtns.length) continue;
-      const rects = tabBtns.map((b) => b.getBoundingClientRect());
-      let insertIndex = rects.length;
-      for (let i = 0; i < rects.length; i++) {
-        if (e.clientX < rects[i].left + rects[i].width / 2) {
-          insertIndex = i;
-          break;
-        }
-      }
-      const tabs = info.group.tabs;
-      const curIdx = dragId ? tabs.indexOf(dragId) : -1;
-      if (curIdx !== -1) {
-        if (tabs.length === 1) return null;
-        if (insertIndex === curIdx || insertIndex === curIdx + 1) return null;
-      }
-      let preview;
-      const slotH = Math.max(22, headR.height - 6);
-      const slotY = headR.top - shellRect.top + 3;
-      if (insertIndex === rects.length) {
-        const lastR = rects[rects.length - 1];
-        const slotX = Math.min(lastR.right + 4, Math.max(headR.left + 4, actionsLeft - 52));
-        const slotW = Math.max(44, Math.min(72, actionsLeft - slotX - 4));
-        preview = { x: slotX - shellRect.left, y: slotY, width: slotW, height: slotH };
-      } else if (insertIndex === 0) {
-        const firstR = rects[0];
-        const slotW = Math.min(48, Math.max(28, Math.round(firstR.width * 0.55)));
-        preview = { x: Math.max(headR.left + 2, firstR.left) - shellRect.left, y: slotY, width: slotW, height: slotH };
-      } else {
-        const leftR = rects[insertIndex - 1];
-        const rightR = rects[insertIndex];
-        const midX = (leftR.right + rightR.left) / 2;
-        const slotW = 36;
-        preview = { x: Math.max(headR.left + 2, midX - slotW / 2) - shellRect.left, y: slotY, width: slotW, height: slotH };
-      }
+      const bar = stripEl.querySelector(".dockTabs");
+      const bounds = bar.getBoundingClientRect();
+      const buttons = [...bar.children];
+      if (!buttons.length) continue;
+      // Measure unshifted slots even while the buttons slide aside.
+      const origin = bounds.left - bar.scrollLeft;
+      let insertIndex = buttons.findIndex((b) => e.clientX < origin + b.offsetLeft + b.offsetWidth / 2);
+      if (insertIndex < 0) insertIndex = buttons.length;
+      const curIdx = info.group.tabs.indexOf(dragId);
+      if (curIdx >= 0 && (insertIndex === curIdx || insertIndex === curIdx + 1)) return null;
+      const before = buttons[insertIndex];
+      const last = buttons.at(-1);
+      const slot = origin + (before ? before.offsetLeft : last.offsetLeft + last.offsetWidth + 3);
+      const preview = {
+        x: Math.max(bounds.left, Math.min(slot, bounds.right - 3)) - shellRect.left,
+        y: headR.top - shellRect.top + 5,
+        width: 3,
+        height: headR.height - 10,
+      };
       const label =
         curIdx !== -1
           ? names[dragId] + " · 调整标签顺序"
           : names[dragId] + " · 合并到「" + names[info.group.active] + "」标签栏";
-      return { where: "center", target: info.group.active, insertIndex, preview, label };
+      return { where: "center", target: info.group.active, insertIndex, preview, before, label };
     }
-    // 2. Check pane bodies for edge splits and cross-group center merges.
+    // Use the original regions for hit testing: a preview must never move its own target.
     if (y >= 0 && y <= rect.height && (x < 0 || x > rect.width) && rect.width > 0) {
       x = Math.max(1, Math.min(rect.width - 1, x));
     }
-    const ox = rect.left - shellRect.left,
-      oy = rect.top - shellRect.top;
-    const cur = currentTree();
     for (const [target, r] of regions) {
       if (r.width <= 0 || r.height <= 0) continue;
       const rx = (x - r.x) / r.width,
         ry = (y - r.y) / r.height;
       if (rx < 0 || rx > 1 || ry < 0 || ry > 1) continue;
-      const g = group(cur, target);
-      if (dragId && g?.tabs.includes(dragId) && g.tabs.length === 1) return null;
+      const g = strips.get(target)?.group || leaf(target);
       const where = zoneAt(rx, ry);
-      if (where === "center" && dragId && g?.tabs.includes(dragId)) return null;
-      const preview = { x: r.x + ox, y: r.y + oy, width: r.width, height: r.height };
-      if (where === "left" || where === "right") {
-        const ratio = dragId ? splitRatio(dragId, target, where) : 0.5;
-        const frac = where === "left" ? ratio : 1 - ratio;
-        preview.width = Math.round(r.width * frac);
-        if (where === "right") preview.x += r.width - preview.width;
-      } else if (where !== "center") {
-        const ratio = dragId ? splitRatio(dragId, target, where) : 0.5;
-        const frac = where === "top" ? ratio : 1 - ratio;
-        preview.height = Math.round(r.height * frac);
-        if (where === "bottom") preview.y += r.height - preview.height;
-      }
-      return { where, target, insertIndex: -1, preview };
+      if (g.tabs.includes(dragId) && (g.tabs.length === 1 || where === "center")) return null;
+      return { where, target, insertIndex: -1 };
     }
     return null;
+  }
+  function clearPreview() {
+    if (gesture) {
+      gesture.before?.classList.remove("dockInsert");
+      gesture.before = null;
+      gesture.previewKey = "";
+    }
+    elements.get("source").classList.remove("dockMakeRoom");
+    hint.hidden = true;
+    hint.classList.remove("glide");
+  }
+  function preview(id, dest) {
+    if (!dest) return clearPreview();
+    const { target, where, insertIndex, before } = dest;
+    const mode = dest.out ? "out" : dest.preview ? "slot" : "pane";
+    const key = [mode, target, where, insertIndex, area.clientWidth, area.clientHeight].join(":");
+    if (gesture.previewKey === key && mode !== "slot") return;
+    gesture.previewKey = key;
+    if (gesture.before !== before) {
+      gesture.before?.classList.remove("dockInsert");
+      before?.classList.add("dockInsert");
+      gesture.before = before;
+    }
+    let r = dest.preview;
+    const source = elements.get("source");
+    let room = null;
+    if (mode === "out") {
+      r = { x: 0, y: 0, width: shell.clientWidth, height: 46 };
+    } else if (mode === "pane") {
+      // Simulate the actual drop, including removal of the previous slot and unzoom.
+      const next = currentTree(placed(id, target, where, insertIndex), "", id);
+      const bounds = { x: area.offsetLeft, y: area.offsetTop, width: area.clientWidth, height: area.clientHeight };
+      r = paneRect(next, id, bounds);
+      if (!r) return clearPreview();
+      if (target === "source" && where !== "center" && source.classList.contains("headless")) {
+        room = paneRect(next, "source", bounds);
+      }
+    }
+    // Visually move and crop code, without reflowing Monaco or resizing a live PTY on hover.
+    if (room) {
+      const original = regions.get("source");
+      source.style.setProperty("--dock-x", room.x - area.offsetLeft - original.x + "px");
+      source.style.setProperty("--dock-y", room.y - area.offsetTop - original.y + "px");
+      source.style.setProperty("--dock-right", Math.max(0, original.width - room.width) + "px");
+      source.style.setProperty("--dock-bottom", Math.max(0, original.height - room.height) + "px");
+    }
+    source.classList.toggle("dockMakeRoom", !!room);
+    hint.classList.toggle("glide", !hint.hidden && hint.dataset.mode === mode && mode === "pane");
+    hint.dataset.mode = mode;
+    hint.hidden = false;
+    box(hint, r);
+    const label = dest.label || (dest.out ? names[id] + " · 拖出为独立窗口"
+      : where === "center" ? names[id] + " · 与「" + names[target] + "」合并为标签"
+      : names[id] + " · 放到「" + names[target] + "」" + zoneNames[where]);
+    hint.setAttribute("aria-label", label);
   }
   function start(e) {
     if (e.button !== 0 || !e.isPrimary || gesture || !canChange()) return;
@@ -652,20 +684,26 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       if (Math.hypot(e.clientX - x, e.clientY - y) < 6) return;
       gesture.moving = true;
       document.body.classList.add("draggingPane");
+      el.classList.add("dockLifted");
+      const strip = strips.get(id);
+      if (strip?.group.tabs.length === 1) {
+        gesture.origin = elements.get(id);
+        gesture.header = strip.el;
+        gesture.origin.classList.add("dockOrigin");
+        gesture.header.classList.add("dockOrigin");
+      }
+      ghost.innerHTML = icons[symbols[id]] + names[id];
+      ghost.hidden = false;
+      gesture.ghostWidth = ghost.offsetWidth;
+      gesture.ghostHeight = ghost.offsetHeight;
     }
     const dest = zone(e, id);
-    hint.hidden = !dest;
-    if (!dest) return;
-    box(hint, dest.preview || { x: 0, y: 0, width: shell.clientWidth, height: 46 });
-    const label = dest.label
-      ? dest.label
-      : dest.out
-        ? names[id] + " · 拖出为独立窗口"
-        : dest.where === "center"
-          ? names[id] + " · 与「" + names[dest.target] + "」合并为标签"
-          : names[id] + " · 放到「" + names[dest.target] + "」" + zoneNames[dest.where];
-    hint.textContent = "";
-    hint.setAttribute("aria-label", label);
+    const gx = Math.max(4, Math.min(innerWidth - gesture.ghostWidth - 4, e.clientX + 12));
+    const offset = dest?.preview ? 28 : 14;
+    const gy = e.clientY + gesture.ghostHeight + offset + 4 > innerHeight
+      ? e.clientY - gesture.ghostHeight - offset : e.clientY + offset;
+    ghost.style.transform = "translate3d(" + gx + "px," + Math.max(4, gy) + "px,0)";
+    preview(id, dest);
   }
   function persistSize(el) {
     if (transient && el.split === transient && transient.axis === "y") {
@@ -691,7 +729,12 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     setTimeout(() => (skipClick = null), 0);
     const dest = zone(e, id);
     if (dest?.out) pop(id, e.screenX, e.screenY);
-    else if (dest) move(id, dest.target, dest.where, dest.insertIndex ?? -1);
+    else if (dest) {
+      move(id, dest.target, dest.where, dest.insertIndex ?? -1);
+      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        elements.get(id).animate([{ opacity: 0.7 }, { opacity: 1 }], { duration: 130, easing: "ease-out" });
+      }
+    }
   }
   nav.addEventListener("pointerdown", start);
   chrome.addEventListener("pointerdown", start);

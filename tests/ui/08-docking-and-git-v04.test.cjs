@@ -351,6 +351,44 @@ test("dock cancelled gesture is inert and stale file or port responses cannot ta
   assert.ok(!await p.isVisible("dialog"));
 });
 
+test("dock preview follows the pointer, gives code room and matches the final split", async t => {
+  const {p, open, click} = await app(t);
+  await open();
+  await click("file", "a.c");
+  const source = pane(p, "source"), button = scene(p, "shell");
+  const r = await source.boundingBox();
+  const hint = p.locator("#dropHint"), ghost = p.locator(".dockGhost");
+  const x = r.x + r.width * 0.12, y = r.y + r.height / 2;
+  await button.hover();
+  await p.mouse.down();
+  await p.mouse.move(x, y, {steps: 8});
+  assert.equal(await ghost.innerText(), "终端");
+  assert.equal(await ghost.locator("svg").count(), 1);
+  assert.equal(await hint.getAttribute("data-mode"), "pane");
+  const start = await ghost.boundingBox();
+  await p.mouse.move(x + 25, y);
+  assert.ok(Math.abs((await ghost.boundingBox()).x - start.x - 25) <= 1);
+  await p.waitForFunction(() => document.querySelector("#sourcePane").getBoundingClientRect().left > 200);
+  await p.keyboard.press("Escape");
+  await p.mouse.up();
+  assert.equal(await ghost.isVisible(), false);
+  assert.equal(await hint.isVisible(), false);
+  assert.deepEqual(await source.boundingBox(), r);
+  await p.emulateMedia({ reducedMotion: "reduce" });
+  await button.hover();
+  await p.mouse.down();
+  await p.mouse.move(x, y);
+  await p.mouse.move(r.x + r.width * 0.5, r.y + r.height * 0.9);
+  assert.equal(await hint.evaluate(el => el.getAnimations().length), 0);
+  const preview = await hint.boundingBox();
+  await p.mouse.up();
+  const header = await strip(p, "shell").boundingBox();
+  const body = await pane(p, "shell").boundingBox();
+  assert.deepEqual(preview, {...header, height: header.height + body.height});
+  assert.equal(await ghost.isVisible(), false);
+  assert.deepEqual(await p.evaluate(() => mock.connections || []), []);
+});
+
 test("dock terminal reconnect is explicit and a live session survives a move and a scene switch",async t=>{
   const {p,open,click,release}=await app(t); await open();await click("file","a.c");
   await dragPane(p,scene(p,"shell"),pane(p,"source"),.5,.92);
@@ -377,7 +415,10 @@ test("dock restored Git beside source keeps code visible, draft stable and previ
   await dragPane(p,scene(p,"serial"),pane(p,"source"),.5,.9);
   assert.ok(await p.evaluate(()=>mock.msg===document.querySelector("#gitMessage") && mock.msg.value==="驱动修改"));
   await click("zoom","git");await click("work");
-  await p.waitForFunction(()=>document.querySelector(".view-lines")?.textContent.replace(/\s/g,"").includes("workingdelta"));
+  // The default preview is now inline; the patch text belongs to the traditional view.
+  await p.locator("#diffEditorHost .view-lines:visible").filter({hasText:/int\s+b\s*=\s*99;/}).first().waitFor();
+  await click("toggleFullDiff");
+  await p.locator("#editor .view-lines:visible").filter({hasText:/working\s+delta/}).first().waitFor();
   assert.ok(await pane(p,"source").isVisible());
   await click("tab","0");
   await p.evaluate(()=>window.requestExit());await p.reload();
@@ -3802,7 +3843,7 @@ test("Unified 文件/Git/终端 docking: toggle bar, exact tab-slot insertion, i
   await p.locator("#dropHint").waitFor({ state: "visible" });
   const afterGitHint = await p.locator("#dropHint").boundingBox();
   assert.ok(
-    afterGitHint.x >= gitTabBox.x + gitTabBox.width - 2 && afterGitHint.height <= gitStripBox.height + 2 && afterGitHint.width <= 90,
+    afterGitHint.x >= gitTabBox.x + gitTabBox.width - 2 && afterGitHint.height <= gitStripBox.height + 2 && afterGitHint.width === 3,
     `expected compact slot box after Git, got ${JSON.stringify(afterGitHint)} vs gitTab=${JSON.stringify(gitTabBox)}`,
   );
   await p.mouse.up();

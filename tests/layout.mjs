@@ -7,6 +7,7 @@ import {
   group,
   halves,
   leaf,
+  paneRect,
   place,
   remove,
   split,
@@ -83,6 +84,16 @@ test("edge hit-testing and nested rectangles respect the parent origin", () => {
     assert.equal(b[axis] + b[length], r[axis] + r[length]);
     assert.equal(b[length], axis === "x" ? 215 : 125);
   }
+});
+
+test("dock preview collapses the previous split and respects nested minimum sizes", () => {
+  const root = split("x", defaultLayout("source"), leaf("git"), 0.72);
+  const next = place(root, "git", "files", "right");
+  const bounds = { x: 8, y: 5, width: 1010, height: 640 };
+  const files = halves(bounds, "x", 0.78)[2];
+  assert.deepEqual(paneRect(next, "git", bounds), halves(files, "x", 0.5)[2]);
+  assert.deepEqual(paneRect(next, "source", bounds), halves(bounds, "x", 0.78)[0]);
+  assert.equal(paneRect(next, "shell", bounds), null);
 });
 
 test("tab insertion respects exact slot order and in-group drag reorders freely", async () => {

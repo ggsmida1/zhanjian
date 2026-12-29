@@ -136,3 +136,10 @@ export function halves(rect, axis, fraction) {
     { ...rect, [axis]: rect[axis] + n + 6, [dim]: len - n },
   ];
 }
+
+// Match the renderer's divider widths and minimum sizes, including nested splits.
+export function paneRect(tree, id, rect) {
+  if (!tree || tree.tabs) return tree?.tabs.includes(id) ? rect : null;
+  const [a, , b] = halves(rect, tree.axis, tree.ratio);
+  return paneRect(tree.a, id, a) || paneRect(tree.b, id, b);
+}
