@@ -206,15 +206,15 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     area.classList.toggle("emptyDock", !root);
     for (const el of nav.querySelectorAll("[data-drag]")) {
       const id = el.dataset.drag;
-      if (toolPanes.includes(id)) {
-        const open = visible(id);
-        const mergedHidden = !open && !!group(root, id);
+      if (el.dataset.action !== "scene") {
+        const open = visible(id) && scene !== id;
+        const mergedHidden = !open && scene !== id && !!group(root, id);
         el.classList.toggle("on", open);
         el.classList.toggle("pinned", mergedHidden);
         el.setAttribute("aria-pressed", String(open));
       } else {
         el.classList.toggle("on", id === scene);
-        el.classList.toggle("pinned", visible(id) && id !== scene);
+        el.classList.toggle("pinned", !toolPanes.includes(id) && visible(id) && id !== scene);
         el.setAttribute("aria-pressed", String(id === scene));
       }
     }
@@ -279,6 +279,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     try {
       const saved = key && JSON.parse(localStorage.getItem(storageKey()));
       for (const k of scenes) {
+        if (k === "shell" && !saved?.unifiedPanels) continue;
         if (!validateLayout(saved?.[k])) continue;
         const savedLayout = saved.buildScene ? saved[k] : remove(saved[k], "build");
         if (savedLayout) layouts[k] = savedLayout;
@@ -331,8 +332,10 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       dockBack(id, false);
     }
     if (zoom && zoom !== id) zoom = "";
-    if (!scenes.includes(scene) || (scene !== "source" && !group(tree(), id))) {
+    // The right-hand terminal button returns from the full scene to the source dock.
+    if (scene === id || (scene !== "source" && !group(tree(), id))) {
       scene = "source";
+      zoom = "";
       transient = null;
     }
     const t = tree();
@@ -354,7 +357,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     refresh();
   }
   function select(id) {
-    if (toolPanes.includes(id)) {
+    if (!scenes.includes(id) && toolPanes.includes(id)) {
       openTool(id);
       return;
     }
@@ -780,7 +783,8 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
       label,
       id === "git" ? "GitBranch" : symbols[id],
       cls,
-      label + (toolPanes.includes(id) ? " · 点击展开/收起，拖动到任意面板合并或分屏" : " · 拖动到面板边缘分屏，中央合并"),
+      label + (a !== "scene" ? " · 点击展开/收起，拖动到任意面板合并或分屏"
+        : id === "shell" ? " · 打开终端工作区，复用当前工程会话" : " · 拖动到面板边缘分屏，中央合并"),
       id,
     ).replace("<button ", '<button data-drag="' + id + '" ');
   nav.innerHTML =
@@ -791,6 +795,7 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
     navButton("serial", "scene") +
     button("serial", "", "PanelBottom", "quick", "快速连接或在下方显示串口") +
     "</div>" +
+    navButton("shell", "scene") +
     '<span class="grow"></span>' +
     '<div class="toolToggles" role="group" aria-label="自由面板开关">' +
     navButton("files", "panelToggle", "toolToggle") +

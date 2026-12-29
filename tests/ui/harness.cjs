@@ -756,7 +756,7 @@ async function historyFiles(t) {
 
 const pane = (p, id) => p.locator('[data-pane="' + id + '"]');
 
-const scene = (p, id) => p.locator('#tools [data-drag="' + id + '"]');
+const scene = (p, id) => p.locator('#tools ' + (id === "shell" ? ".toolToggle" : "") + '[data-drag="' + id + '"]');
 
 const strip = (p, id) => p.locator('.dockStrip[data-drag="' + id + '"]');
 

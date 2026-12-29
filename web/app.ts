@@ -2045,9 +2045,15 @@ async function action(a, v = "", trigger = null) {
     return;
   }
   if (a === "scene") {
-    if (v === "git" || v === "files" || v === "shell") return action("panelToggle", v);
-    if (!w && v === "build") return projects();
+    if (v === "git" || v === "files") return action("panelToggle", v);
+    if (!w && (v === "build" || v === "shell")) return projects();
+    if (v === "shell") shell = projectShell();
     dock.select(v);
+    if (v === "shell") {
+      if (!shell) return newShell();
+      shell.term.focus();
+      return;
+    }
     if (v === "serial" && !serial) refreshSerialPorts({ quiet: true });
     if (v === "source" && w?.file?.repo) {
       const previous = w.tabs.find(f => f.path && f.path === w.lastSourcePath) || w.tabs.findLast(f => f.path);

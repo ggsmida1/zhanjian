@@ -489,6 +489,33 @@ test("closing the last project terminal does not focus another project", async (
   assert.match(await p.innerText("#bar"),/boardA/);
 });
 
+test("full terminal scene and source dock share a live session and preserve the dock size", async (t) => {
+  const { p, click, open, release } = await app(t);
+  await open();
+  const full = p.locator('#tools .sceneButton[data-drag="shell"]');
+  const toggle = p.locator('#tools .toolToggle[data-drag="shell"]');
+  await full.click();
+  await release("connect");
+  const current = await p.evaluate(() => mock.live);
+  assert.equal(await full.getAttribute("aria-pressed"), "true");
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(await p.locator("[data-pane]:visible").count(), 1);
+  const large = await p.locator("#bottom").boundingBox();
+  await p.keyboard.type("a");
+  await toggle.click();
+  assert.ok(await p.isVisible("#sourcePane"));
+  assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+  const small = await p.locator("#bottom").boundingBox();
+  assert.ok(small.height < large.height && small.width < large.width);
+  await p.keyboard.type("b");
+  await full.click();
+  assert.deepEqual(await p.locator("#bottom").boundingBox(), large);
+  await p.keyboard.type("c");
+  await click("scene", "source");
+  assert.deepEqual(await p.locator("#bottom").boundingBox(), small);
+  assert.deepEqual(await p.evaluate(() => [mock.connections.length, mock.keys]), [1, [[current,"a"],[current,"b"],[current,"c"]]]);
+});
+
 test("reopening the terminal targets the last selected session in this project", async (t) => {
   const { p, click, open, release } = await app(t);
   await open();

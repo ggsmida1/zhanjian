@@ -398,7 +398,7 @@ test("dock theme, keyboard layout controls and narrow window preserve input visi
   const divider=p.locator(".dockDivider").last();
   await divider.focus(); await p.keyboard.press("ArrowRight");
   assert.equal(await divider.getAttribute("aria-valuenow"),"54");
-  for (const selector of ["#line","#eol","#send button","#serialFilter","#tools [data-drag=shell]"]) {
+  for (const selector of ["#line","#eol","#send button","#serialFilter","#tools .toolToggle[data-drag=shell]"]) {
     assert.ok(await p.locator(selector).evaluate(e=>{
       const r=e.getBoundingClientRect(), box=e.closest("[data-pane],nav").getBoundingClientRect();
       return r.width>0 && r.left>=box.left && r.right<=box.right && r.bottom<=box.bottom;
@@ -3775,8 +3775,8 @@ test("Unified 文件/Git/终端 docking: toggle bar, exact tab-slot insertion, i
     mock.gitStatus = { ".": [{ state: " M", name: "a.c" }] };
   });
 
-  // 1. Top bar separates 4 left scenes from 3 right unified tool toggles (文件 / Git / 终端)
-  assert.deepEqual(await p.locator("#tools .sceneButton").allTextContents(), ["源码", "编译", "传输", "串口"]);
+  // The terminal has a full scene as well as a dock toggle.
+  assert.deepEqual(await p.locator("#tools .sceneButton").allTextContents(), ["源码", "编译", "传输", "串口", "终端"]);
   assert.deepEqual(await p.locator("#tools .toolToggle").allTextContents(), ["文件", "Git", "终端"]);
 
   // 2. Clicking Git toggles Git open right inside 源码 (no separate Git page) and clicking again closes it
