@@ -296,7 +296,6 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
     if (!event && popup?.origin === origin) return dismiss();
     dismiss();
     const r = live[t.id];
-    const full = frame.full(t.id);
     const item = (a, label, glyph) => command(a, label, glyph, label, t.id);
     const el = document.createElement("div");
     el.className = "flashMenu";
@@ -308,9 +307,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
           ? item("Embed", "收回工作台", "PanelBottom")
           : item("Detach", "独立窗口", "ExternalLink")) +
         (r.mode === "embedded"
-          ? item("Full", full ? "还原窗口" : "铺满面板", full ? "Minimize2" : "Maximize2") +
-            item("Center", "居中", "LocateFixed") +
-            item("Reset", "恢复默认大小和位置", "RotateCcw")
+          ? item("Center", "居中", "LocateFixed") + item("Reset", "恢复默认大小和位置", "RotateCcw")
           : "") +
         "<hr>" +
         item("Restart", "重启工具", "RefreshCw") +
@@ -453,7 +450,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
       );
     if (a === "flashClose") return close(t, false);
     choose(id);
-    if (["flashFull", "flashCenter", "flashReset"].includes(a)) return frame.command(a.slice(5));
+    if (a === "flashCenter" || a === "flashReset") return frame.command(a.slice(5));
     if (a === "flashRestart") return close(t, true);
     if (a === "flashDetach") return detach(id);
     if (a === "flashEmbed") return change("mode", { id, external: false });

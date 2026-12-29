@@ -172,14 +172,20 @@ test("flash frame moves and resizes the native viewport, remembers each tool and
   assert.deepEqual(await frame.boundingBox(), larger);
   await click("flashSelect", "RKDevTool");
   assert.notDeepEqual(await frame.boundingBox(), larger);
+  // Older builds saved the full-screen flag alongside the last manual bounds.
+  await p.evaluate(() => {
+    const key = "flash.window.v1.QFIL";
+    localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)), full: true }));
+  });
   await click("flashSelect", "QFIL");
   assert.deepEqual(await frame.boundingBox(), larger);
+  assert.equal(await frame.locator(".flashGrip button").count(), 1);
   await grip.dblclick();
-  assert.deepEqual(await frame.boundingBox(), await p.locator(".flashSpace").boundingBox());
-  await grip.click({ button: "right" });
-  await click("flashFull");
+  assert.deepEqual(await frame.boundingBox(), larger);
+  await grip.press("Enter");
   assert.deepEqual(await frame.boundingBox(), larger);
   await grip.click({ button: "right" });
+  assert.equal(await p.locator('[data-action="flashFull"]').count(), 0);
   await click("flashCenter");
   const space = await p.locator(".flashSpace").boundingBox();
   assert.deepEqual(await frame.boundingBox(), {
