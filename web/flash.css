@@ -1,3 +1,5 @@
+dialog label.keepFlash { display:flex; align-items:center; gap:8px; color:var(--ink); font-size:13px; cursor:pointer; }
+dialog .keepFlash input { width:16px; height:16px; margin:0; accent-color:var(--accent); }
 #flashPane {
   border:1px solid var(--line); border-radius:0 0 7px 7px;
   container:flash / inline-size;

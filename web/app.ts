@@ -2835,17 +2835,31 @@ window.requestExit = async () => {
   const liveShell = sessions.some(s => !s.closed);
   if (flash.busy()) return notify("请等待烧录工具操作完成后再退出");
   const liveTools = flash.running();
+  const targets = flash.exitTargets();
+  const embeddedCount = Object.keys(targets).length;
   if (!dirty.length && !connected && !serial && !liveShell && !pendingSerial.size && !transfers.pending() && !liveTools) return finishExit();
   form(
     "退出工作台？",
     dirty.map((t) => cap("未保存 · " + t)).join("") +
-      (liveTools ? cap("烧录工具仍在运行。退出后会转为独立窗口，不会结束其进程。") : "") +
+      (embeddedCount
+        ? cap(embeddedCount + " 个内嵌烧录工具仍在运行。默认请求正常关闭，独立窗口不受影响。") +
+          '<label class="keepFlash"><input type="checkbox" name="keepFlash">保留烧录工具运行（转为独立窗口）</label>' +
+          '<small class="bad">正在烧录时请勾选保留，或取消退出。</small>'
+        : liveTools ? cap("独立窗口中的烧录工具将继续运行。") : "") +
       (transfers.pending() ? cap("退出会中断文件传输并清空队列。") : "") +
       (pendingSerial.size ? cap("串口正在连接或释放，退出会中断连接。") : "") +
       (sessions.some(s => !s.closed && s.status === "连接中") ? cap("终端正在连接，尚未发送的输入会丢失。") : "") +
       "<p>退出会丢弃未保存的修改，关闭终端和串口。独立构建会尝试继续运行。</p>",
     "确认退出",
-    finishExit,
+    async (data) => {
+      if (embeddedCount) {
+        const origin = dialog.querySelector("form");
+        $("message").textContent = data.keepFlash ? "正在分离烧录工具…" : "正在等待烧录工具正常退出…";
+        await flash.prepareExit(targets, !!data.keepFlash);
+        if (!dialog.open || !origin?.isConnected) return false;
+      }
+      return finishExit();
+    },
   );
 };
 const logs = Object.fromEntries(["build", "serial"].map(kind => [kind, createLogView(kind, {

@@ -168,11 +168,48 @@ impl Registry {
         self.running
             .retain(|_, r| !matches!(r.child.try_wait(), Ok(Some(_))));
     }
-    pub(crate) fn shutdown(&mut self) -> Result<(), String> {
-        self.reap();
-        for r in self.running.values_mut() {
+    fn detach_embedded(&mut self) -> Result<(), String> {
+        for r in self.running.values_mut().filter(|r| !r.external) {
             r.detach()?;
         }
+        Ok(())
+    }
+    // Only close instances the user saw in the exit prompt. Keep each window
+    // hosted until its process exits: WM_CLOSE may be declined or need input.
+    fn close_embedded(&mut self, confirmed: &Value) -> Result<(), String> {
+        let mut windows = Vec::new();
+        for (id, r) in self.running.iter().filter(|(_, r)| !r.external) {
+            let pid = r.child.id();
+            if confirmed.get(id).and_then(Value::as_u64) != Some(u64::from(pid)) {
+                return Err("烧录工具状态已变化，请重新确认退出".into());
+            }
+            let h = r
+                .hosted
+                .as_ref()
+                .filter(|h| h.valid())
+                .ok_or("烧录工具尚未就绪，请稍后重试或勾选保留运行")?;
+            windows.push((h.handle, pid));
+        }
+        for (handle, pid) in windows {
+            native::request_close(handle, pid)
+                .map_err(|_| "烧录工具暂时无法关闭，请先在工具内处理或勾选保留运行")?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            self.reap();
+            if self.running.values().all(|r| r.external) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("烧录工具尚未退出。请取消并在工具内处理，或勾选保留运行。".into());
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    pub(crate) fn shutdown(&mut self) -> Result<(), String> {
+        self.reap();
+        // A fallback quit without a confirmed prompt must never close a tool.
+        self.detach_embedded()?;
         self.exiting = true;
         Ok(())
     }
@@ -184,6 +221,13 @@ impl Registry {
         self.reap();
         let id = q["id"].as_str().unwrap_or_default();
         match q["op"].as_str().unwrap_or_default() {
+            "prepareExit" => {
+                if q["keep"] == true {
+                    self.detach_embedded()?;
+                } else {
+                    self.close_embedded(&q["confirmed"])?;
+                }
+            }
             "list" => return list(file),
             "save" => {
                 self.save(

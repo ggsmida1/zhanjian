@@ -73,9 +73,45 @@ test("flash switches live windows, remembers project selection, hides on modal a
   assert.equal(await p.evaluate(() => mock.flashCalls.filter((q) => q.op === "start").length), 2);
   await p.evaluate(() => window.requestExit());
   assert.match(await p.innerText("dialog"), /烧录工具仍在运行/);
+  assert.equal(await p.isChecked("dialog [name=keepFlash]"), false);
   await p.locator("dialog [type=submit]").click();
   await p.waitForFunction(() => mock.quit);
+  assert.deepEqual(await p.evaluate(() => mock.flashLive), {});
+  assert.deepEqual(await p.evaluate(() => mock.flashCalls.find((q) => q.op === "prepareExit")), {
+    op: "prepareExit", keep: false, confirmed: { QFIL: 101, RKDevTool: 101 },
+  });
   assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "close")), false);
+});
+
+test("flash exit leaves independent tools alone and cancellation changes nothing", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "RKDevTool");
+  await click("flashDetach");
+  await click("flashSelect", "QFIL");
+  await p.evaluate(() => window.requestExit());
+  await p.keyboard.press("Escape");
+  assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "prepareExit")), false);
+  await p.evaluate(() => window.requestExit());
+  await p.locator("dialog [type=submit]").click();
+  await p.waitForFunction(() => mock.quit);
+  assert.deepEqual(await p.evaluate(() => mock.flashLive), { RKDevTool: { pid: 101, mode: "external" } });
+});
+
+test("flash failed close keeps workbench open and allows keeping tools instead", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "QFIL");
+  await p.evaluate(() => {
+    mock.flashExitError = "烧录工具尚未退出";
+    return window.requestExit();
+  });
+  await p.locator("dialog [type=submit]").click();
+  await p.getByText("烧录工具尚未退出", { exact: true }).waitFor();
+  assert.equal(await p.evaluate(() => !!mock.quit), false);
+  await p.evaluate(() => (mock.flashExitError = ""));
+  await p.check("dialog [name=keepFlash]");
+  await p.locator("dialog [type=submit]").click();
+  await p.waitForFunction(() => mock.quit);
+  assert.equal(await p.evaluate(() => mock.flashLive.QFIL.mode), "external");
 });
 
 test("flash split with serial tracks exact inner host and does not auto launch", async (t) => {

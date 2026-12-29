@@ -157,6 +157,7 @@ pub(super) struct Hosted {
     pub handle: isize,
     pid: u32,
     style: isize,
+    layer: Option<(u32, u8, u32)>,
     saved: RECT,
     parent: isize,
     last: Option<Bounds>,
@@ -205,6 +206,10 @@ impl Hosted {
                 return Err("窗口不可用或未响应".into());
             }
             let old = GetWindowLongPtrW(h, GWL_STYLE);
+            let (mut key, mut alpha, mut flags) = (0, 0, 0);
+            let layer = (GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0
+                && GetLayeredWindowAttributes(h, &mut key, &mut alpha, &mut flags) != 0)
+                .then_some((key, alpha, flags));
             let child = (old as u32
                 & !(WS_CAPTION
                     | WS_THICKFRAME
@@ -227,6 +232,7 @@ impl Hosted {
                 handle,
                 pid,
                 style: old,
+                layer,
                 saved,
                 parent,
                 last: None,
@@ -290,6 +296,9 @@ impl Hosted {
     }
 
     pub fn detach(&self) -> Result<(), String> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+        };
         if !self.valid() {
             return Ok(());
         }
@@ -299,18 +308,57 @@ impl Hosted {
             if IsHungAppWindow(h) != 0 {
                 return Err("工具暂未响应，请稍后再试".into());
             }
-            reparent(h, null_mut())?;
-            style(h, self.style)?;
-            SetWindowPos(
+            // Do not expose a half-restored top-level window or reuse pixels
+            // from the clipped child surface. Restore before the host exits.
+            if SetWindowPos(
+                h,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER,
+            ) == 0
+            {
+                return Err(last_error());
+            }
+            if let Err(e) = reparent(h, null_mut()) {
+                if self.last.is_some() {
+                    ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+                }
+                return Err(e);
+            }
+            let restored = style(h, self.style & !(WS_VISIBLE as isize));
+            // Recreate layered backing for color-keyed WinForms windows. Leave
+            // per-pixel UpdateLayeredWindow surfaces under the tool's control.
+            if let Some((key, alpha, flags)) = self.layer {
+                let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                let layered = WS_EX_LAYERED as isize;
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !layered);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex | layered);
+                SetLayeredWindowAttributes(h, key, alpha, flags);
+            }
+            let placed = SetWindowPos(
                 h,
                 HWND_TOP,
                 r.left,
                 r.top,
                 r.right - r.left,
                 r.bottom - r.top,
-                SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
-            ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+            if placed == 0 {
+                let e = last_error();
+                ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+                return Err(e);
+            }
+            RedrawWindow(
+                h,
+                null_mut(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+            restored?;
         }
         Ok(())
     }

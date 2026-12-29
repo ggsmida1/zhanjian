@@ -28,6 +28,24 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
   const request = (op, fields = {}) => invoke("flash", { q: { op, ...fields } });
   const current = () => tools.find((t) => t.id === selected);
   const running = () => Object.keys(live).length > 0;
+  function exitTargets() {
+    return Object.fromEntries(
+      Object.entries(live).filter(([, r]) => r.mode !== "external").map(([id, r]) => [id, r.pid]),
+    );
+  }
+  async function prepareExit(confirmed, keep) {
+    if (pending) throw Error("请等待烧录工具操作完成后再退出");
+    pending = true;
+    try {
+      await runtime("prepareExit", { confirmed, keep });
+    } catch (e) {
+      // Some tools may already have closed before another declined WM_CLOSE.
+      schedule();
+      throw e;
+    } finally {
+      pending = false;
+    }
+  }
   const key = () => "flash.active." + project;
   const icon = (t) => (t?.icon ? '<img draggable="false" alt="" src="' + esc(t.icon) + '">' : icons.Cpu);
   const command = (a, label, glyph, title, id) => btn("flash" + a, label, glyph, "", title, id);
@@ -532,5 +550,5 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
   // A WebView reload does not restart the native registry. Reconcile its hidden
   // sessions even when the restored layout starts in the source scene.
   if (performance.getEntriesByType("navigation")[0]?.type === "reload") load();
-  return { bind, action, detach, running, busy: () => pending };
+  return { bind, action, detach, running, exitTargets, prepareExit, busy: () => pending };
 }

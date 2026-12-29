@@ -44,6 +44,14 @@ function installMock() {
       if (q.op === "list") return mock.tools || [];
       if (q.op === "save") return mock.tools = q.tools;
       if (q.op === "close") delete live[q.id];
+      if (q.op === "prepareExit") {
+        if (mock.flashExitError) throw Error(mock.flashExitError);
+        for (const [id, tool] of Object.entries(live)) {
+          if (tool.mode === "external") continue;
+          if (q.keep) tool.mode = "external";
+          else if (q.confirmed[id] === tool.pid) delete live[id];
+        }
+      }
       if (q.op === "start") {
         const t = mock.tools.find(x => x.id === q.id);
         live[q.id] ??= {pid: 101, mode: t.external ? "external" : "embedded"};
