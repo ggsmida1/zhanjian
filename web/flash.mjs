@@ -1,14 +1,16 @@
 import "./flash.css";
+import { createFlashFrame } from "./flash-frame.mjs";
 
 // Geometry and selection are UI state. Only the native registry can start a registered program.
 export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notify, uid }) {
   pane.innerHTML =
     '<div class="flashBar"><div class="flashTabs" aria-label="烧录工具"></div>' +
     btn("flashAdd", "", "Plus", "", "添加烧录工具") +
-    '<div class="flashActions"></div></div><div class="flashHost"></div>';
+    '<div class="flashActions"></div></div><div class="flashSpace"><div class="flashFrame"><div class="flashHost"></div></div></div>';
   const tabs = pane.querySelector(".flashTabs");
   const actions = pane.querySelector(".flashActions");
   const host = pane.querySelector(".flashHost");
+  const frame = createFlashFrame(pane.querySelector(".flashSpace"), icons, schedule);
   let tools = [],
     live = {},
     selected = "",
@@ -20,6 +22,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
     scheduled = false,
     dirty = false,
     timer,
+    popup,
     lastView = "",
     error = "";
   const request = (op, fields = {}) => invoke("flash", { q: { op, ...fields } });
@@ -46,6 +49,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
       r = live[selected];
     const stamp = JSON.stringify([selected, live, loaded, error]);
     if (stamp === lastView) return;
+    dismiss();
     lastView = stamp;
     const scroll = tabs.scrollLeft;
     tabs.innerHTML = tools
@@ -78,6 +82,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
           : command("Start", "启动", "Play", "启动工具", t.id)) + command("Menu", "", "Settings", "管理工具", t.id)
       : "";
     host.classList.toggle("native", r?.mode === "embedded");
+    frame.set(r?.mode === "embedded" ? t : null, r?.fixed);
     if (r?.mode === "embedded") {
       host.innerHTML = '<div class="flashCanvas" aria-hidden="true"></div>';
       sizeCanvas();
@@ -142,14 +147,14 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
       dialog.open ||
       document.querySelector("#projectMenu") ||
       document.body.classList.contains("draggingPane") ||
-      !live[selected]
+      live[selected]?.mode !== "embedded"
     )
       return null;
     sizeCanvas();
     const r = host.getBoundingClientRect();
     if (!r.width || !r.height) return null;
     const px = (n) => Math.round(n * window.devicePixelRatio);
-    return {
+    const rect = {
       x: px(r.left),
       y: px(r.top),
       width: px(host.clientWidth),
@@ -157,6 +162,15 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
       left: px(host.scrollLeft),
       top: px(host.scrollTop),
     };
+    if (popup) {
+      const m = popup.getBoundingClientRect();
+      const x = Math.max(0, px(m.left) - rect.x),
+        y = Math.max(0, px(m.top) - rect.y);
+      const right = Math.min(rect.width, px(m.right) - rect.x),
+        bottom = Math.min(rect.height, px(m.bottom) - rect.y);
+      if (x < right && y < bottom) rect.menu = [x, y, right, bottom];
+    }
+    return rect;
   }
   let queue = Promise.resolve();
   function runtime(op, fields) {
@@ -213,6 +227,7 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
     }
   }
   function bind(nextProject, show) {
+    if (!show || nextProject !== project) dismiss();
     visible = show;
     if (nextProject !== project) {
       project = nextProject;
@@ -268,26 +283,112 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
       },
     );
   }
-  function menu(t) {
-    const r = live[t.id];
-    const item = (a, label, glyph) => command(a, label, glyph, label, t.id);
-    form(
-      t.name,
-      '<div class="flashPath">' +
-        esc(t.path) +
-        '</div><div class="flashMenu">' +
-        (r
-          ? (r.mode === "external"
-              ? item("Embed", "收回工作台", "PanelBottom")
-              : item("Detach", "独立窗口", "ExternalLink")) +
-            item("Restart", "重启工具", "RotateCcw") +
-            item("Close", "退出工具", "X")
-          : item("Start", "启动工具", "Play") +
-            item("Edit", "编辑配置", "Settings") +
-            item("Remove", "移除工具", "Trash2")) +
-        "</div>",
-    );
+  function dismiss(restore = false) {
+    if (!popup) return;
+    const origin = popup.origin;
+    popup.remove();
+    popup = null;
+    if (restore) origin.focus({ preventScroll: true });
+    schedule();
   }
+  function menu(t, origin, event) {
+    if (!t || pending) return;
+    if (!event && popup?.origin === origin) return dismiss();
+    dismiss();
+    const r = live[t.id];
+    const full = frame.full(t.id);
+    const item = (a, label, glyph) => command(a, label, glyph, label, t.id);
+    const el = document.createElement("div");
+    el.className = "flashMenu";
+    el.origin = origin;
+    el.setAttribute("role", "menu");
+    el.setAttribute("aria-label", t.name);
+    el.innerHTML = r
+      ? (r.mode === "external"
+          ? item("Embed", "收回工作台", "PanelBottom")
+          : item("Detach", "独立窗口", "ExternalLink")) +
+        (r.mode === "embedded"
+          ? item("Full", full ? "还原窗口" : "铺满面板", full ? "Minimize2" : "Maximize2") +
+            item("Center", "居中", "LocateFixed") +
+            item("Reset", "恢复默认大小和位置", "RotateCcw")
+          : "") +
+        "<hr>" +
+        item("Restart", "重启工具", "RefreshCw") +
+        item("Close", "退出工具", "X")
+      : item("Start", "启动工具", "Play") +
+        item("Edit", "编辑配置", "Settings") +
+        "<hr>" +
+        item("Remove", "移除工具", "Trash2");
+    const rows = [...el.querySelectorAll("button")];
+    for (const row of rows) {
+      row.setAttribute("role", "menuitem");
+      row.tabIndex = -1;
+      row.removeAttribute("title");
+      row.dataset.label = row.getAttribute("aria-label");
+    }
+    const anchor = origin.getBoundingClientRect();
+    document.body.append(el);
+    popup = el;
+    const pointer = event && (event.clientX || event.clientY);
+    const x = pointer ? event.clientX : event ? anchor.left : anchor.right - el.offsetWidth;
+    const y = pointer ? event.clientY : anchor.bottom + 4;
+    el.style.left = Math.max(4, Math.min(x, innerWidth - el.offsetWidth - 4)) + "px";
+    el.style.top = Math.max(4, Math.min(y, innerHeight - el.offsetHeight - 4)) + "px";
+    rows[0].focus({ preventScroll: true });
+    schedule();
+    const confirm = {
+      flashRestart: "确认空闲，重启工具",
+      flashClose: "确认空闲，退出工具",
+      flashRemove: "确认移除配置（保留程序）",
+    };
+    el.onclick = (e) => {
+      e.stopPropagation();
+      const row = e.target.closest("button");
+      if (!row) return;
+      const a = row.dataset.action;
+      if (confirm[a] && !row.classList.contains("confirm")) {
+        for (const other of rows) {
+          other.classList.toggle("confirm", other === row);
+          other.querySelector("span").textContent = other === row ? confirm[a] : other.dataset.label;
+          other.setAttribute("aria-label", other.querySelector("span").textContent);
+        }
+        return;
+      }
+      dismiss(true);
+      action(a, t.id).catch(notify);
+    };
+    el.onkeydown = (e) => {
+      const idx = rows.indexOf(document.activeElement);
+      const target = {
+        ArrowDown: (idx + 1) % rows.length,
+        ArrowUp: (idx + rows.length - 1) % rows.length,
+        Home: 0,
+        End: rows.length - 1,
+      }[e.key];
+      if (target === undefined) return;
+      e.preventDefault();
+      e.stopPropagation();
+      rows[target].focus();
+    };
+  }
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (popup && !popup.contains(e.target) && !e.target.closest('[data-action="flashMenu"]')) dismiss();
+    },
+    true,
+  );
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (!popup || !["Escape", "Tab"].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dismiss(true);
+    },
+    true,
+  );
+  for (const type of ["resize", "blur"]) window.addEventListener(type, () => dismiss());
   async function change(op, fields) {
     if (pending) return;
     pending = true;
@@ -306,33 +407,24 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
     if (live[id].mode === "external") return change("start", { id });
     return change("mode", { id, external: true });
   }
-  function close(t, restart) {
-    form(
-      restart ? "重启工具？" : "退出工具？",
-      "<p>请确认 " + esc(t.name) + " 没有正在烧录。工作台只请求正常退出，不会强制结束进程。</p>",
-      restart ? "确认重启" : "确认退出工具",
-      async () => {
-        if (pending) return false;
-        pending = true;
-        try {
-          const confirmForm = dialog.querySelector("form");
-          await runtime("close", { id: t.id });
-          await runtime("sync");
-          if (!restart) return;
-          for (let i = 0; i < 24 && live[t.id]; i++) {
-            await new Promise((resolve) => setTimeout(resolve, 300));
-            await runtime("sync");
-          }
-          if (live[t.id]) throw Error("工具尚未退出，已取消重启");
-          if (dialog.open && confirmForm?.isConnected && selected === t.id) {
-            await runtime("start", { id: t.id });
-            await runtime("sync");
-          }
-        } finally {
-          pending = false;
-        }
-      },
-    );
+  async function close(t, restart) {
+    pending = true;
+    try {
+      await runtime("close", { id: t.id });
+      await runtime("sync");
+      if (!restart) return;
+      for (let i = 0; i < 24 && live[t.id]; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await runtime("sync");
+      }
+      if (live[t.id]) throw Error("工具尚未退出，已取消重启");
+      if (selected === t.id) {
+        await runtime("start", { id: t.id });
+        await runtime("sync");
+      }
+    } finally {
+      pending = false;
+    }
   }
   async function action(a, id) {
     if (a === "flashReload") return load();
@@ -352,29 +444,32 @@ export function createFlash({ pane, btn, esc, icons, form, dialog, invoke, notif
     if (a === "flashAdd") return edit(null);
     const t = tools.find((x) => x.id === id);
     if (!t) return;
-    if (a === "flashMenu") return menu(t);
+    if (a === "flashMenu") return menu(t, actions.querySelector('[data-action="flashMenu"]'));
     if (a === "flashEdit") return edit(t);
     if (a === "flashRemove")
-      return form("移除工具？", "<p>仅移除 " + esc(t.name) + " 的配置，不删除程序。</p>", "移除", () =>
-        save(
-          tools.filter((x) => x !== t),
-          selected,
-        ),
+      return save(
+        tools.filter((x) => x !== t),
+        selected,
       );
-    if (dialog.open) dialog.close();
+    if (a === "flashClose") return close(t, false);
     choose(id);
-    if (a === "flashClose" || a === "flashRestart") return close(t, a === "flashRestart");
+    if (["flashFull", "flashCenter", "flashReset"].includes(a)) return frame.command(a.slice(5));
+    if (a === "flashRestart") return close(t, true);
     if (a === "flashDetach") return detach(id);
     if (a === "flashEmbed") return change("mode", { id, external: false });
     if (a === "flashStart" || a === "flashSelect") {
       if (!live[id] || live[id].mode === "external") return change("start", { id });
     }
   }
-  tabs.oncontextmenu = (e) => {
-    const b = e.target.closest(".flashTab");
+  pane.oncontextmenu = (e) => {
+    const b = e.target.closest(".flashTab,.flashMove");
     if (!b || pending) return;
     e.preventDefault();
-    menu(tools.find((t) => t.id === b.dataset.value));
+    menu(
+      tools.find((t) => t.id === (b.dataset.value || selected)),
+      b,
+      e,
+    );
   };
   tabs.onwheel = (e) => {
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {

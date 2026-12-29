@@ -26,6 +26,53 @@ fn only_user_picked_local_exes_can_be_registered() {
     fs::remove_dir(dir).unwrap();
 }
 
+#[test]
+fn menu_only_excludes_the_overlap_and_restores_the_native_viewport() {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+    // An invisible parent keeps this test independent of third-party tools and the desktop.
+    unsafe {
+        let view = CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            null_mut(),
+            WS_CHILD,
+            0,
+            0,
+            400,
+            300,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        ) as isize;
+        assert_ne!(view, 0);
+        let plain = Bounds {
+            x: 60,
+            y: 40,
+            width: 400,
+            height: 300,
+            left: 0,
+            top: 0,
+            menu: None,
+        };
+        let masked = Bounds {
+            menu: Some([0, 0, 180, 100]),
+            ..plain
+        };
+        native::position(view, None, Some(masked));
+        let region = CreateRectRgn(0, 0, 0, 0);
+        assert_ne!(GetWindowRgn(view as _, region), 0);
+        assert_eq!(PtInRegion(region, 60, 50), 0);
+        assert_ne!(PtInRegion(region, 181, 50), 0);
+        assert_ne!(PtInRegion(region, 60, 101), 0);
+        native::position(view, Some(masked), Some(plain));
+        assert_eq!(GetWindowRgn(view as _, region), 0);
+        DeleteObject(region);
+        DestroyWindow(view as _);
+    }
+}
+
 // Explicit opt-in only. No arguments, downloads, UI clicks or device operations.
 // Run only with an idle GUI tool, no hardware attached, and no existing instance.
 #[test]
@@ -83,6 +130,7 @@ fn native_window_smoke() {
         height: 720,
         left: 0,
         top: 0,
+        menu: None,
     });
     run.update(host as isize, rect).unwrap();
     pump(600);

@@ -17,6 +17,38 @@
 }
 .flashTabs.append .flashTab:last-child::after { left:auto; right:0; }
 .flashActions { flex:none; margin-left:auto; }
+.flashSpace { flex:1; position:relative; min-width:0; min-height:0; overflow:hidden; }
+.flashFrame { position:absolute; inset:0; display:flex; flex-direction:column; }
+.flashFrame.active {
+  inset:auto; background:var(--soft); border-radius:8px; padding:0 6px 6px;
+  box-shadow:inset 0 0 0 1px var(--line), 0 5px 18px #0002;
+}
+.flashFrame.adjusting { box-shadow:inset 0 0 0 1px var(--accent), 0 6px 20px #0003; }
+.flashFrame:not(.active) :is(.flashGrip,.flashEdge), .flashFrame.full .flashEdge { display:none; }
+.flashGrip { display:flex; align-items:center; height:30px; flex:none; gap:3px; color:var(--sub); }
+.flashMove {
+  display:flex; flex:1; align-items:center; gap:8px; min-width:0; height:100%;
+  cursor:grab; font-size:12px; padding:0 5px; touch-action:none; user-select:none;
+}
+.flashMove:hover, .flashFrame.adjusting .flashMove { color:var(--accent); }
+.flashMove:active { cursor:grabbing; }
+.flashFrame.full .flashMove { cursor:default; }
+.flashMove small { font-variant-numeric:tabular-nums; margin-left:auto; white-space:nowrap; font-size:11px; }
+.flashGrip button { width:24px; height:23px; padding:4px; }
+.flashGrip svg { flex:none; width:14px; height:14px; }
+.flashEdge { position:absolute; touch-action:none; }
+.flashEdge[data-edge="n"] { inset:0 10px auto; height:5px; cursor:n-resize; }
+.flashEdge[data-edge="s"] { inset:auto 10px 0; height:6px; cursor:s-resize; }
+.flashEdge[data-edge="w"] { inset:10px auto 10px 0; width:6px; cursor:w-resize; }
+.flashEdge[data-edge="e"] { inset:10px 0 10px auto; width:6px; cursor:e-resize; }
+.flashEdge[data-edge="nw"] { top:0; left:0; width:10px; height:10px; cursor:nw-resize; }
+.flashEdge[data-edge="ne"] { top:0; right:0; width:10px; height:10px; cursor:ne-resize; }
+.flashEdge[data-edge="sw"] { bottom:0; left:0; width:10px; height:10px; cursor:sw-resize; }
+.flashEdge[data-edge="se"] { bottom:0; right:0; width:10px; height:10px; cursor:se-resize; }
+.flashEdge[data-edge="se"]::after {
+  content:""; position:absolute; inset:0 1px 1px 0; border:solid var(--accent);
+  border-width:0 2px 2px 0; border-radius:0 0 7px;
+}
 .flashHost { flex:1; min-height:0; overflow:auto; display:flex; background:var(--bg); }
 .flashHost.native { background:var(--frame); }
 .flashCanvas { flex:none; }
@@ -31,9 +63,15 @@
 .flashIntro small { font-size:12px; }
 .flashIntro button { max-width:100%; margin-top:10px; padding:9px 16px; background:var(--pick); color:var(--accent); border:1px solid color-mix(in srgb,var(--accent) 35%,transparent); }
 .flashIntro button:hover { border-color:var(--accent); }
-.flashMenu { display:flex; gap:5px; flex-wrap:wrap; }
-.flashMenu button { background:var(--soft); }
-.flashMenu button:hover { background:var(--pick); color:var(--accent); }
+.flashMenu {
+  display:flex; flex-direction:column; gap:2px; position:fixed; z-index:1000; padding:5px;
+  width:min(222px,100vw - 8px); max-height:calc(100vh - 8px); overflow:auto; border-radius:10px;
+  border:1px solid var(--line); background:var(--bg); box-shadow:0 5px 18px #0003;
+}
+.flashMenu button { flex:none; justify-content:flex-start; gap:10px; height:31px; padding:6px 10px; font-size:13px; }
+.flashMenu button:is(:hover,:focus-visible) { background:var(--pick); color:var(--accent); }
+.flashMenu button.confirm { color:var(--bad); background:var(--warn); }
+.flashMenu hr { margin:3px 5px; border:none; border-top:1px solid var(--line); }
 @container flash (max-width:440px) {
   .flashActions button span { display:none; }
   .flashBar { padding-inline:3px; }

@@ -16,11 +16,13 @@ pub(super) struct Bounds {
     pub left: i32,
     #[serde(default)]
     pub top: i32,
+    // Context menu intersection in viewport-local physical pixels.
+    #[serde(default)]
+    pub menu: Option<[i32; 4]>,
 }
 
 // The UI thread owns this clip window. The OS destroys it with the main window.
-// Keeping a separate viewport avoids resizing legacy fixed-pixel dialogs or
-// rewriting their window regions when the user drags a splitter.
+// The viewport clips legacy fixed-pixel dialogs without altering their window regions.
 pub(super) fn viewport(parent: HWND) -> isize {
     unsafe {
         // Wry's full-client child normally paints across its siblings. Clipping
@@ -59,11 +61,40 @@ pub(super) fn viewport(parent: HWND) -> isize {
     }
 }
 
-pub(super) fn position(view: isize, rect: Option<Bounds>) {
+// A WebView menu cannot paint above a native child. Cut out only the overlapping
+// area on our own viewport, never the third-party tool. Windows owns a region
+// after SetWindowRgn succeeds; the temporary subtraction region stays ours.
+unsafe fn menu_region(view: HWND, rect: Option<Bounds>) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let Some((r, [x, y, right, bottom])) = rect.and_then(|r| r.menu.map(|m| (r, m))) else {
+        return SetWindowRgn(view, null_mut(), 1) != 0;
+    };
+    let region = CreateRectRgn(0, 0, r.width, r.height);
+    let cut = CreateRectRgn(x, y, right, bottom);
+    let ok = !region.is_null()
+        && !cut.is_null()
+        && CombineRgn(region, region, cut, RGN_DIFF) != 0
+        && SetWindowRgn(view, region, 1) != 0;
+    if !cut.is_null() {
+        DeleteObject(cut);
+    }
+    if !ok && !region.is_null() {
+        DeleteObject(region);
+    }
+    ok
+}
+
+pub(super) fn position(view: isize, previous: Option<Bounds>, rect: Option<Bounds>) {
     if view == 0 {
         return;
     }
     unsafe {
+        if (previous.is_some_and(|r| r.menu.is_some()) || rect.is_some_and(|r| r.menu.is_some()))
+            && !menu_region(view as HWND, rect)
+        {
+            ShowWindowAsync(view as HWND, SW_HIDE);
+            return;
+        }
         if let Some(r) = rect {
             SetWindowPos(
                 view as HWND,
@@ -215,19 +246,20 @@ impl Hosted {
         ])
     }
 
-    pub fn clip(&self, mut r: Bounds) -> Bounds {
-        if let Some([w, h]) = self.fixed() {
-            r.x += (r.width - w).max(0) / 2;
-            r.y += (r.height - h).max(0) / 2;
-            r.width = r.width.min(w);
-            r.height = r.height.min(h);
-        }
-        r.left = 0;
-        r.top = 0;
-        r
-    }
-
     pub fn layout(&mut self, target: Option<Bounds>) -> Result<(), String> {
+        // Moving the frame or opening a menu only affects the viewport.
+        let target = target.map(|mut r| {
+            r.x = 0;
+            r.y = 0;
+            r.menu = None;
+            if let Some([width, height]) = self.fixed() {
+                r.x = -r.left.clamp(0, (width - r.width).max(0));
+                r.y = -r.top.clamp(0, (height - r.height).max(0));
+                r.width = width.max(r.width);
+                r.height = height.max(r.height);
+            }
+            r
+        });
         if self.last == target {
             return Ok(());
         }
@@ -236,15 +268,7 @@ impl Hosted {
             return Err("原窗口已关闭".into());
         }
         unsafe {
-            if let Some(mut r) = target {
-                r.x = 0;
-                r.y = 0;
-                if let Some([width, height]) = self.fixed() {
-                    r.x = -r.left.clamp(0, (width - r.width).max(0));
-                    r.y = -r.top.clamp(0, (height - r.height).max(0));
-                    r.width = width;
-                    r.height = height;
-                }
+            if let Some(r) = target {
                 if SetWindowPos(
                     h,
                     HWND_TOP,

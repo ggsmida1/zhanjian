@@ -41,7 +41,8 @@ test("flash add/edit/remove and drag reorder do not launch a program", async (t)
   assert.equal(await p.evaluate(() => mock.tools[0].external), true);
   await click("flashMenu");
   await click("flashRemove");
-  await p.locator("dialog [type=submit]").click();
+  assert.equal(await p.locator("dialog").isVisible(), false);
+  await click("flashRemove");
   await p.waitForFunction(() => mock.tools.length === 2);
   assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "start")), false);
 });
@@ -54,8 +55,10 @@ test("flash switches live windows, remembers project selection, hides on modal a
   await click("flashSelect", "RKDevTool");
   await p.waitForFunction(() => mock.flashCalls.at(-1).id === "RKDevTool" && !!mock.flashCalls.at(-1).rect);
   await click("flashMenu");
-  await p.waitForFunction(() => mock.flashCalls.at(-1).rect === null);
+  await p.waitForFunction(() => mock.flashCalls.at(-1).rect?.menu?.length === 4);
+  assert.equal(await p.locator("dialog").isVisible(), false);
   await p.keyboard.press("Escape");
+  await p.waitForFunction(() => mock.flashCalls.at(-1).rect && !mock.flashCalls.at(-1).rect.menu);
   await click("flashDetach");
   await click("flashEmbed");
   await p.waitForFunction(() => mock.flashCalls.at(-1).rect?.width > 500);
@@ -109,10 +112,82 @@ test("flash preserves native dimensions in a small viewport and sends a graceful
   assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "close")), false);
   await click("flashMenu");
   await click("flashRestart");
-  await p.locator("dialog [type=submit]").click();
-  await p.locator("dialog").waitFor({ state: "hidden" });
+  assert.equal(await p.locator("dialog").isVisible(), false);
+  await click("flashRestart");
+  await p.waitForFunction(() => mock.flashCalls.filter((q) => q.op === "start").length === 2);
   assert.deepEqual(
     await p.evaluate(() => mock.flashCalls.filter((q) => ["start", "close"].includes(q.op)).map((q) => q.op)),
     ["start", "close", "start"],
   );
+});
+
+test("flash right click at the pointer does not select, start or dim the other tool", async (t) => {
+  const { p } = await setup(t);
+  const tab = p.locator(".flashTab").last();
+  const { x, y } = await tab.boundingBox();
+  await p.mouse.click(x + 8, y + 8, { button: "right" });
+  const menu = p.getByRole("menu", { name: "RKDevTool" });
+  const rect = await menu.boundingBox();
+  assert.ok(Math.abs(rect.x - x - 8) < 1 && Math.abs(rect.y - y - 8) < 1);
+  assert.equal(await p.locator("dialog").isVisible(), false);
+  assert.equal(await p.locator(".flashTab.on").innerText(), "QFIL");
+  await p.keyboard.press("ArrowDown");
+  assert.equal(await p.evaluate(() => document.activeElement.dataset.action), "flashEdit");
+  await p.keyboard.press("Escape");
+  assert.equal(await menu.count(), 0);
+  await tab.click({ button: "right" });
+  await p.locator(".flashHost").click();
+  assert.equal(await menu.count(), 0);
+  assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "start")), false);
+});
+
+test("flash frame moves and resizes the native viewport, remembers each tool and restores", async (t) => {
+  const { p, click } = await setup(t);
+  await p.evaluate(() => (mock.flashLive = { QFIL: { mode: "embedded", fixed: [540, 300] } }));
+  await click("flashSelect", "QFIL");
+  const frame = p.locator(".flashFrame.active");
+  const grip = p.locator(".flashMove");
+  await grip.waitFor();
+  const original = await frame.boundingBox();
+  async function drag(target, dx, dy, cancel = false) {
+    const r = await target.boundingBox();
+    const x = r.x + r.width / 2,
+      y = r.y + r.height / 2;
+    await p.mouse.move(x, y);
+    await p.mouse.down();
+    await p.mouse.move(x + dx, y + dy, { steps: 5 });
+    if (cancel) await p.keyboard.press("Escape");
+    await p.mouse.up();
+  }
+  await drag(grip, -42, -28);
+  const moved = { ...original, x: original.x - 42, y: original.y - 28 };
+  assert.deepEqual(await frame.boundingBox(), moved);
+  await drag(frame.locator("[data-edge=se]"), 76, 32);
+  const larger = { ...moved, width: moved.width + 76, height: moved.height + 32 };
+  assert.deepEqual(await frame.boundingBox(), larger);
+  await p.waitForFunction(() => mock.flashCalls.at(-1).rect?.width === 616);
+  const host = await p.locator(".flashHost").boundingBox();
+  assert.deepEqual(await p.evaluate(() => mock.flashCalls.at(-1).rect), { ...host, left: 0, top: 0 });
+  await drag(frame.locator("[data-edge=nw]"), 10, 12, true);
+  assert.deepEqual(await frame.boundingBox(), larger);
+  await click("flashSelect", "RKDevTool");
+  assert.notDeepEqual(await frame.boundingBox(), larger);
+  await click("flashSelect", "QFIL");
+  assert.deepEqual(await frame.boundingBox(), larger);
+  await grip.dblclick();
+  assert.deepEqual(await frame.boundingBox(), await p.locator(".flashSpace").boundingBox());
+  await grip.click({ button: "right" });
+  await click("flashFull");
+  assert.deepEqual(await frame.boundingBox(), larger);
+  await grip.click({ button: "right" });
+  await click("flashCenter");
+  const space = await p.locator(".flashSpace").boundingBox();
+  assert.deepEqual(await frame.boundingBox(), {
+    ...larger,
+    x: space.x + Math.round((space.width - larger.width) / 2),
+    y: space.y + Math.round((space.height - larger.height) / 2),
+  });
+  await p.locator(".flashTab.on").click({ button: "right" });
+  await click("flashReset");
+  assert.deepEqual(await frame.boundingBox(), original);
 });

@@ -235,6 +235,14 @@ impl Registry {
                     [r.x, r.y, r.width, r.height]
                         .iter()
                         .any(|n| !(0..=65535).contains(n))
+                        || r.menu.is_some_and(|[x, y, right, bottom]| {
+                            x < 0
+                                || y < 0
+                                || x >= right
+                                || y >= bottom
+                                || right > r.width
+                                || bottom > r.height
+                        })
                 }) {
                     return Err("工具窗口尺寸无效".into());
                 }
@@ -248,9 +256,9 @@ impl Registry {
                     .running
                     .get(id)
                     .and_then(|r| r.hosted.as_ref())
-                    .and_then(|h| rect.map(|b| h.clip(b)));
+                    .and(rect);
                 if self.frame != frame {
-                    native::position(self.viewport, frame);
+                    native::position(self.viewport, self.frame, frame);
                     self.frame = frame;
                 }
             }
