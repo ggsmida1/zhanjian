@@ -76,6 +76,9 @@ impl Running {
         if self.external {
             return Ok(());
         }
+        if parent == 0 {
+            return Err("工作台未能创建可见的工具显示区".into());
+        }
         if self.hosted.as_ref().is_some_and(|h| !h.valid()) {
             self.hosted = None;
             self.since = Instant::now();

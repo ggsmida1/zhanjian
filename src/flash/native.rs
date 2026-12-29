@@ -23,6 +23,25 @@ pub(super) struct Bounds {
 // rewriting their window regions when the user drags a splitter.
 pub(super) fn viewport(parent: HWND) -> isize {
     unsafe {
+        // Wry's full-client child normally paints across its siblings. Clipping
+        // only the tool viewport leaves the tool clickable behind a black page.
+        // Set the flag on Wry itself before the first tool is shown. If Wry
+        // changes its host class, fall back to independent windows instead.
+        let web = FindWindowExW(
+            parent,
+            null_mut(),
+            windows_sys::w!("WRY_WEBVIEW"),
+            null_mut(),
+        );
+        if web.is_null() {
+            return 0;
+        }
+        let flags = GetWindowLongPtrW(web, GWL_STYLE);
+        if style(web, flags | WS_CLIPSIBLINGS as isize).is_err()
+            || GetWindowLongPtrW(web, GWL_STYLE) as u32 & WS_CLIPSIBLINGS == 0
+        {
+            return 0;
+        }
         CreateWindowExW(
             0,
             windows_sys::w!("STATIC"),
