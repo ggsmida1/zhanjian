@@ -44,12 +44,25 @@ function installMock() {
       if (q.op === "list") return mock.tools || [];
       if (q.op === "save") return mock.tools = q.tools;
       if (q.op === "close") delete live[q.id];
+      if (q.op === "exitPlan") {
+        const confirmed = {};
+        let busy = 0;
+        for (const [id, tool] of Object.entries(live)) {
+          if (tool.mode !== "embedded" || tool.activity === "unknown") continue;
+          confirmed[id] = tool.pid;
+          if (tool.activity === "busy") busy++;
+        }
+        return { confirmed, busy };
+      }
       if (q.op === "prepareExit") {
         if (mock.flashExitError) throw Error(mock.flashExitError);
         for (const [id, tool] of Object.entries(live)) {
           if (tool.mode === "external") continue;
           if (q.keep) tool.mode = "external";
-          else if (q.confirmed[id] === tool.pid) delete live[id];
+          else if (q.confirmed[id] === tool.pid) {
+            if (tool.activity === "busy") throw Error("检测到烧录活动，请保留工具运行或稍后再退出");
+            delete live[id];
+          }
         }
       }
       if (q.op === "start") {

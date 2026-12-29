@@ -47,7 +47,7 @@ test("flash add/edit/remove and drag reorder do not launch a program", async (t)
   assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "start")), false);
 });
 
-test("flash switches live windows, remembers project selection, hides on modal and asks before exit", async (t) => {
+test("flash switches windows, remembers selection and closes idle tools without prompting", async (t) => {
   const { p, click, open } = await setup(t);
   await click("flashSelect", "RKDevTool");
   await p.waitForFunction(() => mock.flashCalls.at(-1).rect?.height > 200);
@@ -72,13 +72,13 @@ test("flash switches live windows, remembers project selection, hides on modal a
   assert.equal(await p.locator(".flashTab.on").innerText(), "RKDevTool");
   assert.equal(await p.evaluate(() => mock.flashCalls.filter((q) => q.op === "start").length), 2);
   await p.evaluate(() => window.requestExit());
-  assert.match(await p.innerText("dialog"), /烧录工具仍在运行/);
-  assert.equal(await p.isChecked("dialog [name=keepFlash]"), false);
-  await p.locator("dialog [type=submit]").click();
+  assert.equal(await p.locator("dialog").isVisible(), false);
   await p.waitForFunction(() => mock.quit);
   assert.deepEqual(await p.evaluate(() => mock.flashLive), {});
   assert.deepEqual(await p.evaluate(() => mock.flashCalls.find((q) => q.op === "prepareExit")), {
-    op: "prepareExit", keep: false, confirmed: { QFIL: 101, RKDevTool: 101 },
+    op: "prepareExit",
+    keep: false,
+    confirmed: { QFIL: 101, RKDevTool: 101 },
   });
   assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "close")), false);
 });
@@ -88,30 +88,74 @@ test("flash exit leaves independent tools alone and cancellation changes nothing
   await click("flashSelect", "RKDevTool");
   await click("flashDetach");
   await click("flashSelect", "QFIL");
+  await p.evaluate(() => (mock.flashLive.QFIL.activity = "busy"));
   await p.evaluate(() => window.requestExit());
+  assert.match(await p.innerText("dialog"), /检测到烧录活动/);
+  assert.equal(await p.isChecked("dialog [name=keepFlash]"), true);
   await p.keyboard.press("Escape");
   assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "prepareExit")), false);
+  await p.evaluate(() => (mock.flashLive.QFIL.activity = "idle"));
   await p.evaluate(() => window.requestExit());
-  await p.locator("dialog [type=submit]").click();
+  assert.equal(await p.locator("dialog").isVisible(), false);
   await p.waitForFunction(() => mock.quit);
   assert.deepEqual(await p.evaluate(() => mock.flashLive), { RKDevTool: { pid: 101, mode: "external" } });
 });
 
-test("flash failed close keeps workbench open and allows keeping tools instead", async (t) => {
+test("flash active writes are protected even if keep is unchecked", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "QFIL");
+  await p.evaluate(() => {
+    mock.flashLive.QFIL.activity = "busy";
+    return window.requestExit();
+  });
+  await p.uncheck("dialog [name=keepFlash]");
+  await p.locator("dialog [type=submit]").click();
+  await p.locator("#message").filter({ hasText: "请保留工具运行" }).waitFor();
+  assert.equal(await p.evaluate(() => !!mock.quit), false);
+  await p.check("dialog [name=keepFlash]");
+  await p.locator("dialog [type=submit]").click();
+  await p.waitForFunction(() => mock.quit);
+  assert.equal(await p.evaluate(() => mock.flashLive.QFIL.mode), "external");
+});
+
+test("flash idle close refusal leaves workbench open without an exit dialog", async (t) => {
   const { p, click } = await setup(t);
   await click("flashSelect", "QFIL");
   await p.evaluate(() => {
     mock.flashExitError = "烧录工具尚未退出";
     return window.requestExit();
   });
-  await p.locator("dialog [type=submit]").click();
-  await p.getByText("烧录工具尚未退出", { exact: true }).waitFor();
+  assert.equal(await p.locator("dialog").isVisible(), false);
   assert.equal(await p.evaluate(() => !!mock.quit), false);
-  await p.evaluate(() => (mock.flashExitError = ""));
-  await p.check("dialog [name=keepFlash]");
-  await p.locator("dialog [type=submit]").click();
-  await p.waitForFunction(() => mock.quit);
-  assert.equal(await p.evaluate(() => mock.flashLive.QFIL.mode), "external");
+  assert.match(await p.innerText("#toast"), /烧录工具尚未退出/);
+});
+
+test("flash external or unrecognized windows do not prompt or receive close requests", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "RKDevTool");
+  await click("flashDetach");
+  await click("flashSelect", "QFIL");
+  await p.evaluate(() => {
+    mock.flashLive.QFIL.activity = "unknown";
+    return window.requestExit();
+  });
+  assert.equal(await p.locator("dialog").isVisible(), false);
+  assert.equal(await p.evaluate(() => !!mock.quit), true);
+  assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "prepareExit")), false);
+});
+
+test("flash idle tools do not add warnings to the unsaved draft prompt or close on cancel", async (t) => {
+  const { p, click } = await setup(t);
+  await click("flashSelect", "QFIL");
+  await scene(p, "source").click();
+  await click("file", "a.c");
+  await p.keyboard.type("unsaved");
+  await p.evaluate(() => window.requestExit());
+  assert.match(await p.innerText("dialog"), /未保存/);
+  assert.doesNotMatch(await p.innerText("dialog"), /烧录/);
+  await p.keyboard.press("Escape");
+  assert.equal(await p.evaluate(() => mock.flashCalls.some((q) => q.op === "prepareExit")), false);
+  assert.equal(await p.evaluate(() => !!mock.quit), false);
 });
 
 test("flash split with serial tracks exact inner host and does not auto launch", async (t) => {

@@ -1,6 +1,8 @@
 //! Local GUI tool catalog. No firmware commands and no program paths from project files.
+mod activity;
 mod native;
 use crate::{dialogs, error};
+use activity::Activity;
 use native::{Bounds, Hosted};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +42,7 @@ fn executable(path: &str) -> Result<&Path, String> {
 
 struct Running {
     child: Child,
+    exe: String,
     external: bool,
     hosted: Option<Hosted>,
     since: Instant,
@@ -58,11 +61,28 @@ impl Running {
             .map_err(|e| format!("启动 {} 失败：{e}", t.name))?;
         Ok(Self {
             child,
+            exe: exe
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             external: t.external,
             hosted: None,
             since: Instant::now(),
             warning: String::new(),
         })
+    }
+    fn activity(&self) -> Activity {
+        if self.exe.eq_ignore_ascii_case("QFIL.exe") {
+            match activity::qfil_worker(self.child.id()) {
+                Some(true) => return Activity::Busy,
+                None => return Activity::Unknown,
+                Some(false) => {}
+            }
+        }
+        self.hosted
+            .as_ref()
+            .map_or(Activity::Unknown, |host| activity::inspect(host, &self.exe))
     }
     fn detach(&mut self) -> Result<(), String> {
         if let Some(h) = &self.hosted {
@@ -174,34 +194,51 @@ impl Registry {
         }
         Ok(())
     }
-    // Only close instances the user saw in the exit prompt. Keep each window
-    // hosted until its process exits: WM_CLOSE may be declined or need input.
+    fn exit_plan(&self) -> Value {
+        let mut confirmed = json!({});
+        let mut busy = 0;
+        for (id, r) in self.running.iter().filter(|(_, r)| !r.external) {
+            match r.activity() {
+                Activity::Unknown => continue,
+                Activity::Busy => busy += 1,
+                Activity::Idle => {}
+            }
+            confirmed[id] = json!(r.child.id());
+        }
+        json!({ "confirmed": confirmed, "busy": busy })
+    }
+    // Recheck immediately before WM_CLOSE. Unrecognized or changed instances
+    // stay alive and are detached by shutdown, even on a silent exit.
     fn close_embedded(&mut self, confirmed: &Value) -> Result<(), String> {
-        let mut windows = Vec::new();
+        let mut closing = HashSet::new();
         for (id, r) in self.running.iter().filter(|(_, r)| !r.external) {
             let pid = r.child.id();
             if confirmed.get(id).and_then(Value::as_u64) != Some(u64::from(pid)) {
-                return Err("烧录工具状态已变化，请重新确认退出".into());
+                continue;
             }
-            let h = r
-                .hosted
-                .as_ref()
-                .filter(|h| h.valid())
-                .ok_or("烧录工具尚未就绪，请稍后重试或勾选保留运行")?;
-            windows.push((h.handle, pid));
-        }
-        for (handle, pid) in windows {
-            native::request_close(handle, pid)
-                .map_err(|_| "烧录工具暂时无法关闭，请先在工具内处理或勾选保留运行")?;
+            match r.activity() {
+                Activity::Unknown => continue,
+                Activity::Busy => return Err("检测到烧录活动，请保留工具运行或稍后再退出".into()),
+                Activity::Idle => {}
+            }
+            if let Some(h) = &r.hosted {
+                native::request_close(h.handle, pid)
+                    .map_err(|_| "烧录工具暂时无法关闭，请先在工具内处理或将其转为独立窗口")?;
+                closing.insert(pid);
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             self.reap();
-            if self.running.values().all(|r| r.external) {
+            if self
+                .running
+                .values()
+                .all(|r| !closing.contains(&r.child.id()))
+            {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err("烧录工具尚未退出。请取消并在工具内处理，或勾选保留运行。".into());
+                return Err("烧录工具尚未退出，请先在工具内处理或将其转为独立窗口。".into());
             }
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -221,6 +258,7 @@ impl Registry {
         self.reap();
         let id = q["id"].as_str().unwrap_or_default();
         match q["op"].as_str().unwrap_or_default() {
+            "exitPlan" => return Ok(self.exit_plan()),
             "prepareExit" => {
                 if q["keep"] == true {
                     self.detach_embedded()?;
