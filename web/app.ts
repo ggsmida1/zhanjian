@@ -182,7 +182,7 @@ function getDiffEditor() {
     fixedOverflowWidgets: true,
     links: false,
     unicodeHighlight: { ambiguousCharacters: false },
-    scrollbar: { vertical: "hidden", verticalScrollbarSize: 0, horizontalScrollbarSize: 10 },
+    scrollbar: { vertical: "hidden", verticalScrollbarSize: 0, horizontalScrollbarSize: 12 },
   });
   diffEd.getModifiedEditor().onDidChangeCursorPosition(() => {
     if (w?.file?.fullDiffActive) footer();
@@ -224,7 +224,12 @@ const ed = monaco.editor.create(editorHost, {
   links: false,
   unicodeHighlight: { ambiguousCharacters: false },
   overviewRulerLanes: 2,
-  scrollbar: { verticalScrollbarSize: 12, horizontalScrollbarSize: 10 },
+  scrollbar: {
+    verticalScrollbarSize: 18,
+    verticalSliderSize: 18,
+    horizontalScrollbarSize: 12,
+    horizontalSliderSize: 12,
+  },
 });
 function home() {
   const target = !w && startupProject();
