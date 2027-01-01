@@ -225,8 +225,8 @@ const ed = monaco.editor.create(editorHost, {
   unicodeHighlight: { ambiguousCharacters: false },
   overviewRulerLanes: 2,
   scrollbar: {
-    verticalScrollbarSize: 18,
-    verticalSliderSize: 18,
+    verticalScrollbarSize: 30,
+    verticalSliderSize: 30,
     horizontalScrollbarSize: 12,
     horizontalSliderSize: 12,
   },
