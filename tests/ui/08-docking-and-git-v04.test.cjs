@@ -4060,3 +4060,62 @@ test("Git diff defaults to VS Code inline full-file view for worktree, staged & 
   assert.deepEqual(await p.locator(".line-numbers.gitSourceNumber").allTextContents(), ["2"]);
   assert.ok((await p.locator("#crumbGitCount").innerText()).includes("已暂存"));
 });
+
+test("UX audit fixes: terminal no double-paste or accidental SIGINT, multiline paste guard, folder popover menu", async (t) => {
+  const ui = await app(t);
+  const { p, open, release } = ui;
+  await open();
+
+  // 1. Folder right-click opens mouse-side .fileMenu popover instead of modal <dialog>
+  await p.locator('#list [data-action="dir"][data-value="src"]').click({ button: "right" });
+  const folderMenu = p.locator(".fileMenu");
+  await folderMenu.waitFor({ state: "visible" });
+  assert.equal(await p.locator("dialog[open]").count(), 0, "folder context menu must not open a modal dialog");
+  const menuText = await folderMenu.innerText();
+  assert.ok(menuText.includes("在此目录搜索") && menuText.includes("在此目录新建终端") && menuText.includes("复制目录路径"));
+  await p.keyboard.press("Escape");
+  await folderMenu.waitFor({ state: "detached" });
+
+  // 2. Open Terminal and verify Ctrl+Shift+C without selection never sends \x03 SIGINT
+  await scene(p, "shell").click();
+  await release("connect");
+  const termArea = p.locator("#terms .xterm-helper-textarea").first();
+  await termArea.focus();
+  await p.evaluate(() => {
+    mock.keys = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        readText: async () => "ls -la",
+        writeText: async () => {},
+      },
+    });
+  });
+  await p.keyboard.press("Control+Shift+C");
+  await p.waitForTimeout(80);
+  const writesAfterCopy = await p.evaluate(() => (mock.keys || []).map((k) => k[1]));
+  assert.deepEqual(writesAfterCopy, [], "Ctrl+Shift+C with empty selection must not send SIGINT");
+
+  // 3. Shift+Insert prevents default browser paste and writes clipboard text exactly once
+  const shiftInsertPrevented = await p.evaluate(() => {
+    const ev = new KeyboardEvent("keydown", { key: "Insert", shiftKey: true, bubbles: true, cancelable: true });
+    document.activeElement.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  assert.equal(shiftInsertPrevented, true, "Shift+Insert must preventDefault to avoid double paste");
+  await p.waitForTimeout(100);
+  const writesAfterShiftInsert = await p.evaluate(() => (mock.keys || []).map((k) => k[1]));
+  assert.deepEqual(writesAfterShiftInsert, ["ls -la"], "Shift+Insert must send clipboard text once");
+
+  // 4. Native multiline paste via xterm triggers confirmation dialog before writing
+  await p.evaluate(() => {
+    mock.keys = [];
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "echo first\necho second\n");
+    document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  await p.locator("dialog[open]").waitFor({ state: "visible" });
+  const writesBeforeConfirm = await p.evaluate(() => (mock.keys || []).map((k) => k[1]));
+  assert.deepEqual(writesBeforeConfirm, [], "multiline native paste must wait for confirmation");
+  await p.keyboard.press("Escape");
+});

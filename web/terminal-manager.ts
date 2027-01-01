@@ -189,6 +189,8 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
     if (index < 0) return -1;
     s.removed = true;
     s.closed = true;
+    clearTimeout(s.resizeTimer);
+    s.resizeTimer = null;
     sessions.splice(index, 1);
     // xterm 5.5 does not register its screen DPR monitor for disposal.
     // Recheck this private compatibility hook when upgrading xterm.
@@ -261,6 +263,7 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
       fontFamily: readyFont ? terminalFont : monoFont,
       scrollback: 10000,
       minimumContrastRatio: 4.5,
+      windowsPty: { backend: "conpty" },
       theme: ioTheme(),
     });
     const fit = new FitAddon();
@@ -332,46 +335,50 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
         });
     };
     const shellClip = () => el.ownerDocument.defaultView?.navigator.clipboard || navigator.clipboard;
+    const confirmOrSendShellText = (text: string) => {
+      if (!live() || !text) return;
+      const lines = text
+        .replace(/\r\n/g, "\n")
+        .replace(/\r/g, "\n")
+        .split("\n")
+        .filter((l) => l.length > 0);
+      if (lines.length > 1 && !dialog.open) {
+        const preview = lines.slice(0, 4).join("\n") + (lines.length > 4 ? "\n…" : "");
+        form(
+          "粘贴多行文本到终端？",
+          "<p>即将向终端 " +
+            s.no +
+            "（" +
+            esc(s.host) +
+            "）连续发送 " +
+            lines.length +
+            " 行内容：</p><pre>" +
+            esc(preview) +
+            "</pre>",
+          "确认发送",
+          () => {
+            sendShellText(text);
+          },
+        );
+        dialog.addEventListener(
+          "close",
+          () => {
+            if (!s.removed && getShell() === s && getDock().visible("shell")) {
+              queueMicrotask(() => term.focus());
+            }
+          },
+          { once: true },
+        );
+        return;
+      }
+      sendShellText(text);
+    };
     const pasteToShell = async () => {
       if (!live()) return;
       try {
         const text = await shellClip()?.readText?.();
         if (!text || !live()) return;
-        const lines = text
-          .replace(/\r\n/g, "\n")
-          .replace(/\r/g, "\n")
-          .split("\n")
-          .filter((l) => l.length > 0);
-        if (lines.length > 1 && !dialog.open) {
-          const preview = lines.slice(0, 4).join("\n") + (lines.length > 4 ? "\n…" : "");
-          form(
-            "粘贴多行文本到终端？",
-            "<p>即将向终端 " +
-              s.no +
-              "（" +
-              esc(s.host) +
-              "）连续发送 " +
-              lines.length +
-              " 行内容：</p><pre>" +
-              esc(preview) +
-              "</pre>",
-            "确认发送",
-            () => {
-              sendShellText(text);
-            },
-          );
-          dialog.addEventListener(
-            "close",
-            () => {
-              if (!s.removed && getShell() === s && getDock().visible("shell")) {
-                queueMicrotask(() => term.focus());
-              }
-            },
-            { once: true },
-          );
-          return;
-        }
-        sendShellText(text);
+        confirmOrSendShellText(text);
       } catch {
         notify("无法读取剪贴板，请使用快捷键粘贴");
       }
@@ -396,14 +403,17 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
         return false;
       }
       const key = e.key.toLowerCase();
-      if (
-        ((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) &&
-        term.hasSelection()
-      ) {
-        shellClip()?.writeText?.(term.getSelection()).catch(() => {});
+      if ((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (term.hasSelection()) {
+          shellClip()?.writeText?.(term.getSelection()).catch(() => {});
+        }
         return false;
       }
       if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && e.key === "Insert")) {
+        e.preventDefault();
+        e.stopPropagation();
         pasteToShell();
         return false;
       }
@@ -419,7 +429,11 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
         pasteToShell();
       }
     });
-    term.onData(sendShellText);
+    term.onData((data) => {
+      const multiline = data.length > 1 && /[\r\n]/.test(data.slice(0, -1));
+      if (multiline) confirmOrSendShellText(data);
+      else sendShellText(data);
+    });
     let emptyStartup = true;
     ch.onmessage = (data) => {
       if (s.removed || s.closed) return;
@@ -433,9 +447,13 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
       term.write(bytes(data));
     };
     try {
-      const { cols, rows } = term;
+      // Fit to the real pane dimensions before starting ConPTY / SSH so readline
+      // does not begin at a mismatched 80x24 width.
+      if (getDock().visible("shell") && getShell() === s) fit.fit();
+      let sentCols = term.cols;
+      let sentRows = term.rows;
       await invoke("connect", {
-        q: { id, host: x.host, root: x.root, cwd, cols, rows },
+        q: { id, host: x.host, root: x.root, cwd, cols: sentCols, rows: sentRows },
         ch,
       });
       // A close sent before registration can miss the session. Wait for its
@@ -446,12 +464,21 @@ export function createTerminalManager(deps: TerminalManagerDeps) {
       emptyStartup = false;
       shellStatus(s, "");
       if (getDock().visible("shell") && getShell() === s) fit.fit();
-      // The visible terminal can resize while the host is still registering it.
-      const resize = ({ cols, rows }: { cols: number; rows: number }) => {
-        if (live()) return io(id, "resize", { cols, rows }).catch(report);
+      // Debounce PTY resize notifications while dragging dividers to prevent SIGWINCH storms.
+      const sendResize = (cols: number, rows: number) => {
+        if (!live() || (cols === sentCols && rows === sentRows)) return;
+        sentCols = cols;
+        sentRows = rows;
+        return io(id, "resize", { cols, rows }).catch(report);
       };
-      term.onResize(resize);
-      if (cols !== term.cols || rows !== term.rows) await resize(term);
+      term.onResize(({ cols, rows }) => {
+        clearTimeout(s.resizeTimer);
+        s.resizeTimer = setTimeout(() => {
+          s.resizeTimer = null;
+          sendResize(cols, rows);
+        }, 80);
+      });
+      if (sentCols !== term.cols || sentRows !== term.rows) await sendResize(term.cols, term.rows);
     } catch (e) {
       if (s.closed) return;
       s.retryable = emptyStartup;

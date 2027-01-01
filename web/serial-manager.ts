@@ -506,14 +506,17 @@ export function createSerialManager(deps: SerialManagerDeps) {
         return false;
       }
       const key = e.key.toLowerCase();
-      if (
-        ((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) &&
-        term.hasSelection()
-      ) {
-        serialClip(s)?.writeText?.(term.getSelection()).catch(() => {});
+      if ((e.ctrlKey && e.shiftKey && key === "c") || (e.ctrlKey && e.key === "Insert")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (term.hasSelection()) {
+          serialClip(s)?.writeText?.(term.getSelection()).catch(() => {});
+        }
         return false;
       }
       if ((e.ctrlKey && e.shiftKey && key === "v") || (e.shiftKey && e.key === "Insert")) {
+        e.preventDefault();
+        e.stopPropagation();
         pasteSerial(s);
         return false;
       }
@@ -605,11 +608,6 @@ export function createSerialManager(deps: SerialManagerDeps) {
       },
       true,
     );
-    el.addEventListener("mouseup", () => {
-      if (term.hasSelection()) {
-        serialClip(s)?.writeText?.(term.getSelection()).catch(() => {});
-      }
-    });
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       if (term.hasSelection()) {

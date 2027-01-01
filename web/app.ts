@@ -173,7 +173,7 @@ function getDiffEditor() {
     fontFamily: monoFont,
     padding: { top: 10 },
     minimap: { enabled: false },
-    scrollBeyondLastLine: false,
+    scrollBeyondLastLine: true,
     renderLineHighlight: "all",
     lineNumbersMinChars: 4,
     overviewRulerLanes: 0,
@@ -215,7 +215,7 @@ const ed = monaco.editor.create(editorHost, {
   fontFamily: monoFont,
   padding: { top: 10 },
   minimap: { enabled: false },
-  scrollBeyondLastLine: false,
+  scrollBeyondLastLine: true,
   renderLineHighlight: "all",
   lineNumbersMinChars: 4,
   lineDecorationsWidth: 4,
@@ -1512,9 +1512,8 @@ $("list").addEventListener("contextmenu", (e) => {
   if (file) return showFileMenu(e, file.dataset.value);
   const row = target.closest<HTMLElement>("[data-action=dir]");
   if (!row) return;
-  e.preventDefault();
   row.focus({ preventScroll: true });
-  folderMenu(row);
+  folderMenu(e, row);
 });
 // Only main rows participate. Tab still reaches the row's secondary commands.
 $("list").addEventListener("keydown", (e) => {

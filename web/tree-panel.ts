@@ -68,8 +68,8 @@ export function createTreePanel(deps: TreePanelDeps) {
   // running read: a quick reopen can share its promise and cache the result.
   const treeQueues = new Map<string, Set<any>>();
 
-  function showFileMenu(e: MouseEvent, path: string | undefined): void {
-    if (!path || dialog.open) return;
+  function openTreeContextMenu(e: MouseEvent, content: string): void {
+    if (!content || dialog.open) return;
     e.preventDefault();
     nextTabRequest();
     const target = e.target as HTMLElement;
@@ -79,10 +79,7 @@ export function createTreePanel(deps: TreePanelDeps) {
     setFileMenu(menu);
     menu.className = "fileMenu";
     menu.popover = "auto";
-    menu.innerHTML =
-      btn("copyPath", "复制文件路径", "Copy", "row", "复制文件路径", path) +
-      btn("reveal", "在文件树中定位", "LocateFixed", "row", "在文件树中定位 Ctrl+Shift+E", path) +
-      getTransfers().menu(path);
+    menu.innerHTML = content;
     menu.addEventListener("click", () => menu.hidePopover());
     menu.addEventListener("beforetoggle", (event: any) => {
       if (event.newState === "closed") {
@@ -95,6 +92,16 @@ export function createTreePanel(deps: TreePanelDeps) {
     menu.style.left = Math.max(6, Math.min(e.clientX, win.innerWidth - menu.offsetWidth - 6)) + "px";
     menu.style.top = Math.max(6, Math.min(e.clientY, win.innerHeight - menu.offsetHeight - 6)) + "px";
     (menu.firstElementChild as HTMLElement | null)?.focus({ preventScroll: true });
+  }
+
+  function showFileMenu(e: MouseEvent, path: string | undefined): void {
+    if (!path) return;
+    openTreeContextMenu(
+      e,
+      btn("copyPath", "复制文件路径", "Copy", "row", "复制文件路径", path) +
+        btn("reveal", "在文件树中定位", "LocateFixed", "row", "在文件树中定位 Ctrl+Shift+E", path) +
+        getTransfers().menu(path),
+    );
   }
 
   function folderActions(path: string, menu = false): string {
@@ -110,17 +117,15 @@ export function createTreePanel(deps: TreePanelDeps) {
     );
   }
 
-  function folderMenu(row: HTMLElement): void {
+  function folderMenu(e: MouseEvent, row: HTMLElement): void {
     const path = row.dataset.value || "";
-    form(
-      "目录操作",
-      '<div class="wrap">' +
-        esc(path) +
-        "</div>" +
-        folderActions(path, true) +
+    if (!path) return;
+    openTreeContextMenu(
+      e,
+      folderActions(path, true) +
+        btn("copyPath", "复制目录路径", "Copy", "row", "复制目录路径", path) +
         getTransfers().menu(path, true),
     );
-    dialog.querySelector<HTMLElement>("form button")?.focus();
   }
 
   function treeBranch(path: string, depth: number): string {
