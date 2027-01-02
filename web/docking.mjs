@@ -744,6 +744,13 @@ export function createDock({ icons, changed, canChange, attachWindow, notify, bu
   document.addEventListener("pointermove", drag, true);
   document.addEventListener("pointerup", end, true);
   document.addEventListener("pointercancel", cancel, true);
+  document.addEventListener(
+    "lostpointercapture",
+    (e) => {
+      if (gesture && e.target === gesture.el && e.pointerId === gesture.pointer) cancel();
+    },
+    true,
+  );
   window.addEventListener("blur", cancel);
   document.addEventListener(
     "keydown",

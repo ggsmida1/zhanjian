@@ -43,6 +43,7 @@ export interface SearchControllerDeps {
   directReads: Map<string, any>;
   getWorkspace: () => any;
   getPendingRead: () => any;
+  getSelectedText?: () => string;
   clearFormHandler: () => void;
   setResultToast: () => void;
   project: (x: any) => string;
@@ -70,6 +71,7 @@ export function createSearchController(deps: SearchControllerDeps) {
     directReads,
     getWorkspace,
     getPendingRead,
+    getSelectedText,
     clearFormHandler,
     setResultToast,
     project,
@@ -585,13 +587,18 @@ export function createSearchController(deps: SearchControllerDeps) {
         else (box.children[selected] as HTMLElement).click();
       }
     };
-    if (previous) {
+    const pickedSelection = (getSelectedText?.() || "").trim();
+    if (pickedSelection && (!previous || (resume && pickedSelection !== previous.term))) {
+      input.value = pickedSelection;
+      searchType.value = "body";
+    } else if (previous) {
       input.value = previous.term;
       searchType.value = previous.content ? "body" : "name";
       render(previous, true);
     } else if (resume) searchType.value = "body";
     updateHint();
     input.focus();
+    if (pickedSelection && input.value === pickedSelection) input.select();
   }
 
   return {

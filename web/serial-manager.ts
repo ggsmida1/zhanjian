@@ -62,6 +62,9 @@ export function createSerialManager(deps: SerialManagerDeps) {
   let serialPortsBusy = false;
   let serialConnecting = false;
   let serialDraft = 0;
+  const serialSendHistory: string[] = [];
+  let serialHistoryPos = -1;
+  let serialHistoryDraft = "";
   let serialEchoOn = read<boolean>("serialEcho", false) === true;
   let serialTimestampOn = read<boolean>("serialTimestamp", false) === true;
   let serialAutoReconnectOn = read<boolean>("serialAutoReconnect", false) === true;
@@ -74,10 +77,48 @@ export function createSerialManager(deps: SerialManagerDeps) {
     const target = e.target as HTMLElement | null;
     if (e.key === "Enter" && e.repeat && target?.closest('[data-action="send"]')) {
       e.preventDefault();
+      return;
+    }
+    if (
+      target?.id === "line" &&
+      !e.isComposing &&
+      e.keyCode !== 229 &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      (e.key === "ArrowUp" || e.key === "ArrowDown")
+    ) {
+      if (!serialSendHistory.length) return;
+      const inp = target as HTMLInputElement;
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (serialHistoryPos < 0) {
+          serialHistoryDraft = inp.value;
+          serialHistoryPos = serialSendHistory.length - 1;
+        } else if (serialHistoryPos > 0) {
+          serialHistoryPos--;
+        }
+        inp.value = serialSendHistory[serialHistoryPos];
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      } else if (serialHistoryPos >= 0) {
+        e.preventDefault();
+        if (serialHistoryPos < serialSendHistory.length - 1) {
+          serialHistoryPos++;
+          inp.value = serialSendHistory[serialHistoryPos];
+        } else {
+          serialHistoryPos = -1;
+          inp.value = serialHistoryDraft;
+        }
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
     }
   });
   sendBar?.addEventListener("input", (event: Event) => {
-    if ((event.target as HTMLElement | null)?.id === "line") serialDraft++;
+    if ((event.target as HTMLElement | null)?.id === "line") {
+      serialDraft++;
+      serialHistoryPos = -1;
+    }
   });
   sendBar?.addEventListener("change", (event: Event) => {
     const target = event.target as HTMLInputElement | null;
@@ -880,6 +921,14 @@ export function createSerialManager(deps: SerialManagerDeps) {
       s.sending = true;
       try {
         await io(s.id, "write", { text: data });
+        if (value.trim()) {
+          if (serialSendHistory.at(-1) !== value) {
+            serialSendHistory.push(value);
+            if (serialSendHistory.length > 50) serialSendHistory.shift();
+          }
+          serialHistoryPos = -1;
+          serialHistoryDraft = "";
+        }
         echoSerialTx(s, value);
         if (getSerial() === s && draft === serialDraft && input.value === value) input.value = "";
       } finally {

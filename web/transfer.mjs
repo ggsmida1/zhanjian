@@ -51,7 +51,7 @@ export function createTransfers({pane, api, btn, esc, icons, form, dialog, invok
     side.box = el.querySelector(".txEntries");
     side.input.oninput = footers;
     side.input.onkeydown = e => {
-      if (e.key === "Enter" && !e.isComposing) load(side, side.input.value);
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) load(side, side.input.value);
       if (e.key === "Escape") { side.input.value = side.path || ""; footers(); }
     };
     side.box.onchange = e => select(side, Number(e.target.value), e.target.checked);

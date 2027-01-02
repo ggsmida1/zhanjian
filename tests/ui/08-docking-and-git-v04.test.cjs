@@ -4119,3 +4119,48 @@ test("UX audit fixes: terminal no double-paste or accidental SIGINT, multiline p
   assert.deepEqual(writesBeforeConfirm, [], "multiline native paste must wait for confirmation");
   await p.keyboard.press("Escape");
 });
+
+test("UX polish 4 items: search prefills selection, serial #line history, docking lostpointercapture cleanup", async (t) => {
+  const ui = await app(t);
+  const { p, open, click, release } = ui;
+  await open();
+
+  // 1. Selecting a word in editor and pressing Ctrl+P prefills search in body mode
+  await click("file", "a.c");
+  await p.evaluate(() => {
+    const ed = monaco.editor.getEditors()[0];
+    ed.setSelection(new monaco.Selection(2, 5, 2, 10)); // "line2"
+    ed.focus();
+  });
+  await p.keyboard.press("Control+p");
+  await p.locator("dialog[open] [name=term]").waitFor({ state: "visible" });
+  assert.equal(await p.locator("dialog[open] [name=term]").inputValue(), "line2");
+  assert.equal(await p.locator("dialog[open] [name=type]").inputValue(), "body");
+  await p.keyboard.press("Escape");
+
+  // 2. Serial bottom #line supports ArrowUp / ArrowDown sent command history and restores draft
+  await p.evaluate(() => { mock.portsList = ["COM7"]; });
+  await scene(p, "serial").click();
+  await p.locator("#serialPort").waitFor();
+  await p.locator('[data-action="serialRefreshPorts"]').click();
+  await p.locator('[data-action="serialQuickConnect"]').click();
+  await release("connect");
+  await click("serialBar");
+  const line = p.locator("#line");
+  await line.waitFor({ state: "visible" });
+  await line.fill("uname -a");
+  await line.press("Enter");
+  await p.waitForFunction(() => document.querySelector("#line")?.value === "");
+  await line.fill("dmesg | tail");
+  await line.press("Enter");
+  await p.waitForFunction(() => document.querySelector("#line")?.value === "");
+  await line.fill("draft_cmd");
+  await line.press("ArrowUp");
+  assert.equal(await line.inputValue(), "dmesg | tail");
+  await line.press("ArrowUp");
+  assert.equal(await line.inputValue(), "uname -a");
+  await line.press("ArrowDown");
+  assert.equal(await line.inputValue(), "dmesg | tail");
+  await line.press("ArrowDown");
+  assert.equal(await line.inputValue(), "draft_cmd");
+});

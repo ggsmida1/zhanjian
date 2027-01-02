@@ -1603,6 +1603,14 @@ const searchCtrl = createSearchController({
   directReads,
   getWorkspace: () => w,
   getPendingRead: () => pendingRead,
+  getSelectedText: () => {
+    if (!w?.file?.m || w.file.problem || !dock.visible("source")) return "";
+    const targetEd = activeEditor();
+    const sel = targetEd?.getSelection();
+    if (!sel || sel.isEmpty() || sel.startLineNumber !== sel.endLineNumber) return "";
+    const text = targetEd.getModel()?.getValueInRange(sel)?.trim() || "";
+    return text.length > 0 && text.length <= 120 ? text : "";
+  },
   clearFormHandler: () => { formHandler = null; },
   setResultToast: () => { resultToast = toastTimer; },
   project,
